@@ -4,7 +4,7 @@ Toda modificación bajo `frontend/` debe cumplir estas reglas además de [`../AG
 
 ## 1. Autoridad de Diseño y Stack
 - **Sistema Visual Canónico:** [`../DESIGN.md`](../DESIGN.md) (*Obsidian Deep* `#0a0e13` / *Slate Dimmed* `#131922`) y [`../PRODUCT.md`](../PRODUCT.md).
-- **Stack:** Next.js 14 App Router + React 18 + Tailwind CSS 3.4 + `lightweight-charts` + fuentes locales `@fontsource-variable/inter` y `@fontsource-variable/jetbrains-mono` + logos locales en `public/banks/`.
+- **Stack:** Next.js 15 App Router + React 18 + Tailwind CSS 3.4 + `lightweight-charts` + fuentes locales `@fontsource-variable/inter` y `@fontsource-variable/jetbrains-mono` + logos locales en `public/banks/`.
 - **Skills Aplicables:** `impeccable`, `vercel-react-best-practices`, `vercel-composition-patterns`, `web-design-guidelines` y `modern-web-guidance`.
 
 ## 2. Seguridad en Skills y en Runtime UI
