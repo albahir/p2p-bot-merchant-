@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "es-ES"
+
+reviews:
+  profile: "assertive"
+  request_changes_workflow: false
+  high_level_summary: true
+  collapse_walkthrough: false
+  auto_review:
+    enabled: true
+    drafts: false
+  path_filters:
+    - "!.agents/skills/**"
+    - "!.agents/archived-skills/**"
+    - "!.agents/teamwork/**"
+    - "!frontend/public/banks/**"
+    - "!frontend/package-lock.json"
+  path_instructions:
+    - path: "src/**"
+      instructions: |
+        - Python 3.12+ estricto con mypy y ruff.
+        - Arquitectura Fail-Closed obligatoria: ante timeout, error 5xx o ambigüedad, detener y alertar al humano.
+        - Cero secretos, API keys, tokens o contraseñas en logs, excepciones o respuestas.
+        - Cálculos fiscales/BCV/ISLR en Decimal exacto y huso horario VET (UTC-4).
+    - path: "frontend/**"
+      instructions: |
+        - Stack: Next.js 15 App Router, React 18, TypeScript strict y Tailwind CSS 3.4.
+        - Todas las cifras monetarias y tasas deben usar tabular-nums y nunca sustituir tasas vacías/0 por 0.01.
+        - Prohibido exponer JWT o secretos en URLs, DOM o logs; comisión Pago Móvil 0,30% aplica solo al enviar Bs (BUY).
+    - path: "docker/**"
+      instructions: |
+        - Verificar menor privilegio, no exponer puertos internos de PostgreSQL/Redis y copiar /app/public en Dockerfile.frontend.

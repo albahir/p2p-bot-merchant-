@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
+import { BankLogo } from "@/components/bank-logo";
 import {
   FiscalSummary,
   OrderItem,
@@ -1038,8 +1039,9 @@ export default function OrdersPage() {
                           {o.counterparty_name || "Contraparte P2P"}
                         </div>
                         {o.payment_method && (
-                          <span className="mt-1 inline-block px-1.5 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-[9px] font-mono text-secondary">
-                            {o.payment_method}
+                          <span className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-[9px] font-mono text-secondary">
+                            <BankLogo bankName={o.payment_method} size={13} />
+                            <span>{o.payment_method}</span>
                           </span>
                         )}
                       </div>
@@ -1157,8 +1159,9 @@ export default function OrdersPage() {
                             {o.counterparty_name || "Contraparte P2P"}
                           </div>
                           {o.payment_method && (
-                            <span className="mt-0.5 inline-block px-1.5 py-0.2 rounded bg-surface-container-high border border-[#242c3b] text-[10px] font-mono text-secondary truncate max-w-[165px]">
-                              {o.payment_method}
+                            <span className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-[10px] font-mono text-secondary max-w-[175px]">
+                              <BankLogo bankName={o.payment_method} size={14} />
+                              <span className="truncate">{o.payment_method}</span>
                             </span>
                           )}
                         </td>

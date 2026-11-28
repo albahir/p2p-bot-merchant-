@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { BankLogo } from "@/components/bank-logo";
 import {
   TelegramBotInfo,
   VENEZUELAN_BANK_CATALOG,
@@ -1540,6 +1541,7 @@ export default function RegisterPage() {
                             }`}
                           >
                             <span>{active ? "✓" : "+"}</span>
+                            <BankLogo bankName={bankOpt} size={15} />
                             <span>{bankOpt}</span>
                           </button>
                         );

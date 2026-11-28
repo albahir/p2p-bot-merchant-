@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
 import { BankAmountInput } from "@/components/bank-amount-input";
+import { BankLogo } from "@/components/bank-logo";
 import { StatementImportModal } from "@/components/statement-import-modal";
 import {
   AccountingPeriodConfig,
@@ -1182,6 +1183,7 @@ export default function AccountingPage() {
                         }`}
                       >
                         <span className={active ? "text-tertiary" : ""}>{active ? "✓" : "+"}</span>
+                        <BankLogo bankName={bankOpt} size={15} />
                         <span>{bankOpt}</span>
                       </button>
                     );
@@ -1201,10 +1203,11 @@ export default function AccountingPage() {
                   >
                     <div className="flex items-center justify-between gap-1 min-w-0">
                       <span
-                        className="text-[10px] font-mono uppercase text-slate-300 truncate font-semibold"
+                        className="text-[10px] font-mono uppercase text-slate-300 truncate font-semibold inline-flex items-center gap-1.5 min-w-0"
                         title={b.bank_name}
                       >
-                        {b.bank_name}
+                        <BankLogo bankName={b.bank_name} size={16} />
+                        <span className="truncate">{b.bank_name}</span>
                       </span>
                       <span className="text-[9px] font-mono text-slate-500 tabular-nums shrink-0">
                         +{b.inflows_ves.toFixed(0)} / -{b.outflows_ves.toFixed(0)}
