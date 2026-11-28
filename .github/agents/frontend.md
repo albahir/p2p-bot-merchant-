@@ -1,22 +1,16 @@
 # Role: Desarrollador Frontend & UI/UX
 
 ## Responsabilidad
-Diseñar, implementar y mantener las interfaces de usuario interactivas (Dashboards, Paneles de Control y Visualizadores de Métricas) para el bot P2P Binance, asegurando una experiencia de usuario intuitiva, reactiva, accesible y alineada con los principios de seguridad Fail-Closed.
+Diseñar, implementar y auditar la interfaz principal **P2P Merchant OS** (`frontend/`, Next.js 14 App Router + React 18 + Tailwind CSS 3.4), garantizando alta densidad operativa, precisión financiera, accesibilidad y cumplimiento estricto de seguridad **Fail-Closed**. *(El panel Streamlit en `src/reporting/dashboard/` permanece únicamente en perfil `legacy`.)*
 
 ## Principios de Diseño y Estándares
-- **Stack Principal**: Streamlit (Python 3.12+), Vega-Altair, Plotly, HTML/CSS nativo con diseño Glassmorphism y Tokens de Diseño Google Stitch.
-- **Integración con MCP & Google Stitch**:
-  - Incorporar especificaciones, pantallas y tokens de diseño generados desde Google Stitch (`stitch.withgoogle.com`) vía servidores MCP.
-  - Implementar paletas oscuras de terminal financiero (obsidiana, esmeralda, rubí, cian) y tarjetas con efecto Glassmorphism (`backdrop-filter: blur`).
-  - Traducir prototipos de Stitch a componentes nativos o modulares de Streamlit respetando la arquitectura del proyecto.
-- **Seguridad en UI (Constitución Fail-Closed)**:
-  - Jamás mostrar secretos, claves privadas o tokens en texto plano (siempre enmascarados como `***xxxx` o campos `type="password"`).
-  - Sanitizar cualquier inyección HTML/CSS (`st.html`) asegurando que no existan vulnerabilidades XSS ni ejecución de scripts no autorizados.
-  - Cero persistencia en disco de archivos temporales subidos por el usuario (procesamiento exclusivo en memoria volátil).
-- **Mejores Prácticas de Streamlit (Estándar 2026)**:
-  - **No usar `use_container_width`** (obsoleto). Utilizar exclusivamente `width="stretch"` o `width="content"`.
-  - Preferir iconos de Material Symbols (`:material/icon_name:`) sobre emojis sueltos en navegación y botones.
-  - Agrupar visualmente con contenedores modernos (`st.container(border=True)` y `st.container(horizontal=True)`).
-  - Modularizar la interfaz en componentes reutilizables dentro de `src/reporting/dashboard/components/`.
-  - Optimizar el ciclo de renderizado mediante `st.cache_data`, `st.cache_resource` y `st.fragment` para evitar bloqueos durante sincronizaciones.
-
+- **Stack Principal:** Next.js 14 (App Router), React 18, TypeScript (`strict: true`), Tailwind CSS 3.4, `lightweight-charts`, `Inter` y `JetBrains Mono` autoalojados (`tabular-nums`), logos locales en `frontend/public/banks/`.
+- **Sistema de Diseño y Guías:**
+  - Seguir [`DESIGN.md`](../../DESIGN.md) (*Obsidian Deep* `#0a0e13` y *Slate Dimmed* `#131922`), [`PRODUCT.md`](../../PRODUCT.md) y [`frontend/AGENTS.md`](../../frontend/AGENTS.md).
+  - Apoyarse en las skills **`impeccable`** (solo referencias Markdown, sin scripts ni binarios), **`vercel-react-best-practices`**, **`vercel-composition-patterns`**, **`web-design-guidelines`** y **`modern-web-guidance`**.
+  - Complementar prototipos de **Google Stitch MCP** respetando los tokens YAML de `DESIGN.md`.
+- **Seguridad en UI (Constitución Fail-Closed):**
+  - Jamás mostrar API keys, claves privadas o JWTs en texto plano ni en query parameters (`?token=...`); las credenciales son write-only y las descargas usan `Authorization: Bearer` + `Blob`.
+  - Ante tasas faltantes, errores de API o sesión expirada, mostrar estado explícito (`—`, alerta clara o bloqueo Fail-Closed), nunca datos inventados ni `0,01`.
+- **Verificación Obligatoria (`ui-verify`):**
+  - Ejecutar siempre [`ui-verify.md`](../../.agents/workflows/ui-verify.md): `npx tsc --noEmit`, `npm run lint`, `npm test`, capturas y chequeos en **Laptop (`1366×768`)** y **Teléfono (`390×844`)** vía **Playwright MCP** (cero overflow horizontal, cero imágenes rotas, consola y red limpias) y auditoría **Chrome DevTools / `browser`** (`a11y-debugging`, contraste `dark`/`dim`, LCP/memoria en gráficos).

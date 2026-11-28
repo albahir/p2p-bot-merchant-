@@ -11,7 +11,7 @@
   - `pm.md`: Product Manager.
   - `architect.md`: Arquitecto de Software.
   - `backend.md`: Desarrollador Backend.
-  - `frontend.md`: Desarrollador Frontend y UI/UX (Streamlit).
+  - `frontend.md`: Desarrollador Frontend y UI/UX (Next.js 14, Tailwind CSS, DESIGN.md, Playwright/DevTools).
   - `security.md`: Ingeniero de Ciberseguridad y Auditor Criptográfico (equipado con `security-review`, `jwt-decode`, `jwt-encode`, `jwt-validate`, `Browser DevTools / Playwright MCP` y `Cloudflare MCP`).
   - `qa.md`: QA Tester.
   - `devops.md`: DevOps y Pipelines CI/CD.
@@ -1057,6 +1057,13 @@
       - Mejorado `compute_vwap_for_ticket` en [`src/core/market_analytics.py`](file:///c:/p2p-bot-merchant/src/core/market_analytics.py#L341-L355) para respetar también `max_ves` (`maxSingleTransAmount`) de cada anuncio Binance al calcular anuncios necesarios y deslizamiento.
     - **Verificación Post-Edición**:
       - `111 passed` en 22 suites offline + `40 passed` en la verificación final (`11/11` TDD en [`tests/unit/test_high_volume_reconciliation_and_banks.py`](file:///c:/p2p-bot-merchant/tests/unit/test_high_volume_reconciliation_and_banks.py) incluyendo `flush_cache()` y aislamiento multi-tenant del job asíncrono, `18/18` en [`tests/unit/test_statement_importer.py`](file:///c:/p2p-bot-merchant/tests/unit/test_statement_importer.py)), validación real sobre extractos PDF rasterizados de Banesco (`486` filas, `27` comisiones, portada exacta) y Mercantil (`83` filas, `12` comisiones, hora VET exacta), `ruff check .` (`0` errores), `mypy src/` (`81` archivos sin errores), `tsc --noEmit` (`0` errores) y `next build` (`18/18` páginas).
+
+    - **ADR 080 — Stack de Skills UI/Frontend/PostgreSQL 16, Fix Logos Bancarios en Producción, ESLint CI y Flujo Visual Laptop/Móvil (`ui-verify`)**:
+      - Instaladas vía `npx skills add` en [`.agents/skills/`](file:///c:/p2p-bot-merchant/.agents/skills) y fijadas en [`skills-lock.json`](file:///c:/p2p-bot-merchant/skills-lock.json): `impeccable` (eliminado `scripts/` para anular el descargador de binario externo reportado por Snyk/Socket, usando únicamente referencias Markdown + Playwright/DevTools), `vercel-react-best-practices`, `vercel-composition-patterns`, `web-design-guidelines` y `supabase-postgres-best-practices` (orientado a PostgreSQL 16).
+      - Documentados [`PRODUCT.md`](file:///c:/p2p-bot-merchant/PRODUCT.md) y [`DESIGN.md`](file:///c:/p2p-bot-merchant/DESIGN.md) (*Obsidian Deep* / *Slate Dimmed*, compatible con Stitch e Impeccable).
+      - Creado workflow [`ui-verify.md`](file:///c:/p2p-bot-merchant/.agents/workflows/ui-verify.md) sin Mobbin y con pipeline visual **Laptop (`1366×768`) + Teléfono (`390×844`)** vía **Playwright MCP** + **Chrome DevTools (`a11y-debugging`, `debug-optimize-lcp`, `memory-leak-debugging`, `cookie-debugging`)**, junto con [`frontend/AGENTS.md`](file:///c:/p2p-bot-merchant/frontend/AGENTS.md) y actualización de [`.github/agents/frontend.md`](file:///c:/p2p-bot-merchant/.github/agents/frontend.md).
+      - Corregido bug de logos bancarios en producción en [`docker/Dockerfile.frontend`](file:///c:/p2p-bot-merchant/docker/Dockerfile.frontend) (`COPY --from=builder /app/public ./public`), depurado [`bank-logo.tsx`](file:///c:/p2p-bot-merchant/frontend/src/components/bank-logo.tsx) retirando los SVGs viejos con fallback limpio `onError`, e integrado `<BankLogo>` en chips/tarjetas/badges de Matriz (`/`), Velas (`/market`), Contabilidad (`/accounting`), Órdenes (`/orders`) y Registro (`/register`).
+      - Añadido ESLint real (`eslint` + `eslint-config-next` + [`frontend/.eslintrc.json`](file:///c:/p2p-bot-merchant/frontend/.eslintrc.json)) y `npm test` ([`frontend/tests/run-tests.mjs`](file:///c:/p2p-bot-merchant/frontend/tests/run-tests.mjs)) al CI ([`ci.yml`](file:///c:/p2p-bot-merchant/.github/workflows/ci.yml)), archivada `developing-with-streamlit` en [`.agents/archived-skills/`](file:///c:/p2p-bot-merchant/.agents/archived-skills) y alineado `name: security-review` en [`security-review/SKILL.md`](file:///c:/p2p-bot-merchant/.agents/skills/security-review/SKILL.md).
 
 ---
 

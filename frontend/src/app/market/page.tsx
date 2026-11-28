@@ -532,18 +532,21 @@ export default function MarketPage() {
 
             {/* Banco + Ticket VWAP */}
             <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto">
-              <select
-                value={bank}
-                onChange={(e) => setBank(e.target.value)}
-                aria-label="Filtrar por banco"
-                className="w-full sm:w-auto rounded-lg border border-slate-700 bg-[#0a0e13] px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
-              >
-                {bankOptions.map((b) => (
-                  <option key={b} value={b}>
-                    {b === "*" ? "Todos los bancos" : b}
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                {bank !== "*" && <BankLogo bankName={bank} size={22} />}
+                <select
+                  value={bank}
+                  onChange={(e) => setBank(e.target.value)}
+                  aria-label="Filtrar por banco"
+                  className="w-full sm:w-auto rounded-lg border border-slate-700 bg-[#0a0e13] px-2.5 py-1.5 text-xs text-slate-200 focus:border-amber-500 focus:outline-none"
+                >
+                  {bankOptions.map((b) => (
+                    <option key={b} value={b}>
+                      {b === "*" ? "Todos los bancos" : b}
+                    </option>
+                  ))}
+                </select>
+              </div>
 
               <div className="grid grid-cols-5 sm:flex items-center gap-1 w-full sm:w-auto">
                 {TICKET_PRESETS.map((p) => {

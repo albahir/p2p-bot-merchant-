@@ -824,6 +824,7 @@ export default function SpreadMatrixPage() {
                       }`}
                     >
                       <span>{active ? "★" : "+"}</span>
+                      <BankLogo bankName={bankOpt} size={15} />
                       <span>{bankOpt}</span>
                       {active && bal > 0 && (
                         <span className="px-1.5 py-0.2 rounded bg-black/25 text-[10px] tabular-nums">
@@ -853,13 +854,14 @@ export default function SpreadMatrixPage() {
                     key={bank}
                     type="button"
                     onClick={() => setSelectedBankChip(bank)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
                       active
                         ? "bg-primary-container text-on-primary font-semibold"
                         : "bg-surface-container text-slate-400 hover:text-white border border-[#1e2430]"
                     }`}
                   >
-                    {bank}
+                    {bank !== "Todos" && <BankLogo bankName={bank} size={15} />}
+                    <span>{bank}</span>
                   </button>
                 );
               })}
@@ -956,8 +958,13 @@ export default function SpreadMatrixPage() {
                   <span>
                     {isMaker ? "Libro de anuncios (Vista Maker)" : "Libro de anuncios (Vista Taker)"}
                   </span>
-                  <span className="px-2 py-0.5 rounded bg-primary-container/20 text-primary text-[10px] font-mono">
-                    {selectedBankChip} • {amountUsdt} USDT
+                  <span className="px-2 py-0.5 rounded bg-primary-container/20 text-primary text-[10px] font-mono inline-flex items-center gap-1.5">
+                    {selectedBankChip !== "Todos" && (
+                      <BankLogo bankName={selectedBankChip} size={14} />
+                    )}
+                    <span>
+                      {selectedBankChip} • {amountUsdt} USDT
+                    </span>
                   </span>
                 </h2>
               </div>
@@ -1202,9 +1209,10 @@ export default function SpreadMatrixPage() {
                             {ad.banks.map((b) => (
                               <span
                                 key={`${ad.adv_no}-${b}`}
-                                className="px-1.5 py-0.2 rounded bg-surface-container-high text-[10px] font-mono text-slate-300"
+                                className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-300 inline-flex items-center gap-1"
                               >
-                                {b}
+                                <BankLogo bankName={b} size={13} />
+                                <span>{b}</span>
                               </span>
                             ))}
                           </div>
@@ -1294,9 +1302,10 @@ export default function SpreadMatrixPage() {
                             {ad.banks.map((b) => (
                               <span
                                 key={`${ad.adv_no}-${b}`}
-                                className="px-1.5 py-0.2 rounded bg-surface-container-high text-[10px] font-mono text-slate-300"
+                                className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-300 inline-flex items-center gap-1"
                               >
-                                {b}
+                                <BankLogo bankName={b} size={13} />
+                                <span>{b}</span>
                               </span>
                             ))}
                           </div>
