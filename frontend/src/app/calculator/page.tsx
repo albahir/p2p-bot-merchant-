@@ -359,17 +359,11 @@ function CalculatorContent() {
   return (
     <AppShell
       title="Calculadora de ciclos"
-      badge={
-        buyRole === sellRole
-          ? buyRole === "MAKER"
-            ? "MODO MAKER"
-            : "MODO TAKER"
-          : "MODO HÍBRIDO"
-      }
+      badge={buyRole !== sellRole ? "MODO HÍBRIDO" : undefined}
       subtitle={
         isUsdCycle
-          ? "Ciclo USDT → Bs → USDT: vendes USDT, recibes Bs (0% banco) y recompras protegiendo tu capital en cripto."
-          : "Ciclo Bs → USDT → Bs: inviertes bolívares (pagando comisión al enviar) y liquidas de vuelta a Bs."
+          ? "Vendes USDT, recibes Bs (0% banco) y recompras USDT."
+          : "Inviertes Bs en USDT y liquidas de vuelta a bolívares."
       }
       actions={
         <div className="flex flex-wrap items-center gap-2">
@@ -381,7 +375,7 @@ function CalculatorContent() {
             <span className="material-symbols-outlined text-[16px] text-primary">
               grid_view
             </span>
-            <span>Volver a matriz</span>
+            <span>Matriz</span>
           </Link>
         </div>
       }
@@ -391,14 +385,14 @@ function CalculatorContent() {
         {!simulation.hasValidRates && (
           <div
             role="status"
-            className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200"
+            className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/35 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-200 animate-panel-enter"
           >
             <div className="flex items-center gap-2">
               <span className="material-symbols-outlined text-[18px] text-amber-400">
                 info
               </span>
               <span>
-                Introduce una <strong>Tasa Compra</strong> y una <strong>Tasa Venta</strong> válidas (mayores a Bs. 0,00) para calcular tu punto de equilibrio y ganancia real.
+                Ingresa <strong>Compra</strong> y <strong>Venta</strong> válidas para calcular equilibrio y ganancia.
               </span>
             </div>
             {refP2pRate > 0 && (
@@ -421,7 +415,7 @@ function CalculatorContent() {
           <div
             role="alert"
             aria-live="polite"
-            className="p-3.5 rounded-xl bg-error/15 border border-error/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+            className="p-3.5 rounded-xl bg-error/15 border border-error/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs animate-panel-enter"
           >
             <div className="flex items-start sm:items-center gap-2.5">
               <span className="material-symbols-outlined text-[20px] text-error shrink-0">
@@ -450,7 +444,7 @@ function CalculatorContent() {
                 onClick={() =>
                   isUsdCycle ? setBuyRate(targetRateValue) : setSellRate(targetRateValue)
                 }
-                className="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary font-mono text-[11px] font-bold hover:brightness-110 transition-all shrink-0 cursor-pointer"
+                className="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary font-mono text-[11px] font-bold hover:brightness-110 transition-[filter] shrink-0 cursor-pointer"
               >
                 Ajustar a +{desiredMarginPct.toFixed(1)}% (Bs. {targetRateValue.toFixed(2)})
               </button>
@@ -464,7 +458,7 @@ function CalculatorContent() {
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
             <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
               <span className="truncate">
-                {isUsdCycle ? "Bolívares Generados" : "Capital Requerido"}
+                {isUsdCycle ? "Total en Bs" : "Capital Requerido"}
               </span>
               <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-secondary shrink-0">
                 account_balance_wallet
@@ -672,14 +666,14 @@ function CalculatorContent() {
                       title={`${tier.label} — ${tier.requirementHint}`}
                       aria-label={`${tier.label}: ${tier.requirementHint}`}
                       aria-pressed={active}
-                      className={`py-2 px-1 rounded-lg border flex flex-col items-center justify-center gap-1 transition-all cursor-pointer ${getTierBadgeClasses(
+                      className={`py-2 px-1 rounded-lg border flex flex-col items-center justify-center gap-1 transition-colors cursor-pointer ${getTierBadgeClasses(
                         tier.id,
                         active
                       )}`}
                     >
                       <BinanceTierBadge tier={tier.id} size={22} />
                       <span className="text-[9px] font-sans font-semibold leading-none truncate max-w-full">
-                        {tier.shortLabel}
+                        {tier.id === "CUSTOM" ? "Manual" : tier.shortLabel}
                       </span>
                       <span className="text-[9px] font-mono leading-none opacity-85">
                         {tier.id === "CUSTOM"
@@ -800,9 +794,9 @@ function CalculatorContent() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 text-[10px] font-mono text-tertiary bg-tertiary/10 border border-tertiary/25 rounded-md px-2.5 py-1">
-                <span className="material-symbols-outlined text-[14px]">check_circle</span>
-                <span>Recibir Bs al vender USDT cuesta 0% de comisión bancaria.</span>
+              <div className="flex items-center gap-1.5 text-[10px] font-mono text-tertiary">
+                <span className="material-symbols-outlined text-[13px]">check_circle</span>
+                <span>0% com. bancaria al recibir Bs</span>
               </div>
             </div>
 
@@ -888,7 +882,7 @@ function CalculatorContent() {
                   <button
                     type="button"
                     onClick={() => setBankTransferType("SAME_BANK")}
-                    className={`p-2 rounded-lg border text-center transition-all cursor-pointer ${
+                    className={`p-2 rounded-lg border text-center transition-colors cursor-pointer ${
                       bankTransferType === "SAME_BANK"
                         ? "bg-tertiary/15 border-tertiary text-white"
                         : "bg-surface-container-lowest border-[#1e2430] text-slate-400 hover:text-white"
@@ -899,7 +893,7 @@ function CalculatorContent() {
                   <button
                     type="button"
                     onClick={() => setBankTransferType("INTERBANK_PM")}
-                    className={`p-2 rounded-lg border text-center transition-all cursor-pointer ${
+                    className={`p-2 rounded-lg border text-center transition-colors cursor-pointer ${
                       bankTransferType === "INTERBANK_PM"
                         ? "bg-primary-container/15 border-primary-container text-white"
                         : "bg-surface-container-lowest border-[#1e2430] text-slate-400 hover:text-white"
@@ -910,7 +904,7 @@ function CalculatorContent() {
                   <button
                     type="button"
                     onClick={() => setBankTransferType("CUSTOM")}
-                    className={`p-2 rounded-lg border text-center transition-all cursor-pointer ${
+                    className={`p-2 rounded-lg border text-center transition-colors cursor-pointer ${
                       bankTransferType === "CUSTOM"
                         ? "bg-secondary/15 border-secondary text-white"
                         : "bg-surface-container-lowest border-[#1e2430] text-slate-400 hover:text-white"
@@ -1020,7 +1014,7 @@ function CalculatorContent() {
                         Paso 2 • En Banco
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 truncate">
-                        Bolívares Disponibles
+                        Saldo en banco
                       </div>
                       <div className="mt-2 pt-2 border-t border-[#1e2430] space-y-1 text-[11px] font-mono tabular-nums">
                         <div className="flex justify-between text-slate-400">
@@ -1118,7 +1112,7 @@ function CalculatorContent() {
                         Paso 2 • Inventario Neto
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 truncate">
-                        Billetera Binance Fondos
+                        Billetera Binance
                       </div>
                       <div className="mt-2 pt-2 border-t border-[#1e2430] space-y-1 text-[11px] font-mono tabular-nums">
                         <div className="flex justify-between text-slate-400">
@@ -1213,24 +1207,24 @@ function CalculatorContent() {
                     <span className="material-symbols-outlined text-[16px] text-primary">
                       ads_click
                     </span>
-                    Calculador Inverso: Quiero ganar{" "}
+                    Tasa objetivo:{" "}
                     <span className="text-primary font-mono">{desiredMarginPct.toFixed(2)}%</span> neto
                   </div>
                   <div className="text-[11px] font-mono text-slate-300">
                     {targetRateValue > 0 ? (
                       isUsdCycle ? (
                         <>
-                          Publica tu anuncio de <strong>recompra</strong> a:{" "}
+                          Publica <strong>recompra</strong> a:{" "}
                           <strong className="text-tertiary">Bs. {targetRateValue.toFixed(2)}</strong>
                         </>
                       ) : (
                         <>
-                          Publica tu anuncio de <strong>venta</strong> a:{" "}
+                          Publica <strong>venta</strong> a:{" "}
                           <strong className="text-tertiary">Bs. {targetRateValue.toFixed(2)}</strong>
                         </>
                       )
                     ) : (
-                      "Ingresa la tasa base de la otra pierna para calcular tu tasa objetivo."
+                      "Ingresa la tasa de la otra pierna para ver el objetivo."
                     )}
                   </div>
                 </div>
@@ -1267,26 +1261,24 @@ function CalculatorContent() {
 
             {/* Comparativa en Vivo por Nivel VIP (compacta en móvil sin desbordes ni saltos de línea) */}
             <div className="p-4 sm:p-5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-3">
-              <div>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                  <span className="material-symbols-outlined text-[18px] text-primary">
-                    military_tech
-                  </span>
-                  Impacto por Nivel de Comerciante
-                </h2>
-                <p className="text-xs text-slate-400">
-                  Toca cualquier nivel para aplicarlo (base Maker VES 0,25%).
-                </p>
-              </div>
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <span className="material-symbols-outlined text-[18px] text-primary">
+                  military_tech
+                </span>
+                Niveles VIP Binance (0,25% base)
+              </h2>
 
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs font-mono tabular-nums">
                   <thead>
                     <tr className="border-b border-[#1e2430] text-[10px] uppercase tracking-wider text-slate-400 whitespace-nowrap">
-                      <th scope="col" className="py-2 pr-2">Nivel</th>
-                      <th scope="col" className="py-2 px-1.5 text-right">Fee</th>
-                      <th scope="col" className="py-2 px-1.5 text-right">Equilibrio</th>
-                      <th scope="col" className="py-2 px-1.5 text-right">Gan./Ciclo</th>
+                      <th scope="col" className="py-2 pr-1 sm:pr-2">Nivel</th>
+                      <th scope="col" className="py-2 px-1 sm:px-1.5 text-right">Fee</th>
+                      <th scope="col" className="py-2 px-1 sm:px-1.5 text-right">Equilibrio</th>
+                      <th scope="col" className="py-2 px-1 sm:px-1.5 text-right">
+                        <span className="sm:hidden">Gan.</span>
+                        <span className="hidden sm:inline">Gan./Ciclo</span>
+                      </th>
                       <th scope="col" className="py-2 pl-2 text-right hidden sm:table-cell">
                         Mes ({operatingDaysPerMonth}d)
                       </th>
@@ -1306,7 +1298,7 @@ function CalculatorContent() {
                               : "hover:bg-surface-container/70"
                           }`}
                         >
-                          <td className="py-2.5 pr-2">
+                          <td className="py-2.5 pr-1 sm:pr-2">
                             <div className="flex items-center gap-1.5">
                               <BinanceTierBadge tier={tier} size={18} />
                               <span className="font-sans font-semibold text-white text-[11px]">
@@ -1319,16 +1311,16 @@ function CalculatorContent() {
                               )}
                             </div>
                           </td>
-                          <td className="py-2.5 px-1.5 text-right text-slate-300">
+                          <td className="py-2.5 px-1 sm:px-1.5 text-right text-slate-300">
                             {formatFeePct(result.effectiveMakerFeePct)}
                           </td>
-                          <td className="py-2.5 px-1.5 text-right text-primary">
+                          <td className="py-2.5 px-1 sm:px-1.5 text-right text-primary">
                             {result.hasValidRates
                               ? `Bs. ${result.breakEvenRate.toFixed(2)}`
                               : "—"}
                           </td>
                           <td
-                            className={`py-2.5 px-1.5 text-right font-semibold ${
+                            className={`py-2.5 px-1 sm:px-1.5 text-right font-semibold ${
                               !result.hasValidRates
                                 ? "text-slate-400"
                                 : rowProfit
@@ -1366,10 +1358,10 @@ function CalculatorContent() {
               <div className="flex items-center justify-between flex-wrap gap-2">
                 <div>
                   <h2 className="text-sm font-bold text-white">
-                    Estimación Teórica a Spread Constante
+                    Proyección lineal
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Cálculo lineal rotando {capitalUsdt} USDT (sin interés compuesto).
+                    Rotando {capitalUsdt} USDT a spread constante.
                   </p>
                 </div>
 

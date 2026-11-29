@@ -104,6 +104,7 @@ export default function OrdersPage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("COMPLETED");
   const [bankFilter, setBankFilter] = useState<string>("");
   const [datePreset, setDatePreset] = useState<DatePreset>("ALL");
+  const [showFilters, setShowFilters] = useState<boolean>(false);
   const [dateFrom, setDateFrom] = useState<string>("");
   const [dateTo, setDateTo] = useState<string>("");
   const [minAmount, setMinAmount] = useState<string>("");
@@ -379,32 +380,32 @@ export default function OrdersPage() {
   if (!user || user.role === "INVITADO") {
     return (
       <AppShell
-        title="Ganancias Reales y Órdenes"
+        title="Órdenes y ganancias"
         badge="ACCESO RESTRINGIDO"
-        subtitle="Módulo protegido por control de roles para operadores Comerciante y Administrador."
+        subtitle="Acceso disponible para comerciantes o administradores."
       >
         <div className="max-w-lg mx-auto my-12 p-6 rounded-2xl bg-surface-container-low border border-[#1e2430] text-center space-y-4">
           <span className="material-symbols-outlined text-[36px] text-primary">
             lock
           </span>
           <h2 className="text-base font-bold text-white">
-            Se requiere sesión activa con rol Comerciante o Administrador
+            Inicia sesión para continuar
           </h2>
           <p className="text-xs text-slate-400">
-            Inicia sesión con tu cuenta autorizada para sincronizar órdenes de Binance P2P y auditar utilidades netas.
+            Requiere cuenta de comerciante o administrador.
           </p>
           <div className="flex justify-center gap-3 pt-2">
             <Link
               href="/login"
               className="px-4 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-bold"
             >
-              Iniciar Sesión
+              Iniciar sesión
             </Link>
             <Link
               href="/register"
               className="px-4 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-xs text-slate-200"
             >
-              Crear Cuenta
+              Crear cuenta
             </Link>
           </div>
         </div>
@@ -415,7 +416,6 @@ export default function OrdersPage() {
   return (
     <AppShell
       title="Órdenes y ganancias"
-      badge={costMethod === "AVERAGE" ? "PROMEDIO" : "PEPS"}
       subtitle="Historial de compras, ventas y utilidad neta."
       actions={
         /* Grupo Único de Exportación Autenticada (Bearer sin fuga de JWT en URL) */
@@ -523,7 +523,7 @@ export default function OrdersPage() {
         <section className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3">
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
             <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
-              <span className="truncate">Ganancia neta ({costMethod === "AVERAGE" ? "Promedio" : "PEPS"})</span>
+              <span className="truncate">Ganancia ({costMethod === "AVERAGE" ? "Prom." : "PEPS"})</span>
               <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-tertiary shrink-0">
                 trending_up
               </span>
@@ -616,7 +616,7 @@ export default function OrdersPage() {
             <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full xl:w-auto">
               <div className="flex items-center justify-between sm:justify-start gap-2 w-full sm:w-auto">
                 <span className="text-xs font-semibold text-white shrink-0">
-                  API Binance (máx. 6 meses):
+                  Ventana API:
                 </span>
                 <div className="flex-1 sm:flex-initial grid grid-cols-4 sm:flex items-center gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430]">
                   {SYNC_WINDOWS.map((w) => (
@@ -624,7 +624,7 @@ export default function OrdersPage() {
                       key={w.days}
                       type="button"
                       onClick={() => setSyncDays(w.days)}
-                      className={`px-2 py-1 sm:py-0.5 rounded text-[11px] font-mono text-center transition-colors ${
+                      className={`px-1 sm:px-2 py-1 sm:py-0.5 rounded text-[11px] font-mono text-center whitespace-nowrap transition-colors ${
                         syncDays === w.days
                           ? "bg-primary-container text-on-primary font-bold"
                           : "text-slate-400 hover:text-white"
@@ -641,7 +641,7 @@ export default function OrdersPage() {
                   type="button"
                   onClick={handleSyncBinance}
                   disabled={isSyncing}
-                  className="px-3 py-2 sm:py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-50 transition-all flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  className="px-3 py-2 sm:py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-50 transition-[filter] flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-[16px]">cloud_sync</span>
                   <span>{isSyncing ? "Sincronizando..." : `Sincronizar (${syncDays}d)`}</span>
@@ -715,8 +715,8 @@ export default function OrdersPage() {
             )}
           </div>
 
-          <p className="text-[11px] text-slate-400 leading-relaxed">
-            La API oficial de Binance entrega hasta <strong className="text-slate-200">180 días (6 meses)</strong>, omite automáticamente órdenes canceladas y auto-concilia tus comprobantes. Activa <strong className="text-tertiary">En vivo (30s)</strong> para cargar automáticamente operaciones recién completadas (consulta ligera de 24h con pausa automática en segundo plano y parada Fail-Closed). Para <strong className="text-slate-200">365 días+</strong> usa <strong className="text-slate-200">Importar (.csv / .xlsx)</strong>.
+          <p className="text-[11px] text-slate-400">
+            Máx. 180 días por API (omite canceladas). Para 365d+ usa Importar CSV/Excel.
           </p>
         </section>
 
@@ -807,28 +807,48 @@ export default function OrdersPage() {
               </div>
             </div>
 
-            {/* Buscador por Número de Orden, Contraparte o Banco */}
-            <div className="relative w-full lg:w-72">
-              <span className="material-symbols-outlined text-[16px] text-slate-500 absolute left-3 top-1/2 -translate-y-1/2">
-                search
-              </span>
-              <input
-                type="search"
-                enterKeyHint="search"
-                aria-label="Buscar por número de orden, contraparte o banco"
-                value={searchQuery}
-                onChange={(e) => {
-                  setPage(1);
-                  setSearchQuery(e.target.value);
-                }}
-                placeholder="Buscar Nº orden, contraparte o banco..."
-                className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-xs text-white font-mono placeholder:text-slate-500"
-              />
+            {/* Buscador por Número de Orden, Contraparte o Banco + botón Filtros en móvil */}
+            <div className="flex items-center gap-2 w-full lg:w-auto">
+              <div className="relative flex-1 lg:w-72">
+                <span className="material-symbols-outlined text-[16px] text-slate-500 absolute left-3 top-1/2 -translate-y-1/2">
+                  search
+                </span>
+                <input
+                  type="search"
+                  enterKeyHint="search"
+                  aria-label="Buscar por número de orden, contraparte o banco"
+                  value={searchQuery}
+                  onChange={(e) => {
+                    setPage(1);
+                    setSearchQuery(e.target.value);
+                  }}
+                  placeholder="Buscar orden, alias o banco..."
+                  className="w-full pl-9 pr-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-xs text-white font-mono placeholder:text-slate-500"
+                />
+              </div>
+
+              <button
+                type="button"
+                aria-expanded={showFilters}
+                onClick={() => setShowFilters((prev) => !prev)}
+                className={`md:hidden px-2.5 py-1.5 rounded-lg border text-xs font-mono flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer ${
+                  showFilters || bankFilter || dateFrom || dateTo || minAmount.trim() || maxAmount.trim() || sortBy !== "date_desc"
+                    ? "bg-primary-container/15 border-primary-container/50 text-primary font-semibold"
+                    : "bg-surface-container border-[#1e2430] text-slate-300"
+                }`}
+              >
+                <span className="material-symbols-outlined text-[15px]">tune</span>
+                <span>Filtros</span>
+              </button>
             </div>
           </div>
 
           {/* Fila de Filtros Avanzados: Banco, Fechas (VET), Rango USDT y Ordenamiento */}
-          <div className="pt-2.5 border-t border-[#1e2430]/80 flex flex-wrap items-end gap-2">
+          <div
+            className={`pt-2.5 border-t border-[#1e2430]/80 flex-wrap items-end gap-2 ${
+              showFilters ? "flex animate-panel-enter" : "hidden md:flex"
+            }`}
+          >
             {/* Banco / Método de Pago */}
             <label className="flex flex-col gap-1 text-[10px] font-mono uppercase tracking-wider text-slate-400 min-w-[155px] flex-1 sm:flex-initial">
               <span>Banco / Método</span>

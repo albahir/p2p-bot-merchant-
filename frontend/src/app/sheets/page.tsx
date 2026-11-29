@@ -476,7 +476,7 @@ export default function SheetsSyncPage() {
                 {showApiForm && (
                   <form
                     onSubmit={handleSaveOAuthCreds}
-                    className="p-4 rounded-xl bg-surface-container border border-[#1e2430] space-y-3"
+                    className="p-4 rounded-xl bg-surface-container border border-[#1e2430] space-y-3 animate-panel-enter"
                   >
                     <p className="text-[11px] text-slate-400">
                       Autoriza en Google Cloud esta URL de redirección:{" "}
@@ -560,7 +560,7 @@ export default function SheetsSyncPage() {
                   htmlFor="google-sheet-url"
                   className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5"
                 >
-                  Enlace o ID de hoja (opcional si usas Cuenta Google)
+                  Enlace o ID de hoja
                 </label>
                 <input
                   id="google-sheet-url"
@@ -569,7 +569,7 @@ export default function SheetsSyncPage() {
                   enterKeyHint="done"
                   value={sheetInput}
                   onChange={(e) => setSheetInput(e.target.value)}
-                  placeholder="https://docs.google.com/spreadsheets/d/..."
+                  placeholder="ID o enlace (opcional con Google)"
                   className="w-full px-3.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-tertiary focus:outline-hidden text-xs font-mono text-white placeholder:text-slate-600"
                 />
               </div>
@@ -598,9 +598,9 @@ export default function SheetsSyncPage() {
           </section>
 
           {/* Pestañas exportadas */}
-          <section className="lg:col-span-5 p-5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-3">
-            <h2 className="text-sm font-bold text-white">Pestañas sincronizadas</h2>
-            <div className="space-y-2">
+          <section className="lg:col-span-5 p-5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-2">
+            <h2 className="text-sm font-bold text-white pb-1">Pestañas sincronizadas</h2>
+            <div className="divide-y divide-[#1e2430]">
               {[
                 { tab: "Detalle Fiscal", desc: "Órdenes cerradas, comisiones y ganancia neta." },
                 { tab: "Resumen Ejecutivo", desc: "Totales y margen consolidado." },
@@ -609,7 +609,7 @@ export default function SheetsSyncPage() {
               ].map((item) => (
                 <div
                   key={item.tab}
-                  className="p-3 rounded-lg bg-surface-container border border-[#1e2430]"
+                  className="py-2.5 first:pt-1 last:pb-0"
                 >
                   <div className="text-xs font-mono font-bold text-tertiary">{item.tab}</div>
                   <div className="text-[11px] text-slate-400 mt-0.5">{item.desc}</div>

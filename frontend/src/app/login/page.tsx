@@ -126,6 +126,7 @@ export default function LoginPage() {
       script.setAttribute("data-radius", "8");
       script.setAttribute("data-onauth", "onTelegramAuth(user)");
       script.setAttribute("data-request-access", "write");
+      script.setAttribute("data-userpic", "false");
       telegramWidgetRef.current.appendChild(script);
     }
   }, [mode, router]);
@@ -322,23 +323,24 @@ export default function LoginPage() {
       <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[680px] h-[340px] rounded-full bg-primary-container/8 blur-[130px]" />
 
       {/* Barra Superior */}
-      <header className="sticky top-0 z-20 h-16 px-5 lg:px-10 flex items-center justify-between border-b border-[#1e2430] bg-surface/85 backdrop-blur-md">
-        <Link href="/" className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-primary-container/15 border border-primary-container/30 flex items-center justify-center text-primary-container">
+      <header className="sticky top-0 z-20 h-16 px-4 sm:px-5 lg:px-10 flex items-center justify-between border-b border-[#1e2430] bg-surface/85 backdrop-blur-md">
+        <Link href="/" className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-primary-container/15 border border-primary-container/30 flex items-center justify-center text-primary-container shrink-0">
             <span className="material-symbols-outlined text-[18px]" aria-hidden="true">bolt</span>
           </div>
-          <span className="text-sm font-bold text-white tracking-tight">
-            Sistema P2P
+          <span className="text-sm font-bold text-white tracking-tight truncate">
+            Comerciante P2P
           </span>
         </Link>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
           <Link
             href="/"
+            aria-label="Matriz pública"
             className="text-xs text-slate-400 hover:text-white flex items-center gap-1 transition-colors"
           >
-            <span className="material-symbols-outlined text-[16px]">grid_view</span>
-            <span className="hidden sm:inline">Matriz Pública</span>
+            <span className="material-symbols-outlined text-[16px]" aria-hidden="true">grid_view</span>
+            <span className="hidden sm:inline">Matriz</span>
           </Link>
           <div className="p-0.5 rounded-lg bg-surface-container-low border border-[#1e2430] flex items-center text-[10px] font-mono">
             <button
@@ -368,7 +370,7 @@ export default function LoginPage() {
       </header>
 
       {/* Tarjeta Central de Autenticación */}
-      <main className="relative z-10 flex-1 flex items-center justify-center p-4 py-10">
+      <main className="relative z-10 flex-1 flex flex-col items-center justify-center p-4 py-8 sm:py-10">
         <div className="w-full max-w-md rounded-2xl bg-surface-container-low border border-[#1e2430] shadow-2xl p-6 sm:p-8">
           {/* Encabezado */}
           <div className="mb-6">
@@ -377,16 +379,16 @@ export default function LoginPage() {
                 ? "Iniciar sesión"
                 : "Recuperar acceso"}
             </h1>
-            <p className="text-xs text-slate-400 mt-1">
-              {mode === "login"
-                ? "Ingresa con tu usuario y contraseña."
-                : "Elige un método para restablecer tu contraseña."}
-            </p>
+            {mode !== "login" && (
+              <p className="text-xs text-slate-400 mt-1">
+                Elige un método para restablecer tu contraseña.
+              </p>
+            )}
           </div>
 
           {/* Alerta Condicional de Error (oculta por defecto salvo error real) */}
           {error && (
-            <div className="mb-5 p-3 rounded-lg bg-error/10 border border-error/30 flex items-start gap-2.5 text-xs text-red-200">
+            <div className="mb-5 p-3 rounded-lg bg-error/10 border border-error/30 flex items-start gap-2.5 text-xs text-red-200 animate-panel-enter">
               <span className="material-symbols-outlined text-[18px] text-error shrink-0 mt-0.5">
                 gpp_maybe
               </span>
@@ -395,7 +397,7 @@ export default function LoginPage() {
           )}
 
           {infoMessage && (
-            <div className="mb-5 p-3 rounded-lg bg-tertiary/10 border border-tertiary/30 flex items-start gap-2.5 text-xs text-emerald-200">
+            <div className="mb-5 p-3 rounded-lg bg-tertiary/10 border border-tertiary/30 flex items-start gap-2.5 text-xs text-emerald-200 animate-panel-enter">
               <span className="material-symbols-outlined text-[18px] text-tertiary shrink-0 mt-0.5">
                 check_circle
               </span>
@@ -404,9 +406,9 @@ export default function LoginPage() {
           )}
 
           {rotatedRecoveryKey && (
-            <div className="mb-5 p-3.5 rounded-lg bg-primary-container/10 border border-primary-container/35 text-xs space-y-1.5">
+            <div className="mb-5 p-3.5 rounded-lg bg-primary-container/10 border border-primary-container/35 text-xs space-y-1.5 animate-panel-enter">
               <div className="font-mono font-bold text-primary uppercase text-[10px]">
-                Nueva Llave Maestra Rotada (Guárdala):
+                Nueva llave maestra (guárdala):
               </div>
               <div className="font-mono font-bold text-white tracking-wider select-all">
                 {rotatedRecoveryKey}
@@ -452,7 +454,7 @@ export default function LoginPage() {
                         clearLoginFieldError("username");
                       }}
                       onBlur={() => validateLoginField("username")}
-                      placeholder="ej. admin, correo@gmail.com o ID"
+                      placeholder="usuario o correo@gmail.com"
                       className={`w-full pl-10 pr-3 py-2.5 rounded-lg bg-surface-container-lowest border focus:outline-hidden text-sm text-white placeholder:text-slate-600 font-mono ${
                         fieldErrors.username
                           ? "border-error focus:border-error"
@@ -536,7 +538,7 @@ export default function LoginPage() {
                 <button
                   type="submit"
                   disabled={loading}
-                  className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg shadow-primary-container/10"
+                  className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-[filter,opacity] duration-150 flex items-center justify-center gap-2 shadow-lg shadow-primary-container/10"
                 >
                   <span className="material-symbols-outlined text-[18px]" aria-hidden="true">login</span>
                   <span>{loading ? "Verificando..." : "Iniciar sesión"}</span>
@@ -550,15 +552,18 @@ export default function LoginPage() {
                     type="button"
                     onClick={handleTelegramMiniAppLogin}
                     disabled={loading}
-                    className="w-full py-2.5 px-4 rounded-lg bg-secondary/15 border border-secondary/35 text-secondary font-semibold text-xs hover:bg-secondary/25 transition-all flex items-center justify-center gap-2"
+                    className="w-full py-2.5 px-4 rounded-lg bg-secondary/15 border border-secondary/35 text-secondary font-semibold text-xs hover:bg-secondary/25 transition-[background-color,opacity] duration-150 flex items-center justify-center gap-2"
                   >
                     <span className="material-symbols-outlined text-[18px]">send</span>
-                    <span>Acceso vía Telegram</span>
+                    <span>Acceso con Telegram</span>
                   </button>
                 </div>
               )}
 
-              <div ref={telegramWidgetRef} className="mt-4 flex justify-center empty:hidden" />
+              <div
+                ref={telegramWidgetRef}
+                className="mt-4 flex justify-center max-w-full overflow-x-auto empty:hidden"
+              />
 
               <div className="mt-6 pt-5 border-t border-[#1e2430] flex items-center justify-between text-xs">
                 <span className="text-slate-400">¿No tienes cuenta?</span>
@@ -574,16 +579,16 @@ export default function LoginPage() {
           )}
 
           {mode === "recover_request" && (
-            <form onSubmit={handleInspectRecoveryOptions} className="space-y-4">
+            <form onSubmit={handleInspectRecoveryOptions} className="space-y-4 animate-panel-enter">
               <div>
                 <label className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5">
-                  Alias, Correo Electrónico o Telegram ID
+                  Usuario, correo o ID Telegram
                 </label>
                 <input
                   type="text"
                   value={username}
                   onChange={(e) => setUsername(e.target.value)}
-                  placeholder="ej. trader_caracas o correo@ejemplo.com"
+                  placeholder="usuario o correo@gmail.com"
                   className="w-full px-3.5 py-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-sm text-white font-mono"
                 />
               </div>
@@ -591,9 +596,9 @@ export default function LoginPage() {
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-all"
+                className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-[filter,opacity] duration-150"
               >
-                {loading ? "Consultando métodos..." : "Continuar con Recuperación Segura"}
+                {loading ? "Consultando..." : "Continuar"}
               </button>
 
               <button
@@ -602,15 +607,15 @@ export default function LoginPage() {
                   setError(null);
                   setMode("login");
                 }}
-                className="w-full py-2 text-xs text-slate-400 hover:text-white"
+                className="w-full py-2 text-xs text-slate-400 hover:text-white transition-colors"
               >
-                ← Volver al inicio de sesión
+                Volver
               </button>
             </form>
           )}
 
           {mode === "recover_reset" && (
-            <form onSubmit={handleResetPassword} className="space-y-4">
+            <form onSubmit={handleResetPassword} className="space-y-4 animate-panel-enter">
               {recoveryMethod === "email_otp" && (
                 <div>
                   <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -618,7 +623,7 @@ export default function LoginPage() {
                       htmlFor="login-email-otp"
                       className="text-[11px] font-mono uppercase tracking-wider text-slate-400"
                     >
-                      Código OTP por Correo (6 dígitos)
+                      Código de correo
                     </label>
                     <button
                       type="button"
@@ -626,7 +631,7 @@ export default function LoginPage() {
                       disabled={loading}
                       className="text-[11px] font-mono text-primary hover:underline disabled:opacity-50"
                     >
-                      Enviar / Reenviar
+                      Reenviar
                     </button>
                   </div>
                   <input
@@ -651,14 +656,14 @@ export default function LoginPage() {
                 <div className="space-y-2">
                   <div className="p-2.5 rounded-lg bg-surface-container border border-[#1e2430] text-xs text-slate-200">
                     <span className="block text-[10px] font-mono uppercase text-primary mb-0.5">
-                      Pregunta de Seguridad Configurada:
+                      Pregunta secreta
                     </span>
                     {recoveryOptions?.security_question ||
                       "Ingresa la respuesta de tu pregunta secreta registrada."}
                   </div>
                   <div>
                     <label className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5">
-                      Tu Respuesta Secreta
+                      Respuesta
                     </label>
                     <input
                       type="text"
@@ -674,7 +679,7 @@ export default function LoginPage() {
               {recoveryMethod === "recovery_key" && (
                 <div>
                   <label className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5">
-                    Llave Maestra de Respaldo (P2P-XXXX-XXXX-XXXX)
+                    Llave maestra
                   </label>
                   <input
                     type="text"
@@ -693,7 +698,7 @@ export default function LoginPage() {
                       htmlFor="login-otp"
                       className="block text-[11px] font-mono uppercase tracking-wider text-slate-400"
                     >
-                      Código OTP de 6 dígitos (Telegram)
+                      Código de Telegram
                     </label>
                     <button
                       type="button"
@@ -701,7 +706,7 @@ export default function LoginPage() {
                       disabled={loading}
                       className="text-[11px] font-mono text-secondary hover:underline"
                     >
-                      Enviar / Reenviar OTP
+                      Reenviar
                     </button>
                   </div>
                   <input
@@ -740,16 +745,16 @@ export default function LoginPage() {
                   onClick={() => setShowOtherMethods((prev) => !prev)}
                   className="text-xs font-mono text-primary hover:underline cursor-pointer"
                 >
-                  {showOtherMethods ? "Ocultar otros métodos" : "Probar otra manera"}
+                  {showOtherMethods ? "Ocultar métodos" : "Probar otro método"}
                 </button>
                 {showOtherMethods && (
-                  <div className="mt-2 grid grid-cols-2 gap-1.5 p-1.5 rounded-lg bg-surface-container border border-[#1e2430] text-[10px] font-mono">
+                  <div className="mt-2 grid grid-cols-2 gap-1.5 p-1.5 rounded-lg bg-surface-container border border-[#1e2430] text-[10px] font-mono animate-panel-enter">
                     {(
                       [
-                        ["email_otp", "OTP Correo"],
-                        ["telegram_otp", "OTP Telegram"],
-                        ["security_question", "Pregunta Secreta"],
-                        ["recovery_key", "Llave Maestra"],
+                        ["email_otp", "Código correo"],
+                        ["telegram_otp", "Código Telegram"],
+                        ["security_question", "Pregunta secreta"],
+                        ["recovery_key", "Llave maestra"],
                       ] as Array<[RecoveryMethod, string]>
                     )
                       .filter(([id]) => id !== recoveryMethod)
@@ -778,7 +783,7 @@ export default function LoginPage() {
                   htmlFor="login-new-password"
                   className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5"
                 >
-                  Nueva Contraseña
+                  Nueva contraseña
                 </label>
                 <input
                   id="login-new-password"
@@ -810,7 +815,7 @@ export default function LoginPage() {
                   htmlFor="login-confirm-new-password"
                   className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5"
                 >
-                  Confirmar Nueva Contraseña
+                  Confirmar contraseña
                 </label>
                 <input
                   id="login-confirm-new-password"
@@ -840,17 +845,17 @@ export default function LoginPage() {
               <button
                 type="submit"
                 disabled={loading}
-                className="w-full py-2.5 px-4 rounded-lg bg-tertiary text-on-tertiary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-all"
+                className="w-full py-2.5 px-4 rounded-lg bg-tertiary text-on-tertiary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-[filter,opacity] duration-150"
               >
-                {loading ? "Actualizando..." : "Restablecer Contraseña"}
+                {loading ? "Actualizando..." : "Restablecer contraseña"}
               </button>
 
               <button
                 type="button"
                 onClick={() => setMode("login")}
-                className="w-full py-2 text-xs text-slate-400 hover:text-white"
+                className="w-full py-2 text-xs text-slate-400 hover:text-white transition-colors"
               >
-                ← Cancelar y volver
+                Cancelar
               </button>
             </form>
           )}

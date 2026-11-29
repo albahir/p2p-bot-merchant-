@@ -984,15 +984,16 @@ export default function AccountingPage() {
         <section className="p-3 sm:p-3.5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 flex-wrap">
-              <span className="px-2 py-0.5 rounded-md text-[10px] font-mono font-medium bg-surface-container border border-[#283140] text-slate-200 flex items-center gap-1.5">
+              <span
+                title={`${MONTHS.find((m) => m.value === month)?.label ?? ""} ${year}`}
+                className="px-2 py-0.5 rounded-md text-[10px] font-mono font-medium bg-surface-container border border-[#283140] text-slate-200 flex items-center gap-1.5"
+              >
                 <span
                   className={`w-1.5 h-1.5 rounded-full ${
                     periodConfig?.is_historical_month ? "bg-secondary" : "bg-tertiary"
                   }`}
                 />
-                {periodConfig?.is_historical_month
-                  ? `AUDITORÍA HISTÓRICA · ${MONTHS.find((m) => m.value === month)?.label?.toUpperCase()} ${year}`
-                  : `MES EN CURSO · ${MONTHS.find((m) => m.value === month)?.label?.toUpperCase()} ${year}`}
+                {periodConfig?.is_historical_month ? "HISTÓRICO" : "EN CURSO"}
               </span>
               {periodConfig?.source === "carried_over" && periodConfig.carried_from && (
                 <span className="text-[10px] font-mono text-slate-300 bg-surface-container border border-[#283140] px-2 py-0.5 rounded-md">
@@ -1062,14 +1063,14 @@ export default function AccountingPage() {
                 </span>
                 <span>
                   {syncingPeriodOrders
-                    ? `Sincronizando ${MONTHS.find((m) => m.value === month)?.label}...`
-                    : `Sincronizar ${MONTHS.find((m) => m.value === month)?.label} (${periodConfig?.orders_count_in_period ?? 0} órd.)`}
+                    ? "Sincronizando..."
+                    : `Sincronizar (${periodConfig?.orders_count_in_period ?? 0} órd.)`}
                 </span>
               </button>
             </div>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[10px] font-mono">
+          <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1.5 pt-2 border-t border-[#1e2430]/70 text-[10px] font-mono">
             {[
               {
                 n: "1",
@@ -1094,16 +1095,14 @@ export default function AccountingPage() {
             ].map((s) => (
               <div
                 key={s.n}
-                className={`px-2.5 py-1.5 rounded-lg border flex items-center gap-1.5 truncate ${
-                  s.done
-                    ? "bg-surface-container border-[#283140] text-slate-200"
-                    : "bg-surface-container/50 border-[#1e2430] text-slate-500"
+                className={`flex items-center gap-1 ${
+                  s.done ? "text-slate-200" : "text-slate-500"
                 }`}
               >
                 <span className={`font-bold ${s.done ? "text-tertiary" : "text-slate-500"}`}>
                   {s.done ? "✓" : `${s.n}.`}
                 </span>
-                <span className="truncate">{s.label}</span>
+                <span>{s.label}</span>
               </div>
             ))}
           </div>
@@ -1123,13 +1122,13 @@ export default function AccountingPage() {
         {/* 3 Tarjetas Bento de Saldos y Conciliación OCR */}
         <section className="grid grid-cols-2 lg:grid-cols-12 gap-2.5 sm:gap-4">
           {/* Card 1: Saldo Bancario Desglosado por los Bancos del Usuario */}
-          <div className="col-span-2 lg:col-span-5 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3.5">
+          <div className="col-span-2 lg:col-span-4 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3.5">
             <div className="flex items-start justify-between gap-2 min-w-0">
               <div className="min-w-0">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 truncate">
-                  Saldo total en mis bancos (VES)
+                  Saldo bancos (VES)
                 </div>
-                <div className="mt-0.5 sm:mt-1 text-base sm:text-2xl font-mono font-bold text-white tabular-nums truncate">
+                <div className="mt-0.5 sm:mt-1 text-base sm:text-xl font-mono font-bold text-white tabular-nums truncate">
                   Bs.{" "}
                   {displayedTheoreticalVes.toLocaleString("es-VE", {
                     minimumFractionDigits: 2,
@@ -1245,13 +1244,13 @@ export default function AccountingPage() {
           </div>
 
           {/* Card 2: Saldo USDT (P2P + Binance Pay / Depósitos / Retiros) */}
-          <div className="col-span-2 lg:col-span-3 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3">
+          <div className="col-span-2 lg:col-span-4 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3">
             <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 min-w-0">
               <div className="min-w-0">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 truncate">
                   Saldo USDT
                 </div>
-                <div className="mt-0.5 sm:mt-1 text-base sm:text-2xl font-mono font-bold text-white tabular-nums truncate">
+                <div className="mt-0.5 sm:mt-1 text-base sm:text-xl font-mono font-bold text-white tabular-nums whitespace-nowrap">
                   {displayedTheoreticalUsdt.toFixed(2)} USDT
                 </div>
               </div>
@@ -1264,7 +1263,7 @@ export default function AccountingPage() {
                   onChange={setInitialUsdt}
                   onCommit={setCommittedUsdt}
                   ariaLabel="Saldo Inicial USDT"
-                  className="w-full sm:w-24 mt-0.5 px-2 py-1 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-slate-500 focus:outline-hidden text-right text-xs font-mono text-slate-100 tabular-nums"
+                  className="w-full sm:w-20 mt-0.5 px-2 py-1 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-slate-500 focus:outline-hidden text-right text-xs font-mono text-slate-100 tabular-nums"
                 />
               </div>
             </div>
@@ -1287,9 +1286,8 @@ export default function AccountingPage() {
                   className="p-2 rounded-lg bg-surface-container border border-[#1e2430] min-w-0"
                   title="Entradas por Binance Pay, Binance ID o depósitos de red"
                 >
-                  <div className="text-[9px] text-slate-400 uppercase flex items-center justify-between gap-1">
-                    <span className="truncate">Pay / Dep.</span>
-                    <span className="text-[8px] text-tertiary/80">IN</span>
+                  <div className="text-[9px] text-slate-400 uppercase truncate">
+                    Pay / Depósitos
                   </div>
                   <div className="text-tertiary font-semibold mt-0.5 truncate">
                     +{otherInflowUsdt.toFixed(2)}
@@ -1299,9 +1297,8 @@ export default function AccountingPage() {
                   className="p-2 rounded-lg bg-surface-container border border-[#1e2430] min-w-0"
                   title="Salidas en Binance (Pay enviados, retiros de red y comisiones)"
                 >
-                  <div className="text-[9px] text-slate-400 uppercase flex items-center justify-between gap-1">
-                    <span className="truncate">Salidas Binance</span>
-                    <span className="text-[8px] text-amber-300/80">OUT</span>
+                  <div className="text-[9px] text-slate-400 uppercase truncate">
+                    Salidas Binance
                   </div>
                   <div
                     className={`font-semibold mt-0.5 truncate ${
@@ -1328,7 +1325,7 @@ export default function AccountingPage() {
                     setWmType("WITHDRAWAL");
                     setShowWalletModal(true);
                   }}
-                  className="px-2 py-1.5 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-200 font-medium flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
+                  className="px-2 py-1.5 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-200 font-medium flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
                   title="Registrar entrada o salida USDT (Binance Pay, Binance ID, TRC20, BSC)"
                 >
                   <span className="material-symbols-outlined text-[13px] text-slate-400">
@@ -1359,7 +1356,7 @@ export default function AccountingPage() {
           </div>
 
           {/* Card 3: Conciliación */}
-          <div className="col-span-2 lg:col-span-4 p-3.5 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-3">
+          <div className="col-span-2 lg:col-span-4 p-3.5 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col gap-3">
             <div className="flex items-center gap-2">
               <span className="material-symbols-outlined text-[18px] text-slate-400">
                 document_scanner
@@ -1368,10 +1365,6 @@ export default function AccountingPage() {
                 Conciliar pagos
               </span>
             </div>
-
-            <p className="text-[11px] text-slate-400 leading-relaxed">
-              Sube capturas (.png/.jpg), estados de cuenta (.pdf/.xlsx/.csv) o registra pagos manuales.
-            </p>
 
             <input
               ref={voucherInputRef}
@@ -1394,6 +1387,7 @@ export default function AccountingPage() {
                 type="button"
                 onClick={() => statementInputRef.current?.click()}
                 disabled={uploadingStatement || periodClosed}
+                title="Importar estado de cuenta (.pdf, .xlsx, .csv, .txt)"
                 className="px-3 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-50 flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
               >
                 <span className="material-symbols-outlined text-[16px]">
@@ -1408,6 +1402,7 @@ export default function AccountingPage() {
                 type="button"
                 onClick={() => voucherInputRef.current?.click()}
                 disabled={uploadingOcr || periodClosed}
+                title="Subir captura o recibo de pago (.png, .jpg, .pdf)"
                 className="px-3 py-2 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-slate-200 text-xs font-medium disabled:opacity-50 flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
               >
                 <span className="material-symbols-outlined text-[16px] text-slate-400">
@@ -1495,53 +1490,57 @@ export default function AccountingPage() {
           </section>
         )}
 
-        {/* Pestañas Contables: Libro Diario | Libro Mayor | Cuadre Mensual | Movimientos USDT */}
+        {/* Pestañas Contables: Diario | Mayor | Cuadre | USDT */}
         <section className="rounded-xl bg-surface-container-low border border-[#1e2430] overflow-hidden defer-render">
-          <div className="px-4 py-3 border-b border-[#1e2430] flex items-center justify-between flex-wrap gap-2">
-            <div className="flex items-center gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430] text-xs font-mono overflow-x-auto no-scrollbar">
+          <div className="px-3 sm:px-4 py-3 border-b border-[#1e2430] flex items-center justify-between flex-wrap gap-2">
+            <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start gap-0.5 sm:gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430] text-[11px] sm:text-xs font-mono">
               <button
                 type="button"
                 onClick={() => setActiveTab("JOURNAL")}
-                className={`px-3 py-1 rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2 sm:px-3 py-1.5 sm:py-1 rounded-md transition-colors whitespace-nowrap text-center shrink-0 cursor-pointer ${
                   activeTab === "JOURNAL"
                     ? "bg-surface-container-high text-white font-semibold"
                     : "text-slate-400 hover:text-white"
                 }`}
               >
-                Libro Diario ({journalEntries.length})
+                <span className="sm:hidden">Diario ({journalEntries.length})</span>
+                <span className="hidden sm:inline">Libro Diario ({journalEntries.length})</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab("LEDGER")}
-                className={`px-3 py-1 rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2 sm:px-3 py-1.5 sm:py-1 rounded-md transition-colors whitespace-nowrap text-center shrink-0 cursor-pointer ${
                   activeTab === "LEDGER"
                     ? "bg-surface-container-high text-white font-semibold"
                     : "text-slate-400 hover:text-white"
                 }`}
               >
-                Libro Mayor ({ledgerSummaries.length})
+                <span className="sm:hidden">Mayor ({ledgerSummaries.length})</span>
+                <span className="hidden sm:inline">Libro Mayor ({ledgerSummaries.length})</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab("FISCAL_6")}
-                className={`px-3 py-1 rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2 sm:px-3 py-1.5 sm:py-1 rounded-md transition-colors whitespace-nowrap text-center shrink-0 cursor-pointer ${
                   activeTab === "FISCAL_6"
                     ? "bg-surface-container-high text-white font-semibold"
                     : "text-slate-400 hover:text-white"
                 }`}
               >
-                Cuadre mensual
+                <span className="sm:hidden">Cuadre</span>
+                <span className="hidden sm:inline">Cuadre mensual</span>
               </button>
               <button
                 type="button"
                 onClick={() => setActiveTab("WALLET")}
-                className={`px-3 py-1 rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                className={`px-2 sm:px-3 py-1.5 sm:py-1 rounded-md transition-colors whitespace-nowrap text-center shrink-0 cursor-pointer ${
                   activeTab === "WALLET"
                     ? "bg-surface-container-high text-white font-semibold"
                     : "text-slate-400 hover:text-white"
                 }`}
               >
-                Movimientos USDT ({walletMovements.length})
+                <span className="sm:hidden">USDT ({walletMovements.length})</span>
+                <span className="hidden sm:inline">Movimientos USDT ({walletMovements.length})</span>
               </button>
             </div>
 
@@ -1980,7 +1979,7 @@ export default function AccountingPage() {
           >
             <form
               onSubmit={handleCreateWalletMovement}
-              className="w-full max-w-md rounded-2xl bg-surface-container-low border border-[#283140] p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto overscroll-contain"
+              className="w-full max-w-md rounded-2xl bg-surface-container-low border border-[#283140] p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto overscroll-contain animate-panel-enter"
             >
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-sm font-bold text-white">
@@ -2174,7 +2173,7 @@ export default function AccountingPage() {
           >
             <form
               onSubmit={handleCreateManualVoucher}
-              className="w-full max-w-md rounded-2xl bg-surface-container-low border border-primary-container/40 p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto overscroll-contain"
+              className="w-full max-w-md rounded-2xl bg-surface-container-low border border-primary-container/40 p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto overscroll-contain animate-panel-enter"
             >
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-primary font-bold text-base">
@@ -2427,7 +2426,7 @@ export default function AccountingPage() {
               aria-label="Arqueo Final y Cierre Contable"
               className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 overscroll-contain"
             >
-              <div className="w-full max-w-lg rounded-2xl bg-surface-container-low border border-primary-container/40 p-5 sm:p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto overscroll-contain">
+              <div className="w-full max-w-lg rounded-2xl bg-surface-container-low border border-primary-container/40 p-5 sm:p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto overscroll-contain animate-panel-enter">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-primary font-bold text-base">
                     <span className="material-symbols-outlined">fact_check</span>

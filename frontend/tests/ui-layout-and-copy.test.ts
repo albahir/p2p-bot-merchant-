@@ -1,0 +1,385 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+
+const frontendRoot = path.resolve(__dirname, "..", "..");
+
+function readSource(relPath: string): string {
+  return fs.readFileSync(path.join(frontendRoot, relPath), "utf8");
+}
+
+test("/login uses vertical flex-col main container, unified brand, and simplified copy", () => {
+  const src = readSource("src/app/login/page.tsx");
+
+  // Layout fix: card and footer must stack vertically, never side-by-side in mobile
+  const mainMatch = src.match(/<main\s+className="([^"]+)"/);
+  assert.ok(mainMatch, "Expected <main> element in login/page.tsx");
+  assert.ok(
+    mainMatch[1].includes("flex-col"),
+    "login <main> must include flex-col so footer stays below card on 390px viewports"
+  );
+
+  // Unified brand & simplified copy
+  assert.ok(src.includes("Comerciante P2P"), "login header must use Comerciante P2P brand");
+  assert.ok(!src.includes("Sistema P2P"), "login must not keep legacy Sistema P2P label");
+  assert.ok(
+    !src.includes("Ingresa con tu usuario y contraseña."),
+    "login must omit redundant subtitle below Iniciar sesión"
+  );
+
+  // Simplified recovery copy
+  for (const expected of [
+    "Usuario, correo o ID Telegram",
+    "Continuar",
+    "Pregunta secreta",
+    "Respuesta",
+    "Llave maestra",
+    "Código de correo",
+    "Código de Telegram",
+    "Nueva contraseña",
+    "Confirmar contraseña",
+    "Restablecer contraseña",
+  ]) {
+    assert.ok(src.includes(expected), `login must include simplified label: ${expected}`);
+  }
+
+  for (const verbose of [
+    "Continuar con Recuperación Segura",
+    "Pregunta de Seguridad Configurada:",
+    "Tu Respuesta Secreta",
+    "Llave Maestra de Respaldo (P2P-XXXX-XXXX-XXXX)",
+    "Código OTP por Correo (6 dígitos)",
+    "Código OTP de 6 dígitos (Telegram)",
+  ]) {
+    assert.ok(!src.includes(verbose), `login should simplify verbose label: ${verbose}`);
+  }
+
+  // Telegram widget containment & no dark avatar artifact & unclipped 390px placeholder
+  assert.ok(
+    src.includes('data-userpic", "false"') || src.includes("data-userpic"),
+    "Telegram widget should disable userpic avatar fallback artifact"
+  );
+  assert.ok(
+    src.includes('placeholder="usuario o correo@gmail.com"'),
+    "login identifier placeholder must fit 390px input width without clipping"
+  );
+  assert.ok(
+    src.includes("max-w-full") && !src.includes("transition-all"),
+    "login buttons should use targeted transitions instead of transition-all"
+  );
+});
+
+test("/register uses unified brand, non-redundant step heading, and Sentence case", () => {
+  const src = readSource("src/app/register/page.tsx");
+
+  const mainMatch = src.match(/<main\s+className="([^"]+)"/);
+  assert.ok(mainMatch, "Expected <main> element in register/page.tsx");
+  assert.ok(mainMatch[1].includes("flex-col"), "register <main> should include flex-col");
+
+  assert.ok(src.includes("Comerciante P2P"), "register header must use Comerciante P2P brand");
+  assert.ok(!src.includes("Sistema P2P"), "register must not keep legacy Sistema P2P label");
+
+  assert.ok(
+    !src.includes("Paso {step}:"),
+    "register active step heading must not repeat 'Paso N:' alongside 1/3 stepper"
+  );
+  assert.ok(
+    src.includes("flex-col sm:flex-row"),
+    "register stepper pills should stack icon and label vertically on mobile so step names never truncate"
+  );
+
+  for (const expected of [
+    "Cuenta creada",
+    "Llave maestra (uso único)",
+    "Descargar respaldo (.txt)",
+    "Ir al panel",
+    "URL o ID de hoja (opcional)",
+  ]) {
+    assert.ok(src.includes(expected), `register must include simplified label: ${expected}`);
+  }
+
+  assert.ok(
+    !src.includes("¡Cuenta Creada Exitosamente!"),
+    "register success screen must use concise Sentence case"
+  );
+  assert.ok(!src.includes("transition-all"), "register must use targeted GPU transitions");
+});
+
+test("globals.css provides reduced-motion safe panel transitions", () => {
+  const css = readSource("src/app/globals.css");
+  assert.ok(css.includes(".animate-panel-enter"), "globals.css must define .animate-panel-enter");
+  assert.ok(
+    css.includes("prefers-reduced-motion: reduce") && css.includes("animation: none"),
+    "globals.css must disable custom panel animation when prefers-reduced-motion: reduce"
+  );
+});
+
+test("/ Matriz simplifies labels, fixes 3-routes mobile grid, integrates 4 KPIs, and avoids flow inversion", () => {
+  const src = readSource("src/app/page.tsx");
+
+  // Header without redundant MODO MAKER badge / verbose subtitle
+  assert.ok(
+    !src.includes('badge={isMaker ? "MODO MAKER" : "MODO TAKER"}'),
+    "Matriz should not duplicate Maker/Taker pill alongside PerspectiveToggle"
+  );
+  assert.ok(
+    src.includes("Tasas en vivo USDT/VES y rutas entre bancos."),
+    "Matriz subtitle should be concise"
+  );
+
+  // Symmetric 4-card KPI grid (no orphaned 5th KPI row on mobile)
+  assert.ok(
+    src.includes("xl:grid-cols-4") && !src.includes("xl:grid-cols-5"),
+    "Matriz KPI section should use 4 balanced cards on 2x2 mobile and 4-col desktop"
+  );
+
+  // Mobile routes must stack full-width (grid-cols-1 lg:grid-cols-3) so #2/#3 never clip
+  assert.ok(
+    src.includes("grid-cols-1 lg:grid-cols-3"),
+    "Mejores 3 rutas must stack single-column on mobile and 3-col on desktop"
+  );
+  assert.ok(
+    src.includes("Compras en") && src.includes("Vendes en"),
+    "Route cards should use concise Compras en / Vendes en labels"
+  );
+
+  // Orderbook concise labels that fit 390px without ellipsis truncation
+  for (const expected of [
+    "Tu compra",
+    "Tu venta",
+    "Margen Maker",
+    "Ref. Taker",
+    "Compra · Competencia",
+    "Venta · Competencia",
+    "Libro de anuncios",
+    "computeBookFlowSummary",
+    "dedupeCanonicalBanks",
+  ]) {
+    assert.ok(src.includes(expected), `Matriz should use simplified/fixed element: ${expected}`);
+  }
+
+  for (const verbose of [
+    "Tu Margen Maker (Anuncio)",
+    "Comparativa Directo (Taker)",
+    "1. Tu Compra Maker (Competencia comprando USDT)",
+    "2. Tu Venta Maker (Competencia vendiendo USDT)",
+    "1. TU COMPRA (ANUNCIO)",
+    "2. TU VENTA (ANUNCIO)",
+  ]) {
+    assert.ok(!src.includes(verbose), `Matriz must remove truncated verbose copy: ${verbose}`);
+  }
+
+  assert.ok(!src.includes("transition-all"), "Matriz should avoid transition-all");
+});
+
+test("AppShell mobile bottom nav aligns Contabilidad label and avoids transition-all", () => {
+  const src = readSource("src/components/app-shell.tsx");
+  const bottomNavSection = src.slice(src.indexOf("Navegación rápida móvil"));
+  assert.ok(
+    bottomNavSection.includes("Contabilidad"),
+    "AppShell mobile bottom nav must label /accounting as Contabilidad"
+  );
+  assert.ok(
+    !bottomNavSection.includes(">Pagos<"),
+    "AppShell mobile bottom nav must not mislabel /accounting as Pagos"
+  );
+  assert.ok(!src.includes("transition-all"), "AppShell should avoid transition-all");
+});
+
+test("/accounting simplifies redundant copy, removes IN/OUT, prevents 390px tab clipping, and preserves CPA fields", () => {
+  const src = readSource("src/app/accounting/page.tsx");
+
+  // Copy & badge cleanup
+  for (const verbose of [
+    "AUDITORÍA HISTÓRICA ·",
+    "MES EN CURSO ·",
+    "Saldo total en mis bancos (VES)",
+    "Sube capturas (.png/.jpg), estados de cuenta (.pdf/.xlsx/.csv) o registra pagos manuales.",
+    '>IN<',
+    '>OUT<',
+  ]) {
+    assert.ok(!src.includes(verbose), `/accounting must remove cluttered/English label: ${verbose}`);
+  }
+
+  // Simplified mobile-safe controls & 4 visible unclipped tabs at 390px + unclipped USDT card on desktop
+  for (const expected of [
+    "Saldo bancos (VES)",
+    "flex items-center justify-between sm:justify-start",
+    "Diario (",
+    "Mayor (",
+    "Cuadre",
+    "USDT (",
+    "animate-panel-enter",
+  ]) {
+    assert.ok(src.includes(expected), `/accounting must include simplified UI element: ${expected}`);
+  }
+
+  assert.ok(
+    !src.includes("col-span-2 lg:col-span-3 p-3 sm:p-4"),
+    "/accounting Saldo USDT card must allocate lg:col-span-4 so USDT figure and buttons never clip on desktop"
+  );
+  assert.ok(
+    !/text-white tabular-nums truncate">\s*\{displayedTheoreticalUsdt/m.test(src),
+    "/accounting USDT balance must not truncate with ellipsis"
+  );
+
+  // Mandatory venezuela-tax-cpa disclosures preserved
+  for (const cpaField of [
+    "DPN-99025",
+    "DPJ-99026",
+    "UT Bs. 43,00",
+    "PEPS (FIFO)",
+    "Promedio",
+    "CERRAR-MES",
+    "SNAT/2026/00099",
+    "Fecha (VET)",
+  ]) {
+    assert.ok(src.includes(cpaField), `/accounting must preserve CPA regulatory label: ${cpaField}`);
+  }
+
+  assert.ok(!src.includes("transition-all"), "/accounting should avoid transition-all");
+});
+
+test("/calculator simplifies mode badge, subtitles, inline cues, and transitions", () => {
+  const src = readSource("src/app/calculator/page.tsx");
+
+  for (const verbose of [
+    '"MODO MAKER"',
+    '"MODO TAKER"',
+    "Volver a matriz",
+    "Recibir Bs al vender USDT cuesta 0% de comisión bancaria.",
+    "Toca cualquier nivel para aplicarlo (base Maker VES 0,25%).",
+    "Estimación Teórica a Spread Constante",
+    "Impacto por Nivel de Comerciante",
+  ]) {
+    assert.ok(!src.includes(verbose), `/calculator must remove verbose label: ${verbose}`);
+  }
+
+  for (const expected of [
+    "Vendes USDT, recibes Bs (0% banco) y recompras USDT.",
+    "0% com. bancaria al recibir",
+    "Niveles VIP Binance (0,25% base)",
+    "Proyección lineal",
+    ">Matriz<",
+    "Total en Bs",
+    'tier.id === "CUSTOM" ? "Manual"',
+  ]) {
+    assert.ok(src.includes(expected), `/calculator must include simplified copy: ${expected}`);
+  }
+
+  assert.ok(!src.includes("transition-all"), "/calculator must avoid transition-all");
+});
+
+test("/market simplifies header, removes duplicate Maker/Taker badge and verbose VWAP box copy", () => {
+  const src = readSource("src/app/market/page.tsx");
+
+  for (const verbose of [
+    "Comportamiento del USDT (Velas en Vivo)",
+    "MODO MAKER · ANUNCIANTE",
+    "MODO TAKER · DIRECTO",
+    "PROMEDIO PONDERADO",
+    "Ignora anuncios señuelo de poco saldo",
+    "Tasas y Liquidez por Banco (",
+    "Haz clic en cualquier banco para ver su gráfica individual según tu modo activo.",
+  ]) {
+    assert.ok(!src.includes(verbose), `/market must remove verbose label: ${verbose}`);
+  }
+
+  for (const expected of [
+    "Velas USDT/VES",
+    "Evolución en vivo de tus puntas Maker por banco y monto.",
+    "VWAP",
+    "Tasas por banco (1h)",
+  ]) {
+    assert.ok(src.includes(expected), `/market must include simplified copy: ${expected}`);
+  }
+
+  assert.ok(!src.includes("transition-all"), "/market must avoid transition-all");
+});
+
+test("/orders condenses API sync copy, adds collapsible mobile filters, and preserves CPA fields", () => {
+  const src = readSource("src/app/orders/page.tsx");
+
+  for (const verbose of [
+    'badge={costMethod === "AVERAGE" ? "PROMEDIO" : "PEPS"}',
+    "Ganancias Reales y Órdenes",
+    "Activa <strong className=\"text-tertiary\">En vivo (30s)</strong> para cargar automáticamente operaciones recién completadas",
+  ]) {
+    assert.ok(!src.includes(verbose), `/orders must remove redundant/verbose text: ${verbose}`);
+  }
+
+  for (const expected of [
+    "Máx. 180 días por API (omite canceladas). Para 365d+ usa Importar CSV/Excel.",
+    "Ventana API:",
+    "showFilters",
+    "Filtros",
+    "animate-panel-enter",
+    "PEPS",
+    "Promedio",
+    "BCV Hist.",
+    "En vivo (30s)",
+  ]) {
+    assert.ok(src.includes(expected), `/orders must include simplified/responsive element: ${expected}`);
+  }
+
+  assert.ok(!src.includes("transition-all"), "/orders must avoid transition-all");
+});
+
+test("/sheets flattens nested cards, shortens input label, and preserves Google Limited Use notice", () => {
+  const src = readSource("src/app/sheets/page.tsx");
+
+  assert.ok(
+    !src.includes("Enlace o ID de hoja (opcional si usas Cuenta Google)"),
+    "/sheets must shorten verbose sheet input label"
+  );
+  assert.ok(
+    src.includes("Enlace o ID de hoja"),
+    "/sheets must keep concise sheet input label"
+  );
+  assert.ok(
+    src.includes("Política de Privacidad y Uso Limitado (Limited Use)"),
+    "/sheets must preserve Google OAuth Limited Use disclosure"
+  );
+  assert.ok(
+    src.includes("divide-y divide-[#1e2430]"),
+    "/sheets synced tabs card must use flat list dividers instead of nested cards"
+  );
+  assert.ok(
+    src.includes("animate-panel-enter"),
+    "/sheets API credentials drawer should animate cleanly"
+  );
+  assert.ok(!src.includes("transition-all"), "/sheets must avoid transition-all");
+});
+
+test("/settings removes triple/quadruple field status duplication and keeps security controls", () => {
+  const src = readSource("src/app/settings/page.tsx");
+
+  for (const redundant of [
+    "Cédula o RIF para reportes fiscales, correo, pregunta secreta y llave maestra.",
+    ">SENIAT<",
+    ">Bot Activo<",
+    ">Protegido<",
+    ">Protegida<",
+    "Pregunta activa",
+    "Nombre Completo",
+    "Correo de Respaldo",
+  ]) {
+    assert.ok(!src.includes(redundant), `/settings must remove redundant badge/copy: ${redundant}`);
+  }
+
+  for (const preserved of [
+    "AES-256-GCM",
+    "LECTURA",
+    "P2P",
+    "Pausa automática ante errores o IP no autorizada",
+    "Nombre completo",
+    "Correo de respaldo",
+    "animate-panel-enter",
+    "flex flex-wrap items-center gap-2.5 pt-1",
+  ]) {
+    assert.ok(src.includes(preserved), `/settings must preserve security/clean label: ${preserved}`);
+  }
+
+  assert.ok(!src.includes("transition-all"), "/settings must avoid transition-all");
+});

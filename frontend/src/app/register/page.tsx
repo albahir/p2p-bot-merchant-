@@ -602,22 +602,23 @@ export default function RegisterPage() {
       <div className="pointer-events-none absolute -top-40 left-1/2 -translate-x-1/2 w-[720px] h-[360px] rounded-full bg-secondary/6 blur-[140px]" />
 
       {/* Topbar Sticky */}
-      <header className="sticky top-0 z-20 h-16 px-5 lg:px-10 flex items-center justify-between border-b border-[#1e2430] bg-surface/85 backdrop-blur-md">
-        <Link href="/" className="flex items-center gap-3">
-          <div className="w-8 h-8 rounded-lg bg-primary-container/15 border border-primary-container/30 flex items-center justify-center text-primary-container">
+      <header className="sticky top-0 z-20 h-16 px-4 sm:px-5 lg:px-10 flex items-center justify-between border-b border-[#1e2430] bg-surface/85 backdrop-blur-md">
+        <Link href="/" className="flex items-center gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-primary-container/15 border border-primary-container/30 flex items-center justify-center text-primary-container shrink-0">
             <span className="material-symbols-outlined text-[18px]" aria-hidden="true">bolt</span>
           </div>
-          <span className="text-sm font-bold text-white tracking-tight">
-            Sistema P2P
+          <span className="text-sm font-bold text-white tracking-tight truncate">
+            Comerciante P2P
           </span>
         </Link>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
           <Link
             href="/login"
-            className="text-xs text-slate-400 hover:text-white transition-colors"
+            className="text-xs text-slate-400 hover:text-white transition-colors whitespace-nowrap"
           >
-            Ya tengo cuenta
+            <span className="sm:hidden">Entrar</span>
+            <span className="hidden sm:inline">Ya tengo cuenta</span>
           </Link>
           <div className="p-0.5 rounded-lg bg-surface-container-low border border-[#1e2430] flex items-center text-[10px] font-mono">
             <button
@@ -647,7 +648,7 @@ export default function RegisterPage() {
       </header>
 
       {/* Tarjeta Central Guiada por Pasos */}
-      <main className="relative z-10 flex-1 flex items-center justify-center p-4 sm:p-6 py-8">
+      <main className="relative z-10 flex-1 flex flex-col items-center justify-center p-4 sm:p-6 py-8">
         <div className="w-full max-w-2xl rounded-2xl bg-surface-container-low border border-[#1e2430] shadow-2xl p-5 sm:p-8">
           <div className="mb-5 pb-4 border-b border-[#1e2430] space-y-4">
             <div className="flex items-center justify-between gap-3">
@@ -680,7 +681,7 @@ export default function RegisterPage() {
                           onClick={() => {
                             if (canNavigate) goToStep(s.id);
                           }}
-                          className={`w-full p-2 rounded-xl border text-left transition-colors flex items-center gap-2 min-w-0 ${
+                          className={`w-full p-2 rounded-xl border text-center sm:text-left transition-colors flex flex-col sm:flex-row items-center justify-center sm:justify-start gap-1 sm:gap-2 min-w-0 ${
                             isCurrent
                               ? "bg-primary-container/15 border-primary-container text-white"
                               : isCompleted
@@ -699,18 +700,25 @@ export default function RegisterPage() {
                           >
                             {isCompleted ? "✓" : s.id}
                           </span>
-                          <span className="text-[11px] font-semibold truncate">{s.title}</span>
+                          <span className="text-[11px] font-semibold max-w-full truncate">{s.title}</span>
                         </button>
                       </li>
                     );
                   })}
                 </ol>
-                <progress
-                  value={step}
-                  max={3}
+                <div
+                  role="progressbar"
+                  aria-valuenow={step}
+                  aria-valuemin={1}
+                  aria-valuemax={3}
                   aria-label={`Paso ${step} de 3: ${activeStepMeta.title}`}
-                  className="w-full h-1.5 rounded-full overflow-hidden accent-primary-container bg-surface-container"
-                />
+                  className="w-full h-1.5 rounded-full overflow-hidden bg-surface-container"
+                >
+                  <div
+                    className="h-full rounded-full bg-primary-container transition-[width] duration-200 ease-out"
+                    style={{ width: `${(step / 3) * 100}%` }}
+                  />
+                </div>
               </nav>
             )}
           </div>
@@ -729,21 +737,21 @@ export default function RegisterPage() {
           )}
 
           {generatedRecoveryKey ? (
-            <div className="space-y-5">
+            <div className="space-y-5 animate-panel-enter">
               <div className="p-4 rounded-xl bg-tertiary/10 border border-tertiary/30 space-y-2">
                 <div className="flex items-center gap-2 text-tertiary font-bold text-sm">
                   <span className="material-symbols-outlined text-[20px]">verified_user</span>
-                  <span>¡Cuenta Creada Exitosamente!</span>
+                  <span>Cuenta creada</span>
                 </div>
                 <p className="text-xs text-slate-300 leading-relaxed">
-                  Guarda esta <strong className="text-white">Llave Maestra de Recuperación</strong> en un lugar seguro.
-                  Por seguridad, <strong className="text-amber-300">solo se muestra esta única vez</strong> y te permitirá recuperar tu cuenta aunque pierdas acceso a Telegram o olvides tu contraseña.
+                  Guarda esta <strong className="text-white">llave maestra de recuperación</strong> en un lugar seguro.
+                  Por seguridad, <strong className="text-amber-300">solo se muestra una vez</strong> y te permitirá recuperar acceso si pierdes Telegram o tu contraseña.
                 </p>
               </div>
 
               <div className="p-4 rounded-xl bg-surface-container-lowest border border-primary-container/40 text-center space-y-2">
                 <div className="text-[10px] font-mono uppercase tracking-widest text-slate-400">
-                  Llave Maestra de Respaldo (Uso Único)
+                  Llave maestra (uso único)
                 </div>
                 <div className="text-lg sm:text-xl font-mono font-bold tracking-[0.15em] text-primary select-all">
                   {generatedRecoveryKey}
@@ -757,31 +765,31 @@ export default function RegisterPage() {
                     navigator.clipboard?.writeText(generatedRecoveryKey);
                     setCopiedKey(true);
                   }}
-                  className="py-2.5 px-4 rounded-lg bg-surface-container border border-[#1e2430] hover:border-primary-container text-xs font-mono font-semibold text-white flex items-center justify-center gap-2"
+                  className="py-2.5 px-4 rounded-lg bg-surface-container border border-[#1e2430] hover:border-primary-container text-xs font-mono font-semibold text-white flex items-center justify-center gap-2 transition-colors"
                 >
                   <span className="material-symbols-outlined text-[16px] text-primary">
                     {copiedKey ? "check" : "content_copy"}
                   </span>
-                  <span>{copiedKey ? "¡Llave Copiada!" : "Copiar Llave"}</span>
+                  <span>{copiedKey ? "Llave copiada" : "Copiar llave"}</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleDownloadBackupTxt}
-                  className="py-2.5 px-4 rounded-lg bg-surface-container border border-[#1e2430] hover:border-secondary text-xs font-mono font-semibold text-white flex items-center justify-center gap-2"
+                  className="py-2.5 px-4 rounded-lg bg-surface-container border border-[#1e2430] hover:border-secondary text-xs font-mono font-semibold text-white flex items-center justify-center gap-2 transition-colors"
                 >
                   <span className="material-symbols-outlined text-[16px] text-secondary">
                     download
                   </span>
-                  <span>Descargar Respaldo (.txt)</span>
+                  <span>Descargar respaldo (.txt)</span>
                 </button>
               </div>
 
               <button
                 type="button"
                 onClick={() => router.push("/")}
-                className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 transition-all flex items-center justify-center gap-2"
+                className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 transition-[filter] duration-150 flex items-center justify-center gap-2"
               >
-                <span>Ya guardé mi llave, ir a la Terminal</span>
+                <span>Ir al panel</span>
                 <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
               </button>
             </div>
@@ -798,7 +806,7 @@ export default function RegisterPage() {
                     tabIndex={-1}
                     className="text-sm font-bold text-white focus:outline-hidden"
                   >
-                    Paso {step}: {activeStepMeta.title}
+                    {activeStepMeta.title}
                   </h2>
                   <p className="text-[11px] text-slate-400">{activeStepMeta.subtitle}</p>
                 </div>
@@ -1056,7 +1064,7 @@ export default function RegisterPage() {
                         htmlFor="reg-tax-id"
                         className="text-[11px] font-mono uppercase tracking-wider text-slate-400"
                       >
-                        Cédula o RIF (Opcional)
+                        Cédula o RIF (opcional)
                       </label>
                       {formattedTaxId && (
                         <span className="text-[10px] font-mono text-primary font-bold">
@@ -1126,7 +1134,7 @@ export default function RegisterPage() {
                   <button
                     type="button"
                     onClick={validateStep1AndNext}
-                    className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                    className="w-full py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 transition-[filter] duration-150 flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <span>Siguiente</span>
                     <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
@@ -1138,7 +1146,7 @@ export default function RegisterPage() {
 
               {/* PASO 2: TELEGRAM OBLIGATORIO, CONTRASEÑA Y RECUPERACIÓN */}
               {step === 2 && (
-                <div className="space-y-4">
+                <div className="space-y-4 animate-panel-enter">
                   {/* Guía de Bot de Telegram + Input Obligatorio */}
                   <div className="p-3.5 rounded-xl bg-secondary/8 border border-secondary/30 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1310,7 +1318,7 @@ export default function RegisterPage() {
                           htmlFor="reg-confirm-password"
                           className="text-[11px] font-mono uppercase tracking-wider text-slate-400"
                         >
-                          Confirmar Contraseña *
+                          Confirmar contraseña *
                         </label>
                         {confirmPassword.length > 0 && (
                           <span
@@ -1386,7 +1394,7 @@ export default function RegisterPage() {
                           htmlFor="reg-sec-question"
                           className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5"
                         >
-                          Pregunta de Seguridad *
+                          Pregunta secreta *
                         </label>
                         <select
                           id="reg-sec-question"
@@ -1410,7 +1418,7 @@ export default function RegisterPage() {
                             htmlFor="reg-sec-answer"
                             className="text-[10px] font-mono uppercase text-slate-400"
                           >
-                            Respuesta Secreta *
+                            Respuesta secreta *
                           </label>
                           <button
                             type="button"
@@ -1495,7 +1503,7 @@ export default function RegisterPage() {
                     <button
                       type="button"
                       onClick={validateStep2AndNext}
-                      className="flex-1 py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                      className="flex-1 py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 transition-[filter] duration-150 flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <span>Siguiente</span>
                       <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
@@ -1508,7 +1516,7 @@ export default function RegisterPage() {
 
               {/* PASO 3: BANCOS Y GOOGLE SHEETS */}
               {step === 3 && (
-                <div className="space-y-4">
+                <div className="space-y-4 animate-panel-enter">
                   {/* Bancos con los que opera */}
                   <div className="p-4 rounded-xl bg-surface-container border border-[#1e2430] space-y-3">
                     <div className="flex items-center justify-between gap-2 flex-wrap">
@@ -1555,7 +1563,7 @@ export default function RegisterPage() {
                       htmlFor="reg-google-sheet"
                       className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5"
                     >
-                      Google Sheets (Opcional)
+                      Google Sheets (opcional)
                     </label>
                     <div className="relative">
                       <span
@@ -1575,7 +1583,7 @@ export default function RegisterPage() {
                         enterKeyHint="done"
                         value={googleSheetId}
                         onChange={(e) => setGoogleSheetId(e.target.value)}
-                        placeholder="Enlace o ID de tu hoja (opcional)"
+                        placeholder="URL o ID de hoja (opcional)"
                         className="w-full pl-10 pr-3 py-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-tertiary focus:outline-hidden text-xs text-white font-mono placeholder:text-slate-600"
                       />
                     </div>
@@ -1613,7 +1621,7 @@ export default function RegisterPage() {
                       type="submit"
                       disabled={loading}
                       enterKeyHint="done"
-                      className="flex-1 py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-all flex items-center justify-center gap-2 shadow-lg shadow-primary-container/10 cursor-pointer"
+                      className="flex-1 py-2.5 px-4 rounded-lg bg-primary-container text-on-primary font-bold text-sm hover:brightness-110 disabled:opacity-50 transition-[filter,opacity] duration-150 flex items-center justify-center gap-2 shadow-lg shadow-primary-container/10 cursor-pointer"
                     >
                       <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
                         how_to_reg
