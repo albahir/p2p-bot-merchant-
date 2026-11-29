@@ -709,7 +709,7 @@ export default function RegisterPage() {
                 <div
                   role="progressbar"
                   aria-valuenow={step}
-                  aria-valuemin={1}
+                  aria-valuemin={0}
                   aria-valuemax={3}
                   aria-label={`Paso ${step} de 3: ${activeStepMeta.title}`}
                   className="w-full h-1.5 rounded-full overflow-hidden bg-surface-container"

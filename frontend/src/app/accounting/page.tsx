@@ -1122,7 +1122,7 @@ export default function AccountingPage() {
         {/* 3 Tarjetas Bento de Saldos y Conciliación OCR */}
         <section className="grid grid-cols-2 lg:grid-cols-12 gap-2.5 sm:gap-4">
           {/* Card 1: Saldo Bancario Desglosado por los Bancos del Usuario */}
-          <div className="col-span-2 lg:col-span-4 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3.5">
+          <div className="col-span-2 lg:col-span-6 xl:col-span-4 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3.5">
             <div className="flex items-start justify-between gap-2 min-w-0">
               <div className="min-w-0">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 truncate">
@@ -1244,17 +1244,17 @@ export default function AccountingPage() {
           </div>
 
           {/* Card 2: Saldo USDT (P2P + Binance Pay / Depósitos / Retiros) */}
-          <div className="col-span-2 lg:col-span-4 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3">
-            <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 min-w-0">
-              <div className="min-w-0">
+          <div className="col-span-2 lg:col-span-6 xl:col-span-4 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start justify-between gap-2 min-w-0">
+              <div className="min-w-0 max-w-full">
                 <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 truncate">
                   Saldo USDT
                 </div>
-                <div className="mt-0.5 sm:mt-1 text-base sm:text-xl font-mono font-bold text-white tabular-nums whitespace-nowrap">
+                <div className="mt-0.5 sm:mt-1 text-base sm:text-lg xl:text-xl font-mono font-bold text-white tabular-nums whitespace-nowrap">
                   {displayedTheoreticalUsdt.toFixed(2)} USDT
                 </div>
               </div>
-              <div className="sm:text-right shrink-0">
+              <div className="w-full sm:w-auto sm:text-right shrink-0">
                 <label className="block text-[9px] font-mono uppercase text-slate-400">
                   Inicial USDT
                 </label>
@@ -1356,7 +1356,7 @@ export default function AccountingPage() {
           </div>
 
           {/* Card 3: Conciliación */}
-          <div className="col-span-2 lg:col-span-4 p-3.5 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col gap-3">
+          <div className="col-span-2 lg:col-span-12 xl:col-span-4 p-3.5 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col gap-3">
             <div className="flex items-center gap-2">
               <span className="material-symbols-outlined text-[18px] text-slate-400">
                 document_scanner
@@ -1382,7 +1382,7 @@ export default function AccountingPage() {
               className="hidden"
             />
 
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-2 gap-2">
               <button
                 type="button"
                 onClick={() => statementInputRef.current?.click()}
@@ -1493,7 +1493,7 @@ export default function AccountingPage() {
         {/* Pestañas Contables: Diario | Mayor | Cuadre | USDT */}
         <section className="rounded-xl bg-surface-container-low border border-[#1e2430] overflow-hidden defer-render">
           <div className="px-3 sm:px-4 py-3 border-b border-[#1e2430] flex items-center justify-between flex-wrap gap-2">
-            <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start gap-0.5 sm:gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430] text-[11px] sm:text-xs font-mono">
+            <div className="w-full sm:w-auto flex flex-wrap items-center justify-between sm:justify-start gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430] text-[11px] sm:text-xs font-mono">
               <button
                 type="button"
                 onClick={() => setActiveTab("JOURNAL")}
