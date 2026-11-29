@@ -35,8 +35,8 @@ export function computeBookFlowSummary({
       totalAds: 0,
       leftCount: 0,
       rightCount: 0,
-      leftPct: 50,
-      rightPct: 50,
+      leftPct: 0,
+      rightPct: 0,
       tone: "balanced",
       badgeLabel: "Sin anuncios activos",
     };

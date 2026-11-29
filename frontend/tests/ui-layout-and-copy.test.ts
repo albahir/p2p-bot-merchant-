@@ -103,6 +103,10 @@ test("/register uses unified brand, non-redundant step heading, and Sentence cas
     !src.includes("¡Cuenta Creada Exitosamente!"),
     "register success screen must use concise Sentence case"
   );
+  assert.ok(
+    src.includes("aria-valuemin={0}") && !src.includes("aria-valuemin={1}"),
+    "register progressbar must use aria-valuemin={0} to match step/3 visual scale"
+  );
   assert.ok(!src.includes("transition-all"), "register must use targeted GPU transitions");
 });
 
@@ -159,6 +163,11 @@ test("/ Matriz simplifies labels, fixes 3-routes mobile grid, integrates 4 KPIs,
     assert.ok(src.includes(expected), `Matriz should use simplified/fixed element: ${expected}`);
   }
 
+  assert.ok(
+    src.includes("flow.totalAds > 0"),
+    "Matriz empty book flow must hide proportional bar and show explicit empty indicator instead of 50%"
+  );
+
   for (const verbose of [
     "Tu Margen Maker (Anuncio)",
     "Comparativa Directo (Taker)",
@@ -205,7 +214,8 @@ test("/accounting simplifies redundant copy, removes IN/OUT, prevents 390px tab 
   // Simplified mobile-safe controls & 4 visible unclipped tabs at 390px + unclipped USDT card on desktop
   for (const expected of [
     "Saldo bancos (VES)",
-    "flex items-center justify-between sm:justify-start",
+    "flex flex-wrap items-center justify-between sm:justify-start",
+    "sm:flex-wrap",
     "Diario (",
     "Mayor (",
     "Cuadre",
@@ -216,8 +226,8 @@ test("/accounting simplifies redundant copy, removes IN/OUT, prevents 390px tab 
   }
 
   assert.ok(
-    !src.includes("col-span-2 lg:col-span-3 p-3 sm:p-4"),
-    "/accounting Saldo USDT card must allocate lg:col-span-4 so USDT figure and buttons never clip on desktop"
+    !src.includes("col-span-2 lg:col-span-3 p-3 sm:p-4") && src.includes("xl:col-span-4"),
+    "/accounting Saldo USDT card must allocate responsive lg:col-span-6 xl:col-span-4 so USDT figure and buttons never clip on 1024px or desktop"
   );
   assert.ok(
     !/text-white tabular-nums truncate">\s*\{displayedTheoreticalUsdt/m.test(src),

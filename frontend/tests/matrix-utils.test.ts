@@ -30,6 +30,9 @@ test("computeBookFlowSummary aligns Maker pressure badge with Maker buy/sell per
 
 test("computeBookFlowSummary handles empty book and skewed pressure states", () => {
   const empty = computeBookFlowSummary({ totalBuyAds: 0, totalSellAds: 0, isMaker: true });
+  assert.equal(empty.totalAds, 0);
+  assert.equal(empty.leftPct, 0);
+  assert.equal(empty.rightPct, 0);
   assert.equal(empty.badgeLabel, "Sin anuncios activos");
 
   const highBuy = computeBookFlowSummary({ totalBuyAds: 30, totalSellAds: 70, isMaker: true });

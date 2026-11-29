@@ -1128,15 +1128,17 @@ export default function SpreadMatrixPage() {
                     </div>
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-[11px] font-mono tabular-nums text-tertiary font-semibold">
-                        {isMaker
-                          ? `Comprando: ${flow.leftCount.toLocaleString("es-VE")} (${flow.leftPct.toFixed(1)}%)`
-                          : `Ofertas compra: ${flow.leftCount.toLocaleString("es-VE")} (${flow.leftPct.toFixed(1)}%)`}
+                        {isMaker ? "Comprando" : "Ofertas compra"}:{" "}
+                        {flow.totalAds > 0
+                          ? `${flow.leftCount.toLocaleString("es-VE")} (${flow.leftPct.toFixed(1)}%)`
+                          : "—"}
                       </span>
                       <span className="text-slate-600">•</span>
                       <span className="text-[11px] font-mono tabular-nums text-primary font-semibold">
-                        {isMaker
-                          ? `Vendiendo: ${flow.rightCount.toLocaleString("es-VE")} (${flow.rightPct.toFixed(1)}%)`
-                          : `Demandas venta: ${flow.rightCount.toLocaleString("es-VE")} (${flow.rightPct.toFixed(1)}%)`}
+                        {isMaker ? "Vendiendo" : "Demandas venta"}:{" "}
+                        {flow.totalAds > 0
+                          ? `${flow.rightCount.toLocaleString("es-VE")} (${flow.rightPct.toFixed(1)}%)`
+                          : "—"}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${pressureBadgeClass}`}
@@ -1145,23 +1147,25 @@ export default function SpreadMatrixPage() {
                       </span>
                     </div>
                   </div>
-                  <div
-                    className="w-full h-2 rounded-full bg-surface-container overflow-hidden flex"
-                    aria-label="Proporción de anuncios en el libro"
-                  >
+                  {flow.totalAds > 0 && (
                     <div
-                      className="h-full bg-tertiary transition-[width] duration-300"
-                      style={{
-                        width: `${Math.min(100, Math.max(0, flow.leftPct))}%`,
-                      }}
-                    />
-                    <div
-                      className="h-full bg-primary-container transition-[width] duration-300"
-                      style={{
-                        width: `${Math.min(100, Math.max(0, flow.rightPct))}%`,
-                      }}
-                    />
-                  </div>
+                      className="w-full h-2 rounded-full bg-surface-container overflow-hidden flex"
+                      aria-label="Proporción de anuncios en el libro"
+                    >
+                      <div
+                        className="h-full bg-tertiary transition-[width] duration-300"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, flow.leftPct))}%`,
+                        }}
+                      />
+                      <div
+                        className="h-full bg-primary-container transition-[width] duration-300"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, flow.rightPct))}%`,
+                        }}
+                      />
+                    </div>
+                  )}
                   {(orderbook.buy_month_orders_sum !== undefined ||
                     orderbook.sell_month_orders_sum !== undefined) && (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400 tabular-nums">
