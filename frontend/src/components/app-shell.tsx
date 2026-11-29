@@ -188,7 +188,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                     onFocus={() => prefetchRouteData(item.href)}
                     aria-current={isActive ? "page" : undefined}
                     onClick={() => setMobileMenuOpen(false)}
-                    className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-xs transition-all ${
+                    className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-xs transition-colors duration-150 ${
                       isActive
                         ? "bg-primary-container/12 text-primary font-semibold border-r-2 border-primary-container"
                         : "text-slate-400 hover:text-white hover:bg-surface-container-low font-medium"
@@ -272,13 +272,13 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
             <div className="grid grid-cols-2 gap-2">
               <Link
                 href="/login"
-                className="px-3 py-2 rounded-lg bg-primary-container text-on-primary font-semibold text-xs text-center hover:brightness-110 transition-all"
+                className="px-3 py-2 rounded-lg bg-primary-container text-on-primary font-semibold text-xs text-center hover:brightness-110 transition-[filter] duration-150"
               >
                 Ingresar
               </Link>
               <Link
                 href="/register"
-                className="px-3 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-slate-300 font-medium text-xs text-center hover:text-white hover:border-slate-600 transition-all"
+                className="px-3 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-slate-300 font-medium text-xs text-center hover:text-white hover:border-slate-600 transition-colors duration-150"
               >
                 Registro
               </Link>
@@ -309,7 +309,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                 type="button"
                 onClick={handleToggleBot}
                 disabled={togglingBot}
-                className="px-2.5 py-1 rounded bg-error text-white font-mono text-[11px] font-bold hover:brightness-110 transition-all shrink-0 cursor-pointer"
+                className="px-2.5 py-1 rounded bg-error text-white font-mono text-[11px] font-bold hover:brightness-110 transition-[filter] duration-150 shrink-0 cursor-pointer"
               >
                 Reanudar
               </button>
@@ -506,8 +506,8 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                 : "text-slate-300 hover:text-white"
             }`}
           >
-            <span className="material-symbols-outlined text-[20px]">verified</span>
-            <span className="truncate">Pagos</span>
+            <span className="material-symbols-outlined text-[20px]">menu_book</span>
+            <span className="truncate">Contabilidad</span>
           </Link>
           <Link
             href="/"

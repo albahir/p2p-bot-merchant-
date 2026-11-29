@@ -15,6 +15,7 @@ import {
   calculateP2PCycle,
   formatFeePct,
 } from "@/lib/p2p-calculator";
+import { computeBookFlowSummary, dedupeCanonicalBanks } from "@/lib/matrix-utils";
 import {
   ArbitrageMatrix,
   BCVRates,
@@ -95,6 +96,7 @@ export default function SpreadMatrixPage() {
     useState<Record<string, number>>({});
   const [profileMode, setProfileMode] = useState<ProfileFilterMode>("ALL_BANKS");
   const [showBankProfilePanel, setShowBankProfilePanel] = useState<boolean>(false);
+  const [showMobileFilters, setShowMobileFilters] = useState<boolean>(false);
 
   const [matrix, setMatrix] = useState<ArbitrageMatrix | null>(initialMatrix);
   const [orderbook, setOrderbook] = useState<FilteredOrderbook | null>(null);
@@ -325,6 +327,11 @@ export default function SpreadMatrixPage() {
   }, [matrix, isMaker]);
 
   const isMyBanksActive = profileMode === "MY_BANKS" && userBanks.length > 0;
+  const activeFilterCount =
+    (selectedBankChip !== "Todos" ? 1 : 0) +
+    (merchantOnly ? 1 : 0) +
+    (searchQuery.trim() ? 1 : 0) +
+    (amountUsdt !== 100 ? 1 : 0);
 
   const filteredQuotes = useMemo<RateQuote[]>(() => {
     const filtered = uniqueQuotes.filter((q) => {
@@ -456,12 +463,7 @@ export default function SpreadMatrixPage() {
   return (
     <AppShell
       title="Matriz de Bancos"
-      badge={isMaker ? "MODO MAKER" : "MODO TAKER"}
-      subtitle={
-        isMaker
-          ? "Perspectiva Comerciante (Anuncio): tasas donde publicas tus anuncios de compra y venta."
-          : "Perspectiva Ejecución Directa (Taker 0% fee): tasas al tomar anuncios ya publicados."
-      }
+      subtitle="Tasas en vivo USDT/VES y rutas entre bancos."
       actions={
         <div className="flex flex-wrap items-center gap-2">
           <PerspectiveToggle />
@@ -566,8 +568,8 @@ export default function SpreadMatrixPage() {
           </div>
         )}
 
-        {/* Fila Bento de 5 KPIs (2 por fila en móvil) */}
-        <section className="grid grid-cols-2 xl:grid-cols-5 gap-2.5 sm:gap-3">
+        {/* Fila Bento de 4 KPIs simétricos (2x2 en móvil, 4 cols en desktop) */}
+        <section className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3">
           {/* KPI 1: Tasa Oficial BCV */}
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
             <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
@@ -601,7 +603,7 @@ export default function SpreadMatrixPage() {
             </div>
           </div>
 
-          {/* KPI 3: Mejor Margen Neto */}
+          {/* KPI 3: Mejor Retorno Neto + Ganancia integrada */}
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
             <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
               <span className="truncate">Mejor retorno</span>
@@ -609,31 +611,40 @@ export default function SpreadMatrixPage() {
                 trending_up
               </span>
             </div>
-            <div
-              className={`mt-1.5 sm:mt-2 text-base sm:text-xl font-mono font-bold tabular-nums truncate ${
-                optimalRoute && optimalRoute.netRoiPct > 0
-                  ? "text-tertiary"
-                  : optimalRoute
-                  ? "text-error"
-                  : "text-slate-400"
-              }`}
-            >
-              {optimalRoute
-                ? `${optimalRoute.netRoiPct >= 0 ? "+" : ""}${optimalRoute.netRoiPct.toFixed(2)}%`
-                : "--"}
+            <div className="mt-1.5 sm:mt-2 flex items-baseline gap-1.5 min-w-0">
+              <span
+                className={`text-base sm:text-xl font-mono font-bold tabular-nums shrink-0 ${
+                  optimalRoute && optimalRoute.netRoiPct > 0
+                    ? "text-tertiary"
+                    : optimalRoute
+                    ? "text-error"
+                    : "text-slate-400"
+                }`}
+              >
+                {optimalRoute
+                  ? `${optimalRoute.netRoiPct >= 0 ? "+" : ""}${optimalRoute.netRoiPct.toFixed(2)}%`
+                  : "--"}
+              </span>
+              {optimalRoute && (
+                <span className="text-[11px] sm:text-xs font-mono font-semibold text-slate-300 tabular-nums truncate">
+                  {optimalUsdValue >= 0 ? "+" : ""}
+                  {optimalUsdValue.toFixed(2)}{" "}
+                  {valuationMode === "PARALELO" ? "USDT" : "USD"}
+                </span>
+              )}
             </div>
             <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
               {optimalRoute
-                ? `Bruto: ${optimalRoute.grossSpreadPct.toFixed(2)}% • Banco: ${optimalRoute.bankFeePct}%`
+                ? `${optimalRoute.netProfitVes >= 0 ? "+" : ""}Bs. ${optimalRoute.netProfitVes.toFixed(0)} • Bruto ${optimalRoute.grossSpreadPct.toFixed(2)}%`
                 : "Sin datos"}
             </div>
           </div>
 
           {/* KPI 4: Ruta Óptima */}
-          <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
-            <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
+          <div className="p-3 sm:p-4 rounded-xl bg-surface-container border border-primary-container/30 min-w-0">
+            <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-primary">
               <span className="truncate">Ruta óptima</span>
-              <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-primary-container shrink-0">
+              <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-primary shrink-0">
                 alt_route
               </span>
             </div>
@@ -648,40 +659,12 @@ export default function SpreadMatrixPage() {
                 : "--"}
             </div>
           </div>
-
-          {/* KPI 5: Retorno Neto Estimado */}
-          <div className="col-span-2 xl:col-span-1 p-3 sm:p-4 rounded-xl bg-surface-container border border-primary-container/30 min-w-0">
-            <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-primary">
-              <span className="truncate">
-                Ganancia ({amountUsdt} USDT)
-              </span>
-              <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-primary shrink-0">
-                payments
-              </span>
-            </div>
-            <div
-              className={`mt-1.5 sm:mt-2 text-base sm:text-xl font-mono font-bold tabular-nums truncate ${
-                optimalUsdValue > 0 ? "text-tertiary" : "text-slate-300"
-              }`}
-            >
-              {optimalRoute
-                ? `${optimalUsdValue >= 0 ? "+" : ""}${optimalUsdValue.toFixed(2)} ${
-                    valuationMode === "PARALELO" ? "USDT" : "USD BCV"
-                  }`
-                : "--"}
-            </div>
-            <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-              {optimalRoute
-                ? `${optimalRoute.netProfitVes >= 0 ? "+" : ""}Bs. ${optimalRoute.netProfitVes.toFixed(2)}`
-                : "--"}
-            </div>
-          </div>
         </section>
 
-        {/* Filtros */}
-        <section className="p-3.5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-3">
-          {/* Fila 1: Selector de Vista + Solo verificados */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 pb-2.5 border-b border-[#1e2430]">
+        {/* Filtros compactos */}
+        <section className="p-3 sm:p-3.5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-2.5">
+          {/* Fila 1: Selector de Vista + Perfil + Botón Filtros móvil */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 flex-wrap">
               {(
                 [
@@ -696,7 +679,7 @@ export default function SpreadMatrixPage() {
                     key={tab.id}
                     type="button"
                     onClick={() => setSpreadViewMode(tab.id)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                    className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
                       active
                         ? "bg-primary-container text-on-primary font-bold"
                         : "bg-surface-container text-slate-300 hover:text-white border border-[#1e2430]"
@@ -710,10 +693,10 @@ export default function SpreadMatrixPage() {
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
-              {/* Toggle Algoritmo de Recomendación: Mis Bancos vs Todos los Bancos */}
+              {/* Toggle Perfil: Mis Bancos vs Todos */}
               <div
                 role="group"
-                aria-label="Modo de recomendación por perfil bancario"
+                aria-label="Perfil bancario"
                 className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] flex items-center text-[11px] font-mono"
               >
                 <button
@@ -722,6 +705,7 @@ export default function SpreadMatrixPage() {
                   onClick={() => {
                     if (userBanks.length === 0) {
                       setShowBankProfilePanel(true);
+                      setShowMobileFilters(true);
                     } else {
                       setProfileMode("MY_BANKS");
                       setSelectedBankChip("Todos");
@@ -733,9 +717,6 @@ export default function SpreadMatrixPage() {
                       : "text-slate-400 hover:text-white"
                   }`}
                 >
-                  <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
-                    auto_awesome
-                  </span>
                   <span>Mis bancos ({userBanks.length})</span>
                 </button>
                 <button
@@ -754,6 +735,68 @@ export default function SpreadMatrixPage() {
 
               <button
                 type="button"
+                aria-expanded={showMobileFilters}
+                onClick={() => setShowMobileFilters((prev) => !prev)}
+                className={`lg:hidden px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1.5 border transition-colors cursor-pointer ${
+                  showMobileFilters || activeFilterCount > 0
+                    ? "bg-primary-container/15 border-primary-container/60 text-primary font-bold"
+                    : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
+                }`}
+              >
+                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                  filter_list
+                </span>
+                <span>
+                  Filtros{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                aria-expanded={showBankProfilePanel}
+                onClick={() => setShowBankProfilePanel((prev) => !prev)}
+                className={`hidden lg:flex px-2.5 py-1 rounded-lg text-xs font-mono items-center gap-1.5 border transition-colors cursor-pointer ${
+                  showBankProfilePanel
+                    ? "bg-primary-container/20 border-primary-container text-primary font-bold"
+                    : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
+                }`}
+              >
+                <span className="material-symbols-outlined text-[15px] text-primary" aria-hidden="true">
+                  tune
+                </span>
+                <span>Mis bancos</span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={merchantOnly}
+                onClick={() => setMerchantOnly((prev) => !prev)}
+                className={`hidden lg:flex px-2.5 py-1 rounded-lg text-xs font-mono items-center gap-1.5 border transition-colors cursor-pointer ${
+                  merchantOnly
+                    ? "bg-amber-500/20 border-amber-400/50 text-amber-300 font-bold"
+                    : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
+                }`}
+                title="Filtrar solo comerciantes verificados"
+              >
+                <span className="material-symbols-outlined text-[15px] text-amber-400">
+                  verified
+                </span>
+                <span>Verificados</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            className={
+              showMobileFilters
+                ? "space-y-2.5 pt-2.5 border-t border-[#1e2430] animate-panel-enter"
+                : "hidden lg:block space-y-2.5 pt-2.5 border-t border-[#1e2430]"
+            }
+          >
+            {/* Botones de configuración rápida en móvil */}
+            <div className="flex lg:hidden items-center gap-2 flex-wrap">
+              <button
+                type="button"
                 aria-expanded={showBankProfilePanel}
                 onClick={() => setShowBankProfilePanel((prev) => !prev)}
                 className={`px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1.5 border transition-colors cursor-pointer ${
@@ -765,151 +808,147 @@ export default function SpreadMatrixPage() {
                 <span className="material-symbols-outlined text-[15px] text-primary" aria-hidden="true">
                   tune
                 </span>
-                <span>Configurar bancos</span>
+                <span>Elegir bancos</span>
               </button>
 
               <button
                 type="button"
                 aria-pressed={merchantOnly}
                 onClick={() => setMerchantOnly((prev) => !prev)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1.5 border transition-colors ${
+                className={`px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1.5 border transition-colors cursor-pointer ${
                   merchantOnly
                     ? "bg-amber-500/20 border-amber-400/50 text-amber-300 font-bold"
                     : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
                 }`}
-                title="Filtrar solo comerciantes verificados"
               >
                 <span className="material-symbols-outlined text-[15px] text-amber-400">
                   verified
                 </span>
-                <span>Solo verificados</span>
+                <span>Verificados</span>
               </button>
             </div>
-          </div>
 
-          {/* Panel Desplegable de Perfil Bancario del Usuario */}
-          {showBankProfilePanel && (
-            <div className="p-3 rounded-xl bg-surface-container-lowest border border-primary-container/35 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                <div className="flex items-center gap-1.5 text-white font-semibold">
-                  <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">
-                    account_balance
-                  </span>
-                  <span>Selecciona los bancos con los que operas (personaliza tus spreads y saldos):</span>
+            {/* Panel Desplegable de Perfil Bancario del Usuario */}
+            {showBankProfilePanel && (
+              <div className="p-3 rounded-xl bg-surface-container-lowest border border-primary-container/35 space-y-2.5 animate-panel-enter">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-1.5 text-white font-semibold">
+                    <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">
+                      account_balance
+                    </span>
+                    <span>Selecciona tus bancos:</span>
+                  </div>
+                  <Link
+                    href="/accounting"
+                    className="text-[11px] font-mono text-primary hover:underline flex items-center gap-1"
+                  >
+                    <span>Saldos en Contabilidad</span>
+                    <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                      north_east
+                    </span>
+                  </Link>
                 </div>
-                <Link
-                  href="/accounting"
-                  className="text-[11px] font-mono text-primary hover:underline flex items-center gap-1"
-                >
-                  <span>Editar saldos en Contabilidad</span>
-                  <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
-                    north_east
-                  </span>
-                </Link>
+                <div className="flex flex-wrap gap-1.5">
+                  {VENEZUELAN_BANK_CATALOG.map((bankOpt) => {
+                    const active = userBanks.includes(bankOpt);
+                    const bal = resolveUserBankBalance(bankOpt, userBankBalances);
+                    return (
+                      <button
+                        key={bankOpt}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => handleToggleMyBank(bankOpt)}
+                        className={`px-2.5 py-1 rounded-lg text-xs font-mono transition-colors flex items-center gap-1.5 cursor-pointer ${
+                          active
+                            ? "bg-primary-container text-on-primary font-bold"
+                            : "bg-surface-container text-slate-400 hover:text-white border border-[#1e2430]"
+                        }`}
+                      >
+                        <span>{active ? "★" : "+"}</span>
+                        <BankLogo bankName={bankOpt} size={15} />
+                        <span>{bankOpt}</span>
+                        {active && bal > 0 && (
+                          <span className="px-1.5 py-0.2 rounded bg-black/25 text-[10px] tabular-nums">
+                            Bs. {bal.toLocaleString("es-VE", { maximumFractionDigits: 0 })}
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <div className="flex flex-wrap gap-1.5">
-                {VENEZUELAN_BANK_CATALOG.map((bankOpt) => {
-                  const active = userBanks.includes(bankOpt);
-                  const bal = resolveUserBankBalance(bankOpt, userBankBalances);
+            )}
+
+            {/* Chips de Bancos + Búsqueda + Monto Operativo en USDT */}
+            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                {BANK_FILTERS.map((bank) => {
+                  const active = selectedBankChip === bank;
                   return (
                     <button
-                      key={bankOpt}
+                      key={bank}
                       type="button"
-                      aria-pressed={active}
-                      onClick={() => handleToggleMyBank(bankOpt)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-mono transition-colors flex items-center gap-1.5 cursor-pointer ${
+                      onClick={() => setSelectedBankChip(bank)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
                         active
-                          ? "bg-primary-container text-on-primary font-bold"
+                          ? "bg-primary-container text-on-primary font-semibold"
                           : "bg-surface-container text-slate-400 hover:text-white border border-[#1e2430]"
                       }`}
                     >
-                      <span>{active ? "★" : "+"}</span>
-                      <BankLogo bankName={bankOpt} size={15} />
-                      <span>{bankOpt}</span>
-                      {active && bal > 0 && (
-                        <span className="px-1.5 py-0.2 rounded bg-black/25 text-[10px] tabular-nums">
-                          Bs. {bal.toLocaleString("es-VE", { maximumFractionDigits: 0 })}
-                        </span>
-                      )}
+                      {bank !== "Todos" && <BankLogo bankName={bank} size={15} />}
+                      <span>{bank}</span>
                     </button>
                   );
                 })}
               </div>
-            </div>
-          )}
 
-          {/* Fila 2: Chips de Bancos + Búsqueda + Monto Operativo en USDT */}
-          <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3">
-            {/* Izquierda: Activo Fijo USDT + Chips de Bancos */}
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="px-2.5 py-1.5 rounded-lg bg-tertiary/15 border border-tertiary/30 text-tertiary text-xs font-mono font-bold flex items-center gap-1.5">
-                <span className="w-2 h-2 rounded-full bg-tertiary" />
-                USDT
-              </span>
-              <div className="h-5 w-px bg-[#1e2430] mx-1 hidden sm:block" />
-              {BANK_FILTERS.map((bank) => {
-                const active = selectedBankChip === bank;
-                return (
-                  <button
-                    key={bank}
-                    type="button"
-                    onClick={() => setSelectedBankChip(bank)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
-                      active
-                        ? "bg-primary-container text-on-primary font-semibold"
-                        : "bg-surface-container text-slate-400 hover:text-white border border-[#1e2430]"
-                    }`}
-                  >
-                    {bank !== "Todos" && <BankLogo bankName={bank} size={15} />}
-                    <span>{bank}</span>
-                  </button>
-                );
-              })}
-            </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="relative w-full sm:w-44">
+                  <span className="material-symbols-outlined text-[16px] text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2">
+                    search
+                  </span>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Buscar banco..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-xs text-white placeholder:text-slate-500"
+                  />
+                </div>
 
-            {/* Derecha: Búsqueda + Selector de Monto USDT */}
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <div className="relative w-full sm:w-auto">
-                <span className="material-symbols-outlined text-[16px] text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2">
-                  search
-                </span>
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Filtrar banco..."
-                  className="w-full sm:w-44 pl-8 pr-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-xs text-white placeholder:text-slate-500"
-                />
-              </div>
-
-              <div className="flex items-center gap-1.5 flex-wrap bg-surface-container p-1 rounded-lg border border-[#1e2430]">
-                <span className="px-2 text-[10px] font-mono uppercase text-slate-300">
-                  Monto USDT:
-                </span>
-                <BankAmountInput
-                  value={amountUsdt}
-                  onChange={setAmountUsdt}
-                  onCommit={(val) => setDebouncedUsdt(val > 0 ? val : 100)}
-                  ariaLabel="Monto Operativo en USDT"
-                  className="w-24 px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-right text-[11px] font-mono font-bold text-primary tabular-nums"
-                />
-                {TICKET_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => {
-                      setAmountUsdt(preset);
-                      setDebouncedUsdt(preset);
-                    }}
-                    className={`px-2 py-0.5 rounded text-[11px] font-mono tabular-nums transition-colors ${
-                      amountUsdt === preset
-                        ? "bg-primary-container text-on-primary font-bold"
-                        : "text-slate-300 hover:text-white"
-                    }`}
-                  >
-                    {preset}
-                  </button>
-                ))}
+                <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 bg-surface-container p-1.5 sm:p-1 rounded-lg border border-[#1e2430]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="px-1.5 text-[10px] font-mono uppercase text-slate-300 whitespace-nowrap">
+                      Monto USDT
+                    </span>
+                    <BankAmountInput
+                      value={amountUsdt}
+                      onChange={setAmountUsdt}
+                      onCommit={(val) => setDebouncedUsdt(val > 0 ? val : 100)}
+                      ariaLabel="Monto Operativo en USDT"
+                      className="w-24 px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-right text-[11px] font-mono font-bold text-primary tabular-nums"
+                    />
+                  </div>
+                  <div className="grid grid-cols-5 sm:flex items-center gap-1">
+                    {TICKET_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        onClick={() => {
+                          setAmountUsdt(preset);
+                          setDebouncedUsdt(preset);
+                        }}
+                        className={`px-2 py-0.5 rounded text-[11px] font-mono text-center tabular-nums transition-colors cursor-pointer ${
+                          amountUsdt === preset
+                            ? "bg-primary-container text-on-primary font-bold"
+                            : "text-slate-300 hover:text-white"
+                        }`}
+                      >
+                        {preset}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
           </div>
@@ -955,9 +994,7 @@ export default function SpreadMatrixPage() {
                   candlestick_chart
                 </span>
                 <h2 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
-                  <span>
-                    {isMaker ? "Libro de anuncios (Vista Maker)" : "Libro de anuncios (Vista Taker)"}
-                  </span>
+                  <span>Libro de anuncios</span>
                   <span className="px-2 py-0.5 rounded bg-primary-container/20 text-primary text-[10px] font-mono inline-flex items-center gap-1.5">
                     {selectedBankChip !== "Todos" && (
                       <BankLogo bankName={selectedBankChip} size={14} />
@@ -976,9 +1013,9 @@ export default function SpreadMatrixPage() {
                   )}&buyRate=${entryBestPrice.toFixed(2)}&sellBank=${encodeURIComponent(
                     selectedBankChip === "Todos" ? "Pago Móvil" : selectedBankChip
                   )}&sellRate=${exitBestPrice.toFixed(2)}&amount=${amountUsdt}&role=${perspective}`}
-                  className="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-mono font-bold flex items-center gap-1.5 hover:brightness-110 transition-all"
+                  className="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-mono font-bold flex items-center gap-1.5 hover:brightness-110 transition-[filter] duration-150"
                 >
-                  <span>{isMaker ? "Simular como Maker" : "Simular como Taker"}</span>
+                  <span>Simular</span>
                   <span className="material-symbols-outlined text-[15px]">calculate</span>
                 </Link>
               )}
@@ -989,7 +1026,7 @@ export default function SpreadMatrixPage() {
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
                 <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
                   <div className="text-[10px] font-mono uppercase text-slate-400 truncate">
-                    {isMaker ? "Tu Compra (Anuncio)" : "Compra Directa (Taker)"}
+                    {isMaker ? "Tu compra" : "Compra directa"}
                   </div>
                   <div className="mt-1 text-base sm:text-lg font-mono font-bold text-tertiary tabular-nums truncate">
                     {entryBestPrice > 0 ? `Bs. ${entryBestPrice.toFixed(2)}` : "--"}
@@ -1003,7 +1040,7 @@ export default function SpreadMatrixPage() {
 
                 <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
                   <div className="text-[10px] font-mono uppercase text-slate-400 truncate">
-                    {isMaker ? "Tu Venta (Anuncio)" : "Venta Directa (Taker)"}
+                    {isMaker ? "Tu venta" : "Venta directa"}
                   </div>
                   <div className="mt-1 text-base sm:text-lg font-mono font-bold text-primary tabular-nums truncate">
                     {exitBestPrice > 0 ? `Bs. ${exitBestPrice.toFixed(2)}` : "--"}
@@ -1017,7 +1054,7 @@ export default function SpreadMatrixPage() {
 
                 <div className="p-3 rounded-lg bg-surface-container border border-primary-container/35 min-w-0">
                   <div className="text-[10px] font-mono uppercase text-primary truncate">
-                    {isMaker ? "Tu Margen Maker (Anuncio)" : "Tu Margen Taker (Directo)"}
+                    {isMaker ? "Margen Maker" : "Margen Taker"}
                   </div>
                   <div
                     className={`mt-1 text-sm sm:text-lg font-mono font-bold tabular-nums truncate ${
@@ -1036,7 +1073,7 @@ export default function SpreadMatrixPage() {
 
                 <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
                   <div className="text-[10px] font-mono uppercase text-slate-400 truncate">
-                    {isMaker ? "Comparativa Directo (Taker)" : "Comparativa con Anuncio"}
+                    {isMaker ? "Ref. Taker" : "Ref. Maker"}
                   </div>
                   <div
                     className={`mt-1 text-sm sm:text-lg font-mono font-bold tabular-nums truncate ${
@@ -1063,19 +1100,17 @@ export default function SpreadMatrixPage() {
             {orderbook && (() => {
               const totalBuy = orderbook.total_buy_ads ?? orderbook.buy_ads.length;
               const totalSell = orderbook.total_sell_ads ?? orderbook.sell_ads.length;
-              const totalAds = totalBuy + totalSell;
-              const buyShare =
-                orderbook.buy_ads_share_pct ??
-                (totalAds > 0 ? Math.round((totalBuy / totalAds) * 1000) / 10 : 50);
-              const sellShare =
-                orderbook.sell_ads_share_pct ??
-                (totalAds > 0 ? Math.round((totalSell / totalAds) * 1000) / 10 : 50);
-              const pressureLabel = orderbook.market_pressure_label || "Equilibrado";
-              const pressureBadgeClass = pressureLabel.toLowerCase().includes("compra")
-                ? "bg-tertiary/15 text-tertiary border-tertiary/30"
-                : pressureLabel.toLowerCase().includes("venta")
-                ? "bg-primary-container/15 text-primary border-primary-container/30"
-                : "bg-surface-container text-slate-300 border-[#263042]";
+              const flow = computeBookFlowSummary({
+                totalBuyAds: totalBuy,
+                totalSellAds: totalSell,
+                isMaker,
+              });
+              const pressureBadgeClass =
+                flow.tone === "buy"
+                  ? "bg-tertiary/15 text-tertiary border-tertiary/30"
+                  : flow.tone === "sell"
+                  ? "bg-primary-container/15 text-primary border-primary-container/30"
+                  : "bg-surface-container text-slate-300 border-[#263042]";
 
               return (
                 <div className="p-3 rounded-lg bg-surface-container-lowest border border-[#1e2430] space-y-2">
@@ -1085,28 +1120,28 @@ export default function SpreadMatrixPage() {
                         stacked_bar_chart
                       </span>
                       <span className="font-semibold text-white">
-                        Flujo activo en {selectedBankChip}:
+                        Flujo en {selectedBankChip}:
                       </span>
                       <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                        {totalAds.toLocaleString("es-VE")} anuncios
+                        {flow.totalAds.toLocaleString("es-VE")} anuncios
                       </span>
                     </div>
                     <div className="flex items-center gap-2 flex-wrap">
                       <span className="text-[11px] font-mono tabular-nums text-tertiary font-semibold">
                         {isMaker
-                          ? `Comprando USDT: ${totalSell.toLocaleString("es-VE")} (${sellShare.toFixed(1)}%)`
-                          : `Ofertas Compra: ${totalBuy.toLocaleString("es-VE")} (${buyShare.toFixed(1)}%)`}
+                          ? `Comprando: ${flow.leftCount.toLocaleString("es-VE")} (${flow.leftPct.toFixed(1)}%)`
+                          : `Ofertas compra: ${flow.leftCount.toLocaleString("es-VE")} (${flow.leftPct.toFixed(1)}%)`}
                       </span>
                       <span className="text-slate-600">•</span>
                       <span className="text-[11px] font-mono tabular-nums text-primary font-semibold">
                         {isMaker
-                          ? `Vendiendo USDT: ${totalBuy.toLocaleString("es-VE")} (${buyShare.toFixed(1)}%)`
-                          : `Demandas Venta: ${totalSell.toLocaleString("es-VE")} (${sellShare.toFixed(1)}%)`}
+                          ? `Vendiendo: ${flow.rightCount.toLocaleString("es-VE")} (${flow.rightPct.toFixed(1)}%)`
+                          : `Demandas venta: ${flow.rightCount.toLocaleString("es-VE")} (${flow.rightPct.toFixed(1)}%)`}
                       </span>
                       <span
                         className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${pressureBadgeClass}`}
                       >
-                        {pressureLabel}
+                        {flow.badgeLabel}
                       </span>
                     </div>
                   </div>
@@ -1115,15 +1150,15 @@ export default function SpreadMatrixPage() {
                     aria-label="Proporción de anuncios en el libro"
                   >
                     <div
-                      className="h-full bg-tertiary transition-all duration-300"
+                      className="h-full bg-tertiary transition-[width] duration-300"
                       style={{
-                        width: `${Math.min(100, Math.max(0, isMaker ? sellShare : buyShare))}%`,
+                        width: `${Math.min(100, Math.max(0, flow.leftPct))}%`,
                       }}
                     />
                     <div
-                      className="h-full bg-primary-container transition-all duration-300"
+                      className="h-full bg-primary-container transition-[width] duration-300"
                       style={{
-                        width: `${Math.min(100, Math.max(0, isMaker ? buyShare : sellShare))}%`,
+                        width: `${Math.min(100, Math.max(0, flow.rightPct))}%`,
                       }}
                     />
                   </div>
@@ -1131,13 +1166,13 @@ export default function SpreadMatrixPage() {
                     orderbook.sell_month_orders_sum !== undefined) && (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400 tabular-nums">
                       <span>
-                        {isMaker ? "Competencia Compra:" : "Top Ofertas Compra:"}{" "}
-                        {(isMaker ? orderbook.sell_merchants_count : orderbook.buy_merchants_count) ?? 0} verificados •{" "}
+                        {isMaker ? "Comp. compra:" : "Top ofertas:"}{" "}
+                        {(isMaker ? orderbook.sell_merchants_count : orderbook.buy_merchants_count) ?? 0} verif. •{" "}
                         {((isMaker ? orderbook.sell_month_orders_sum : orderbook.buy_month_orders_sum) ?? 0).toLocaleString("es-VE")} órds/mes
                       </span>
                       <span>
-                        {isMaker ? "Competencia Venta:" : "Top Demandas Venta:"}{" "}
-                        {(isMaker ? orderbook.buy_merchants_count : orderbook.sell_merchants_count) ?? 0} verificados •{" "}
+                        {isMaker ? "Comp. venta:" : "Top demandas:"}{" "}
+                        {(isMaker ? orderbook.buy_merchants_count : orderbook.sell_merchants_count) ?? 0} verif. •{" "}
                         {((isMaker ? orderbook.buy_month_orders_sum : orderbook.sell_month_orders_sum) ?? 0).toLocaleString("es-VE")} órds/mes
                       </span>
                     </div>
@@ -1146,7 +1181,7 @@ export default function SpreadMatrixPage() {
               );
             })()}
 
-            {/* Dos Columnas adaptadas a Maker (tu competencia comprando / vendiendo) o Taker (ofertas / demandas directas) */}
+            {/* Dos Columnas adaptadas a Maker (competencia) o Taker (directo) */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               {/* Columna Izquierda: ENTRADA (COMPRA DE USDT) */}
               <div className="rounded-lg bg-surface-container-lowest border border-[#1e2430] overflow-hidden">
@@ -1155,14 +1190,14 @@ export default function SpreadMatrixPage() {
                     <span className="w-2 h-2 rounded-full bg-tertiary shrink-0" />
                     <span className="text-xs font-bold text-white truncate">
                       {isMaker
-                        ? "1. Tu Compra Maker (Competencia comprando USDT)"
-                        : "1. Comprar USDT Directo (Ofertas disponibles)"}
+                        ? "Compra · Competencia"
+                        : "Comprar USDT (Ofertas)"}
                     </span>
                   </div>
                   <span className="text-[10px] font-mono text-tertiary tabular-nums shrink-0">
                     {totalEntryAds > entryAds.length
-                      ? `${entryAds.length} de ${totalEntryAds.toLocaleString("es-VE")} activos`
-                      : `${totalEntryAds} anuncios`}
+                      ? `${entryAds.length} de ${totalEntryAds.toLocaleString("es-VE")}`
+                      : `${totalEntryAds} anunc.`}
                   </span>
                 </div>
 
@@ -1206,9 +1241,9 @@ export default function SpreadMatrixPage() {
                             </span>
                           </div>
                           <div className="mt-1 flex items-center gap-1 flex-wrap">
-                            {ad.banks.map((b) => (
+                            {dedupeCanonicalBanks(ad.banks).map((b) => (
                               <span
-                                key={`${ad.adv_no}-${b}`}
+                                key={`entry-${ad.adv_no}-${b}`}
                                 className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-300 inline-flex items-center gap-1"
                               >
                                 <BankLogo bankName={b} size={13} />
@@ -1248,14 +1283,14 @@ export default function SpreadMatrixPage() {
                     <span className="w-2 h-2 rounded-full bg-primary shrink-0" />
                     <span className="text-xs font-bold text-white truncate">
                       {isMaker
-                        ? "2. Tu Venta Maker (Competencia vendiendo USDT)"
-                        : "2. Vender USDT Directo (Demandas disponibles)"}
+                        ? "Venta · Competencia"
+                        : "Vender USDT (Demandas)"}
                     </span>
                   </div>
                   <span className="text-[10px] font-mono text-primary tabular-nums shrink-0">
                     {totalExitAds > exitAds.length
-                      ? `${exitAds.length} de ${totalExitAds.toLocaleString("es-VE")} activos`
-                      : `${totalExitAds} anuncios`}
+                      ? `${exitAds.length} de ${totalExitAds.toLocaleString("es-VE")}`
+                      : `${totalExitAds} anunc.`}
                   </span>
                 </div>
 
@@ -1299,9 +1334,9 @@ export default function SpreadMatrixPage() {
                             </span>
                           </div>
                           <div className="mt-1 flex items-center gap-1 flex-wrap">
-                            {ad.banks.map((b) => (
+                            {dedupeCanonicalBanks(ad.banks).map((b) => (
                               <span
-                                key={`${ad.adv_no}-${b}`}
+                                key={`exit-${ad.adv_no}-${b}`}
                                 className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-300 inline-flex items-center gap-1"
                               >
                                 <BankLogo bankName={b} size={13} />
@@ -1317,11 +1352,11 @@ export default function SpreadMatrixPage() {
                           </div>
                           <Link
                             href={`/calculator?buyBank=${encodeURIComponent(
-                              entryAds[0]?.banks[0] || ad.banks[0] || selectedBankChip
+                              dedupeCanonicalBanks(entryAds[0]?.banks || ad.banks)[0] || selectedBankChip
                             )}&buyRate=${(entryBestPrice || ad.price).toFixed(
                               2
                             )}&sellBank=${encodeURIComponent(
-                              ad.banks[0] || selectedBankChip
+                              dedupeCanonicalBanks(ad.banks)[0] || selectedBankChip
                             )}&sellRate=${ad.price.toFixed(2)}&amount=${amountUsdt}&role=${perspective}`}
                             className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-primary-container/20 hover:bg-primary-container/30 text-primary text-[10px] font-mono font-semibold"
                           >
@@ -1349,11 +1384,6 @@ export default function SpreadMatrixPage() {
               <h2 className="text-sm font-bold text-white">
                 Tasas por banco ({amountUsdt} USDT)
               </h2>
-              {isMyBanksActive && (
-                <span className="px-2 py-0.5 rounded bg-primary-container/20 border border-primary-container/40 text-primary text-[10px] font-mono font-bold">
-                  ★ Adaptado a tus bancos ({userBanks.length})
-                </span>
-              )}
             </div>
             <div className="flex items-center gap-2">
               {userBanks.length > 0 && (
@@ -1364,11 +1394,11 @@ export default function SpreadMatrixPage() {
                   }
                   className="text-[11px] font-mono text-primary hover:underline cursor-pointer"
                 >
-                  {isMyBanksActive ? "Ver todos los bancos" : "Filtrar por mis bancos"}
+                  {isMyBanksActive ? "Ver todos" : "Solo mis bancos"}
                 </button>
               )}
               <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                {filteredQuotes.length} métodos
+                {filteredQuotes.length} bancos
               </span>
             </div>
           </div>
@@ -1445,26 +1475,29 @@ export default function SpreadMatrixPage() {
                           : "bg-surface-container border-[#1e2430]"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-1.5 min-w-0">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <button
-                            type="button"
-                            onClick={() => togglePinBank(q.bank_name)}
-                            aria-label={`Fijar ${q.bank_name}`}
-                            className={`p-0.5 rounded shrink-0 cursor-pointer ${
-                              isPinned ? "text-primary" : "text-slate-500 hover:text-white"
-                            }`}
-                          >
-                            <span className="material-symbols-outlined text-[14px]">push_pin</span>
-                          </button>
-                          <BankLogo bankName={q.bank_name} size={22} />
-                          <span className="text-xs font-bold text-white truncate" title={q.bank_name}>
+                      <div className="flex items-start justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                          <BankLogo bankName={q.bank_name} size={20} />
+                          <span className="text-[11px] font-bold text-white leading-tight line-clamp-2" title={q.bank_name}>
                             {q.bank_name}
                           </span>
                         </div>
+                        <button
+                          type="button"
+                          onClick={() => togglePinBank(q.bank_name)}
+                          aria-label={`Fijar ${q.bank_name}`}
+                          className={`p-0.5 rounded shrink-0 cursor-pointer ${
+                            isPinned ? "text-primary" : "text-slate-500 hover:text-white"
+                          }`}
+                        >
+                          <span className="material-symbols-outlined text-[14px]">push_pin</span>
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1 text-[9px] font-mono min-w-0">
                         {hasBothSides ? (
                           <span
-                            className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold shrink-0 ${
+                            className={`px-1.5 py-0.2 rounded text-[10px] font-bold shrink-0 ${
                               isPositive ? "bg-tertiary/15 text-tertiary" : "bg-error/15 text-error"
                             }`}
                           >
@@ -1472,27 +1505,23 @@ export default function SpreadMatrixPage() {
                             {q.spread_pct.toFixed(2)}%
                           </span>
                         ) : (
-                          <span className="text-[9px] font-mono text-slate-500 shrink-0">1 punta</span>
+                          <span className="text-slate-500 shrink-0">1 punta</span>
                         )}
-                      </div>
-
-                      {isMyBank && (
-                        <div className="flex items-center justify-between gap-1 text-[9px] font-mono">
-                          <span className="px-1.5 py-0.2 rounded bg-primary-container/20 text-primary font-bold">
+                        {!isMyBanksActive && isMyBank ? (
+                          <span className="px-1.5 py-0.2 rounded bg-primary-container/20 text-primary font-bold truncate">
                             ★ Tu banco
                           </span>
-                          {myBalanceVes > 0 && (
-                            <span className="text-emerald-300 tabular-nums truncate">
-                              Bs. {myBalanceVes.toLocaleString("es-VE", { maximumFractionDigits: 0 })}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                        ) : isMyBank && myBalanceVes > 0 ? (
+                          <span className="text-emerald-300 tabular-nums truncate">
+                            Bs. {myBalanceVes.toLocaleString("es-VE", { maximumFractionDigits: 0 })}
+                          </span>
+                        ) : null}
+                      </div>
 
                       <div className="grid grid-cols-2 gap-1.5 p-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-[11px] font-mono tabular-nums">
                         <div className="min-w-0">
                           <div className="text-[9px] text-slate-400 uppercase truncate">
-                            {isMaker ? "Tu Compra" : "Compra Dir."}
+                            {isMaker ? "Compra" : "Compra dir."}
                           </div>
                           <div className="text-slate-200 font-semibold truncate">
                             {q.buy_rate > 0 ? q.buy_rate.toFixed(2) : "--"}
@@ -1500,7 +1529,7 @@ export default function SpreadMatrixPage() {
                         </div>
                         <div className="border-l border-[#1e2430] pl-1.5 min-w-0">
                           <div className="text-[9px] text-slate-400 uppercase truncate">
-                            {isMaker ? "Tu Venta" : "Venta Dir."}
+                            {isMaker ? "Venta" : "Venta dir."}
                           </div>
                           <div className="text-primary font-semibold truncate">
                             {q.sell_rate > 0 ? q.sell_rate.toFixed(2) : "--"}
@@ -1536,20 +1565,20 @@ export default function SpreadMatrixPage() {
             <table className="w-full text-left border-collapse">
               <thead className="sticky top-0 z-10 bg-surface-container">
                 <tr className="border-b border-[#1e2430] bg-surface-container/95 text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                  <th scope="col" className="py-3 px-4">Banco / Canal VES</th>
+                  <th scope="col" className="py-3 px-4">Banco</th>
                   <th scope="col" className="py-3 px-4 text-right">
-                    {isMaker ? "Tu Compra Maker (Bs)" : "Compra Directa (Bs)"}
+                    {isMaker ? "Compra Maker (Bs)" : "Compra directa (Bs)"}
                   </th>
                   <th scope="col" className="py-3 px-4 text-right">
-                    {isMaker ? "Tu Venta Maker (Bs)" : "Venta Directa (Bs)"}
+                    {isMaker ? "Venta Maker (Bs)" : "Venta directa (Bs)"}
                   </th>
                   <th scope="col" className="py-3 px-4 text-right">
-                    {isMaker ? "Margen Maker" : "Margen Directo"}
+                    Margen
                   </th>
                   <th scope="col" className="py-3 px-4 text-right">
                     Ganancia ({amountUsdt} USDT)
                   </th>
-                  <th scope="col" className="py-3 px-4">Liquidez / Anuncios</th>
+                  <th scope="col" className="py-3 px-4">Liquidez</th>
                   <th scope="col" className="py-3 px-4 text-right">Simulador</th>
                 </tr>
               </thead>
@@ -1755,7 +1784,7 @@ export default function SpreadMatrixPage() {
                           <Link
                             href={simHref}
                             title={`Simular compra en ${q.bank_name} y venta óptima en ${bestTargetBank}`}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-container-high hover:bg-primary-container text-slate-200 hover:text-on-primary border border-slate-700 hover:border-primary-container text-[11px] font-mono font-semibold transition-all whitespace-nowrap"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-surface-container-high hover:bg-primary-container text-slate-200 hover:text-on-primary border border-slate-700 hover:border-primary-container text-[11px] font-mono font-semibold transition-colors duration-150 whitespace-nowrap"
                           >
                             <span>Simular</span>
                             <span className="material-symbols-outlined text-[14px]">
@@ -1773,7 +1802,7 @@ export default function SpreadMatrixPage() {
         </section>
         )}
 
-        {/* Mejores 3 Rutas (En móvil: #1 destacada arriba y #2 + #3 lado a lado en una línea) */}
+        {/* Mejores 3 Rutas (1 columna completa en móvil sin recorte, 3 en escritorio) */}
         <section className="space-y-3 defer-render">
           <div className="flex items-center justify-between flex-wrap gap-2">
             <h2 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
@@ -1781,15 +1810,6 @@ export default function SpreadMatrixPage() {
                 hub
               </span>
               <span>Mejores 3 rutas</span>
-              {isMyBanksActive ? (
-                <span className="px-2 py-0.5 rounded bg-primary-container/20 border border-primary-container/40 text-primary text-[10px] font-mono">
-                  ★ Adaptado a tus bancos
-                </span>
-              ) : (
-                <span className="px-2 py-0.5 rounded bg-surface-container text-slate-400 text-[10px] font-mono">
-                  Todos los bancos
-                </span>
-              )}
               {isMaker && (
                 <div className="inline-flex items-center gap-1 bg-surface-container border border-[#1e2430] rounded-lg px-1.5 py-0.5">
                   <BinanceTierBadge tier={merchantTier} size={15} />
@@ -1816,12 +1836,12 @@ export default function SpreadMatrixPage() {
                 }
                 className="text-xs font-mono text-primary hover:underline cursor-pointer"
               >
-                {isMyBanksActive ? "Cambiar a Todos los bancos" : "Adaptar a Mis bancos"}
+                {isMyBanksActive ? "Ver todos" : "Solo mis bancos"}
               </button>
             )}
           </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3.5">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
             {topRoutes.map((route, idx) => {
               const simUrl = `/calculator?buyBank=${encodeURIComponent(
                 route.buyBank
@@ -1832,18 +1852,16 @@ export default function SpreadMatrixPage() {
               return (
                 <article
                   key={route.id}
-                  className={`${
-                    idx === 0 ? "col-span-2 lg:col-span-1" : "col-span-1"
-                  } p-3 sm:p-4 rounded-xl border min-w-0 flex flex-col justify-between gap-2.5 sm:gap-4 ${
+                  className={`p-3.5 sm:p-4 rounded-xl border min-w-0 flex flex-col justify-between gap-3 sm:gap-4 ${
                     idx === 0
                       ? "bg-surface-container border-primary-container/40"
                       : "bg-surface-container-low border-[#1e2430]"
                   }`}
                 >
                   <div className="min-w-0">
-                    <div className="flex items-center justify-between gap-1.5 mb-2 sm:mb-3 min-w-0">
+                    <div className="flex items-center justify-between gap-1.5 mb-2.5 sm:mb-3 min-w-0">
                       <span
-                        className={`px-1.5 sm:px-2 py-0.5 rounded text-[9px] sm:text-[10px] font-mono font-bold uppercase truncate ${
+                        className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase truncate ${
                           idx === 0
                             ? "bg-primary-container text-on-primary"
                             : "bg-surface-container-high text-slate-300"
@@ -1852,7 +1870,7 @@ export default function SpreadMatrixPage() {
                         #{idx + 1} {route.isSameBank ? "Intrabanco 0%" : "Interbanco 0,30%"}
                       </span>
                       <span
-                        className={`text-xs sm:text-sm font-mono font-bold tabular-nums shrink-0 ${
+                        className={`text-sm font-mono font-bold tabular-nums shrink-0 ${
                           route.netRoiPct > 0 ? "text-tertiary" : "text-error"
                         }`}
                       >
@@ -1878,10 +1896,10 @@ export default function SpreadMatrixPage() {
                       </div>
                     )}
 
-                    <div className="grid grid-cols-2 gap-1.5 sm:gap-2 p-2 sm:p-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-[11px] sm:text-xs">
+                    <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs">
                       <div className="min-w-0">
-                        <div className="text-[9px] sm:text-[10px] font-mono text-slate-400 truncate">
-                          {isMaker ? "1. TU COMPRA (ANUNCIO)" : "1. COMPRA DIRECTA"}
+                        <div className="text-[10px] font-mono text-slate-400 truncate">
+                          Compras en
                         </div>
                         <div className="font-semibold text-white truncate mt-0.5 flex items-center gap-1.5">
                           <BankLogo bankName={route.buyBank} size={18} />
@@ -1891,9 +1909,9 @@ export default function SpreadMatrixPage() {
                           Bs. {route.buyRate.toFixed(2)}
                         </div>
                       </div>
-                      <div className="border-l border-[#1e2430] pl-1.5 sm:pl-2.5 min-w-0">
-                        <div className="text-[9px] sm:text-[10px] font-mono text-slate-400 truncate">
-                          {isMaker ? "2. TU VENTA (ANUNCIO)" : "2. VENTA DIRECTA"}
+                      <div className="border-l border-[#1e2430] pl-2.5 min-w-0">
+                        <div className="text-[10px] font-mono text-slate-400 truncate">
+                          Vendes en
                         </div>
                         <div className="font-semibold text-white truncate mt-0.5 flex items-center gap-1.5">
                           <BankLogo bankName={route.sellBank} size={18} />
@@ -1906,8 +1924,8 @@ export default function SpreadMatrixPage() {
                     </div>
                   </div>
 
-                  <div className="flex items-center justify-between gap-1.5 pt-2 border-t border-[#1e2430] min-w-0">
-                    <div className="text-[11px] sm:text-xs font-mono tabular-nums truncate">
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#1e2430] min-w-0">
+                    <div className="text-xs font-mono tabular-nums truncate">
                       <span className="text-slate-400">Neto: </span>
                       <span
                         className={`font-bold ${
@@ -1920,7 +1938,7 @@ export default function SpreadMatrixPage() {
                     </div>
                     <Link
                       href={simUrl}
-                      className={`px-2.5 sm:px-3 py-1 sm:py-1.5 rounded-lg text-[11px] sm:text-xs font-bold transition-all flex items-center gap-1 shrink-0 ${
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-[filter,border-color,color] duration-150 flex items-center gap-1 shrink-0 ${
                         idx === 0
                           ? "bg-primary-container text-on-primary hover:brightness-110"
                           : "bg-surface-container-high border border-slate-700 text-slate-200 hover:border-primary-container/50 hover:text-white"

@@ -247,17 +247,8 @@ export default function MarketPage() {
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-lg font-bold tracking-tight text-slate-100">
-                Comportamiento del USDT (Velas en Vivo)
+                Velas USDT/VES
               </h1>
-              <span
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[10px] font-mono font-semibold ${
-                  isMaker
-                    ? "border-amber-500/35 bg-amber-500/15 text-amber-300"
-                    : "border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
-                }`}
-              >
-                {isMaker ? "MODO MAKER · ANUNCIANTE" : "MODO TAKER · DIRECTO"}
-              </span>
               <span
                 title="Filtra picos aislados para mostrar solo tasas sostenidas del libro"
                 className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-800/70 px-2 py-0.5 text-[10px] font-mono font-semibold text-slate-300"
@@ -267,8 +258,8 @@ export default function MarketPage() {
             </div>
             <p className="text-xs text-slate-400 mt-0.5">
               {isMaker
-                ? "Perspectiva Comerciante (Maker): evolución minuto a minuto de las puntas donde tú publicas tus anuncios de compra y venta."
-                : "Perspectiva Ejecución Directa (Taker 0% fee): evolución minuto a minuto al comprar o vender tomando anuncios publicados."}
+                ? "Evolución en vivo de tus puntas Maker por banco y monto."
+                : "Evolución en vivo del mercado directo (0% fee Taker)."}
             </p>
           </div>
 
@@ -643,8 +634,11 @@ export default function MarketPage() {
                         ? `Competencia Real (${fmtNum(ticketVes, 0)} Bs)`
                         : `Tasa Real (${fmtNum(ticketVes, 0)} Bs)`}
                     </h2>
-                    <span className="text-[10px] font-mono text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded">
-                      PROMEDIO PONDERADO
+                    <span
+                      title="Promedio ponderado por volumen real necesario (ignora anuncios señuelo de poco saldo)"
+                      className="text-[10px] font-mono text-amber-400 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded"
+                    >
+                      VWAP
                     </span>
                   </div>
 
@@ -707,11 +701,6 @@ export default function MarketPage() {
                       </div>
                     </div>
                   </div>
-                  <p className="text-[11px] text-slate-400 leading-relaxed">
-                    {isMaker
-                      ? `Ignora anuncios señuelo de poco saldo: muestra a qué precio real está parada tu competencia con liquidez suficiente para cubrir ${fmtNum(ticketVes, 0)} Bs.`
-                      : `Un anuncio en 1er lugar suele tener poco saldo. Este cálculo promedia los anuncios reales necesarios hasta llenar tus ${fmtNum(ticketVes, 0)} Bs.`}
-                  </p>
                 </div>
               );
             })()}
@@ -779,13 +768,13 @@ export default function MarketPage() {
               <div className="space-y-1.5">
                 <div className="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden flex">
                   <div
-                    className="h-full bg-sky-400/85 transition-all"
+                    className="h-full bg-sky-400/85 transition-[width]"
                     style={{
                       width: `${(isMaker ? analytics?.order_flow?.sell_ads_share_pct : analytics?.order_flow?.buy_ads_share_pct) ?? 50}%`,
                     }}
                   />
                   <div
-                    className="h-full bg-emerald-400/85 transition-all"
+                    className="h-full bg-emerald-400/85 transition-[width]"
                     style={{
                       width: `${(isMaker ? analytics?.order_flow?.buy_ads_share_pct : analytics?.order_flow?.sell_ads_share_pct) ?? 50}%`,
                     }}
@@ -827,7 +816,7 @@ export default function MarketPage() {
               <div className="space-y-1.5">
                 <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden flex">
                   <div
-                    className={`h-full transition-all ${
+                    className={`h-full transition-[width] ${
                       imbalancePct < -10
                         ? "bg-rose-500/80"
                         : imbalancePct > 10
@@ -896,14 +885,9 @@ export default function MarketPage() {
         {/* Desglose en Vivo por Banco */}
         <section className="rounded-xl border border-slate-800/80 bg-[#101419] p-4 space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-sm font-bold text-slate-100">
-                Tasas y Liquidez por Banco ({isMaker ? "Vista Maker" : "Vista Taker"} · Hora Actual)
-              </h2>
-              <p className="text-[11px] text-slate-400">
-                Haz clic en cualquier banco para ver su gráfica individual según tu modo activo.
-              </p>
-            </div>
+            <h2 className="text-sm font-bold text-slate-100">
+              Tasas por banco (1h)
+            </h2>
             {bank !== "*" && (
               <button
                 type="button"

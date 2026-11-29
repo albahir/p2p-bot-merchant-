@@ -942,7 +942,7 @@ export default function SettingsSecurityPage() {
                 </button>
               </div>
             ) : (
-            <form onSubmit={handleSaveBinanceKeys} className="space-y-3.5">
+            <form onSubmit={handleSaveBinanceKeys} className="space-y-3.5 animate-panel-enter">
               {binanceStatus?.is_configured && (
                 <div className="text-xs font-semibold text-slate-200 pt-0.5">
                   Cambiar API
@@ -1142,63 +1142,20 @@ export default function SettingsSecurityPage() {
 
         {/* Recuperación Segura y Respaldo de Perfil Propio */}
         <section className="rounded-xl bg-surface-container-low border border-[#1e2430] p-5 space-y-4">
-          <div className="flex items-start justify-between gap-3 flex-wrap">
-            <div>
-              <h2 className="text-sm font-bold text-white flex items-center gap-2">
-                <span className="material-symbols-outlined text-[18px] text-slate-400">
-                  shield_lock
-                </span>
-                Recuperación de cuenta
-              </h2>
-              <p className="text-xs text-slate-400 mt-0.5">
-                Cédula o RIF para reportes fiscales, correo, pregunta secreta y llave maestra.
-              </p>
-            </div>
-            <div className="flex items-center gap-2 flex-wrap text-[10px] font-mono">
-              <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-slate-300 flex items-center gap-1.5">
-                <span className={`w-1.5 h-1.5 rounded-full ${currentUser.tax_id ? "bg-tertiary" : "bg-slate-600"}`} />
-                {currentUser.tax_id ? currentUser.tax_id : "Sin Cédula / RIF"}
+          <div className="border-b border-[#1e2430] pb-3">
+            <h2 className="text-sm font-bold text-white flex items-center gap-2">
+              <span className="material-symbols-outlined text-[18px] text-slate-400">
+                shield_lock
               </span>
-              <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-slate-300 flex items-center gap-1.5">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    currentUser.email_verified || recEmailVerifiedToken
-                      ? "bg-tertiary"
-                      : currentUser.email
-                      ? "bg-primary"
-                      : "bg-slate-600"
-                  }`}
-                />
-                {currentUser.email_verified || recEmailVerifiedToken
-                  ? "Correo verificado"
-                  : currentUser.email
-                  ? "Correo sin verificar"
-                  : "Sin correo"}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-slate-300 flex items-center gap-1.5">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    currentUser.has_security_question ? "bg-tertiary" : "bg-slate-600"
-                  }`}
-                />
-                {currentUser.has_security_question ? "Pregunta activa" : "Sin pregunta"}
-              </span>
-              <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-slate-300 flex items-center gap-1.5">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full ${
-                    currentUser.has_recovery_key ? "bg-tertiary" : "bg-slate-600"
-                  }`}
-                />
-                {currentUser.has_recovery_key ? "Llave maestra" : "Sin llave maestra"}
-              </span>
-            </div>
+              Recuperación de cuenta
+            </h2>
           </div>
 
           {newMasterKey && (
             <div className="p-3.5 rounded-lg bg-primary-container/10 border border-primary-container/35 flex flex-wrap items-center justify-between gap-3">
               <div>
                 <div className="text-[10px] font-mono uppercase text-primary font-bold">
-                  Nueva Llave Maestra Emitida (Solo se muestra una vez — Guárdala):
+                  Nueva llave maestra (uso único — guárdala):
                 </div>
                 <div className="text-sm font-mono font-bold text-white tracking-widest mt-0.5 select-all">
                   {newMasterKey}
@@ -1209,7 +1166,7 @@ export default function SettingsSecurityPage() {
                 onClick={() => navigator.clipboard?.writeText(newMasterKey)}
                 className="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-mono font-bold"
               >
-                Copiar Llave
+                Copiar llave
               </button>
             </div>
           )}
@@ -1223,7 +1180,7 @@ export default function SettingsSecurityPage() {
                 htmlFor="rec-full-name"
                 className="block text-[10px] font-mono uppercase text-slate-400 mb-1"
               >
-                Nombre Completo
+                Nombre completo
               </label>
               <input
                 id="rec-full-name"
@@ -1278,11 +1235,8 @@ export default function SettingsSecurityPage() {
                 )}
               </div>
               {currentUser.tax_id && !editingRecTax ? (
-                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white">
-                  <span>{currentUser.tax_id}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-tertiary/15 text-tertiary text-[10px] font-semibold">
-                    SENIAT
-                  </span>
+                <div className="px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white">
+                  {currentUser.tax_id}
                 </div>
               ) : (
                 <div className="flex items-stretch rounded-lg bg-surface-container-lowest border border-[#1e2430] overflow-hidden focus-within:border-primary-container">
@@ -1398,11 +1352,8 @@ export default function SettingsSecurityPage() {
                 )}
               </div>
               {currentUser.telegram_id && !editingRecTelegram ? (
-                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white">
-                  <span>{currentUser.telegram_id}</span>
-                  <span className="px-1.5 py-0.5 rounded bg-secondary/15 text-secondary text-[10px] font-semibold">
-                    Bot Activo
-                  </span>
+                <div className="px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white">
+                  {currentUser.telegram_id}
                 </div>
               ) : (
                 <div className="space-y-1.5">
@@ -1473,7 +1424,7 @@ export default function SettingsSecurityPage() {
                   htmlFor="rec-email"
                   className="text-[10px] font-mono uppercase text-slate-400"
                 >
-                  Correo de Respaldo
+                  Correo de respaldo
                 </label>
                 {currentUser.email && !editingRecEmail ? (
                   <div className="flex items-center gap-2">
@@ -1550,15 +1501,11 @@ export default function SettingsSecurityPage() {
               {currentUser.email && !editingRecEmail ? (
                 <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white">
                   <span className="truncate">{currentUser.email}</span>
-                  <span
-                    className={`shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                      currentUser.email_verified
-                        ? "bg-tertiary/15 text-tertiary"
-                        : "bg-amber-500/15 text-amber-400"
-                    }`}
-                  >
-                    {currentUser.email_verified ? "Protegido" : "Sin verificar"}
-                  </span>
+                  {!currentUser.email_verified && (
+                    <span className="shrink-0 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-500/15 text-amber-400">
+                      Sin verificar
+                    </span>
+                  )}
                 </div>
               ) : (
                 <div className="flex items-stretch rounded-lg bg-surface-container-lowest border border-[#1e2430] overflow-hidden focus-within:border-primary-container">
@@ -1675,17 +1622,12 @@ export default function SettingsSecurityPage() {
             </div>
 
             <div>
-              <div className="flex items-center justify-between gap-2 mb-1">
-                <label
-                  htmlFor="rec-answer"
-                  className="text-[10px] font-mono uppercase text-slate-400"
-                >
-                  Respuesta secreta
-                </label>
-                {currentUser.has_security_question && (
-                  <span className="text-[10px] font-mono text-slate-500">Protegida</span>
-                )}
-              </div>
+              <label
+                htmlFor="rec-answer"
+                className="block text-[10px] font-mono uppercase text-slate-400 mb-1"
+              >
+                Respuesta secreta
+              </label>
               <input
                 id="rec-answer"
                 type="password"
@@ -1702,11 +1644,11 @@ export default function SettingsSecurityPage() {
               />
             </div>
 
-            <div className="md:col-span-2 lg:col-span-3 grid grid-cols-2 sm:flex items-center gap-2.5 pt-1">
+            <div className="md:col-span-2 lg:col-span-3 flex flex-wrap items-center gap-2.5 pt-1">
               <button
                 type="submit"
                 disabled={savingRecovery}
-                className="w-full sm:w-auto px-4 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-50 text-center"
+                className="px-4 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-50 text-center"
               >
                 {savingRecovery ? "Guardando..." : "Guardar"}
               </button>
@@ -1714,7 +1656,7 @@ export default function SettingsSecurityPage() {
                 type="button"
                 disabled={savingRecovery}
                 onClick={(e) => handleSaveRecoveryProfile(e as any, true)}
-                className="w-full sm:w-auto px-4 py-2 rounded-lg bg-surface-container-high border border-[#1e2430] hover:border-primary-container/50 text-xs font-mono text-white text-center whitespace-nowrap"
+                className="px-3.5 sm:px-4 py-2 rounded-lg bg-surface-container-high border border-[#1e2430] hover:border-primary-container/50 text-xs font-mono text-white text-center whitespace-nowrap"
               >
                 Nueva llave maestra
               </button>
