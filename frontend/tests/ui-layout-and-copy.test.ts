@@ -393,3 +393,48 @@ test("/settings removes triple/quadruple field status duplication and keeps secu
 
   assert.ok(!src.includes("transition-all"), "/settings must avoid transition-all");
 });
+
+test("StatementImportModal supports rich table filtering, mobile filter toggle, and full-row commit invariant", () => {
+  const src = readSource("src/components/statement-import-modal.tsx");
+
+  for (const expected of [
+    "filterAndSortStatementRows",
+    "summarizeStatementRows",
+    "extractStatementPaymentMethods",
+    "applyActionToFilteredStatementRows",
+    "Ingresos",
+    "Egresos",
+    "Limpiar",
+    "animate-panel-enter",
+    "whitespace-nowrap",
+  ]) {
+    assert.ok(src.includes(expected), `StatementImportModal must include ${expected}`);
+  }
+
+  assert.ok(!src.includes("transition-all"), "StatementImportModal must avoid transition-all");
+  assert.ok(
+    src.includes("payloadRows: StatementCommitRowPayload[] = rows.map") &&
+      src.includes("rows: payloadRows"),
+    "handleConfirmCommit must still submit full rows array regardless of active UI filters"
+  );
+  assert.ok(
+    src.includes("md:hidden") && src.includes("hidden md:block") && src.includes("xl:max-w-7xl"),
+    "StatementImportModal must render mobile stacked cards below md and unclipped wide table on laptop/desktop"
+  );
+});
+
+test("/accounting renders mobile cards below md and dense tables on desktop for journal, ledger, and USDT movements", () => {
+  const src = readSource("src/app/accounting/page.tsx");
+  const journalTab = src.slice(src.indexOf('aria-hidden={activeTab !== "JOURNAL"}'), src.indexOf('aria-hidden={activeTab !== "LEDGER"}'));
+  const ledgerTab = src.slice(src.indexOf('aria-hidden={activeTab !== "LEDGER"}'), src.indexOf('aria-hidden={activeTab !== "FISCAL_6"}'));
+  const walletTab = src.slice(src.indexOf('aria-hidden={activeTab !== "WALLET"}'));
+
+  for (const [name, chunk] of [
+    ["JOURNAL", journalTab],
+    ["LEDGER", ledgerTab],
+    ["WALLET", walletTab],
+  ]) {
+    assert.ok(chunk.includes("md:hidden"), `${name} tab must render compact mobile cards below md`);
+    assert.ok(chunk.includes("hidden md:block"), `${name} tab must keep desktop table at md+`);
+  }
+});

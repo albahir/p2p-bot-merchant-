@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   StatementAction,
   StatementAvailableOrder,
@@ -11,6 +11,22 @@ import {
   commitBankStatement,
   previewBankStatement,
 } from "@/lib/api";
+import {
+  applyActionToFilteredStatementRows,
+  countActiveExtraFilters,
+  createDefaultStatementFilters,
+  extractStatementDateBounds,
+  extractStatementPaymentMethods,
+  filterAndSortStatementRows,
+  formatStatementPaymentMethod,
+  hasAnyActiveFilter,
+  summarizeStatementRows,
+  type StatementActionFilter,
+  type StatementFilterTab,
+  type StatementFiltersState,
+  type StatementMovementFilter,
+  type StatementSortOrder,
+} from "@/lib/statement-filters";
 
 function parseVetDateDays(dateStr: string): number | null {
   if (!dateStr || dateStr.length < 10) return null;
@@ -79,14 +95,6 @@ function getCandidateOrdersForRow(
   };
 }
 
-type StatementFilterTab =
-  | "ALL"
-  | "UNMATCHED"
-  | "MATCHED"
-  | "FEES"
-  | "MISMATCH"
-  | "DUPLICATES";
-
 interface EditableRow extends StatementPreviewRow {
   selectedAction: StatementAction;
   selectedOrder: string;
@@ -116,8 +124,11 @@ export function StatementImportModal({
   const [colMap, setColMap] = useState<Record<string, string>>({});
   const [reloadingMap, setReloadingMap] = useState<boolean>(false);
   const [committing, setCommitting] = useState<boolean>(false);
-  const [filterTab, setFilterTab] = useState<StatementFilterTab>("ALL");
-  const [searchQuery, setSearchQuery] = useState<string>("");
+  const [filters, setFilters] = useState<StatementFiltersState>(() =>
+    createDefaultStatementFilters()
+  );
+  const [showFilters, setShowFilters] = useState<boolean>(false);
+  const [bulkAction, setBulkAction] = useState<StatementAction>("INTERNAL_TRANSFER");
   const [page, setPage] = useState<number>(1);
   const PAGE_SIZE = 50;
 
@@ -132,10 +143,33 @@ export function StatementImportModal({
       }))
     );
     setColMap({});
-    setFilterTab("ALL");
-    setSearchQuery("");
+    setFilters(createDefaultStatementFilters());
+    setShowFilters(false);
     setPage(1);
   }, [preview]);
+
+  const paymentMethodOptions = useMemo(
+    () => extractStatementPaymentMethods(rows),
+    [rows]
+  );
+  const dateBounds = useMemo(() => extractStatementDateBounds(rows), [rows]);
+  const extraFilterCount = useMemo(
+    () => countActiveExtraFilters(filters),
+    [filters]
+  );
+  const anyFilterActive = hasAnyActiveFilter(filters);
+  const filteredRows = useMemo(
+    () => filterAndSortStatementRows(rows, filters),
+    [rows, filters]
+  );
+  const filteredSummary = useMemo(
+    () => summarizeStatementRows(filteredRows),
+    [filteredRows]
+  );
+  const thirdPartyAlertCount = useMemo(
+    () => rows.filter((r) => Boolean(r.third_party_alert)).length,
+    [rows]
+  );
 
   if (!isOpen || !preview) return null;
 
@@ -148,30 +182,114 @@ export function StatementImportModal({
   const mismatchCount = rows.filter((r) => r.balance_ok === false).length;
   const ignoredOrDupCount = rows.length - activeRows.length;
 
-  const qLower = searchQuery.trim().toLowerCase();
-  const filteredRows = rows.filter((r) => {
-    if (filterTab === "UNMATCHED" && r.selectedAction !== "P2P_UNMATCHED") return false;
-    if (filterTab === "MATCHED" && r.selectedAction !== "P2P_MATCH") return false;
-    if (filterTab === "FEES" && r.selectedAction !== "BANK_FEE") return false;
-    if (filterTab === "MISMATCH" && r.balance_ok !== false) return false;
-    if (
-      filterTab === "DUPLICATES" &&
-      r.selectedAction !== "DUPLICATE_EXISTING" &&
-      r.selectedAction !== "IGNORE"
-    ) {
-      return false;
-    }
-    if (qLower) {
-      const hay = `${r.date_vet} ${r.reference_number} ${r.concept} ${r.amount_ves.toFixed(2)}`.toLowerCase();
-      if (!hay.includes(qLower)) return false;
-    }
-    return true;
-  });
+  function updateFilters(patch: Partial<StatementFiltersState>) {
+    setFilters((prev) => ({ ...prev, ...patch }));
+    setPage(1);
+  }
+
+  function handleResetFilters() {
+    setFilters(createDefaultStatementFilters());
+    setPage(1);
+  }
+
+  function handleApplyBulkToFiltered() {
+    if (filteredRows.length === 0) return;
+    const targetIds = new Set(filteredRows.map((r) => r.row_index));
+    setRows((prev) =>
+      applyActionToFilteredStatementRows(prev, targetIds, bulkAction)
+    );
+  }
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
   const pageStart = (safePage - 1) * PAGE_SIZE;
   const visibleRows = filteredRows.slice(pageStart, pageStart + PAGE_SIZE);
+  const availableOrders = preview.available_orders;
+
+  function renderActionSelect(r: EditableRow, isMobile: boolean) {
+    return (
+      <select
+        aria-label={`${isMobile ? "Acción móvil fila" : "Acción fila"} ${r.row_index}`}
+        value={r.selectedAction}
+        onChange={(e) =>
+          updateRowAction(r.row_index, e.target.value as StatementAction)
+        }
+        className={`px-2 py-1.5 md:py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white font-mono ${
+          isMobile ? "w-full" : "w-full max-w-[145px] lg:max-w-[168px]"
+        }`}
+      >
+        <option value="P2P_MATCH">Orden P2P</option>
+        <option value="P2P_UNMATCHED">P2P sin orden</option>
+        <option value="BANK_FEE">Comisión bancaria</option>
+        <option value="INTERNAL_TRANSFER">Capital / traspaso propio</option>
+        <option value="DUPLICATE_EXISTING">Duplicado (omitir)</option>
+        <option value="IGNORE">Ignorar (gasto personal)</option>
+      </select>
+    );
+  }
+
+  function renderOrderOrNoteControl(r: EditableRow, isMobile: boolean) {
+    if (r.selectedAction !== "P2P_MATCH") {
+      return (
+        <span className="text-[10px] font-mono text-slate-500 break-words">
+          {r.notes || (isMobile ? "Sin orden vinculada" : "-")}
+        </span>
+      );
+    }
+    const { exactMatches, nearbyDateMatches } = getCandidateOrdersForRow(
+      r,
+      availableOrders
+    );
+    const expectedTrade = r.movement_type === "DEBIT" ? "BUY" : "SELL";
+    return (
+      <div className="space-y-1">
+        <select
+          aria-label={`${isMobile ? "Orden P2P móvil fila" : "Orden P2P fila"} ${r.row_index}`}
+          value={r.selectedOrder}
+          onChange={(e) => updateRowOrder(r.row_index, e.target.value)}
+          className={`px-2 py-1.5 md:py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] font-mono text-secondary ${
+            isMobile ? "w-full" : "w-full max-w-[165px] lg:max-w-[205px]"
+          }`}
+        >
+          <option value="">
+            {exactMatches.length === 0 && nearbyDateMatches.length === 0
+              ? `-- Sin orden ${expectedTrade} (${r.date_vet}) --`
+              : "-- Elegir orden --"}
+          </option>
+          {exactMatches.length > 0 && (
+            <optgroup label="✓ Coincidencia de monto y fecha">
+              {exactMatches.map((ord) => (
+                <option key={ord.order_number} value={ord.order_number}>
+                  {ord.order_number.slice(-8)} ({ord.trade_type} Bs.{ord.fiat_amount.toFixed(2)} • {ord.date_vet})
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {nearbyDateMatches.length > 0 && (
+            <optgroup label={`Otras ${expectedTrade} del día (${r.date_vet} ±2d)`}>
+              {nearbyDateMatches.map((ord) => (
+                <option key={ord.order_number} value={ord.order_number}>
+                  {ord.order_number.slice(-8)} ({ord.trade_type} Bs.{ord.fiat_amount.toFixed(2)} • {ord.date_vet})
+                </option>
+              ))}
+            </optgroup>
+          )}
+        </select>
+        {r.third_party_alert && (
+          <span
+            title={
+              r.third_party_detail ||
+              "Titular bancario distinto a contraparte Binance (LOCDOFT / UNIF)"
+            }
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[9px] font-mono text-amber-300"
+          >
+            ⚠ Posible tercero
+            {isMobile && r.third_party_detail ? `: ${r.third_party_detail}` : ""}
+          </span>
+        )}
+      </div>
+    );
+  }
 
   function updateRowAction(rowIndex: number, action: StatementAction) {
     setRows((prev) =>
@@ -276,19 +394,19 @@ export function StatementImportModal({
       aria-label="Previsualización Universal de Estado de Cuenta"
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overscroll-contain"
     >
-      <div className="w-full max-w-6xl rounded-2xl bg-surface-container-low border border-[#1e2430] shadow-2xl flex flex-col max-h-[92vh] overflow-hidden">
+      <div className="w-full max-w-6xl xl:max-w-7xl rounded-2xl bg-surface-container-low border border-[#1e2430] shadow-2xl flex flex-col max-h-[92vh] overflow-hidden animate-panel-enter">
         {/* Cabecera */}
-        <div className="px-5 py-4 border-b border-[#1e2430] flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-[20px] text-secondary">
+        <div className="px-4 sm:px-5 py-3 sm:py-4 border-b border-[#1e2430] flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="material-symbols-outlined text-[20px] text-secondary shrink-0">
                 account_balance
               </span>
               <h3 className="text-sm sm:text-base font-bold text-white">
                 Estado de cuenta ({preview.file_type})
               </h3>
               <span
-                className={`px-2 py-0.5 rounded text-[10px] font-mono border ${
+                className={`px-2 py-0.5 rounded text-[10px] font-mono border whitespace-nowrap ${
                   preview.balance_verified
                     ? "bg-tertiary/15 border-tertiary/30 text-tertiary"
                     : "bg-primary-container/15 border-primary-container/35 text-primary"
@@ -312,7 +430,7 @@ export function StatementImportModal({
             </p>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="w-full sm:w-auto flex items-center gap-2">
             <label htmlFor="stmt-bank-input" className="sr-only">
               Banco del estado de cuenta
             </label>
@@ -322,7 +440,7 @@ export function StatementImportModal({
               value={bankName}
               onChange={(e) => setBankName(e.target.value)}
               placeholder="Nombre del banco"
-              className="px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white w-48"
+              className="px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white flex-1 min-w-0 sm:flex-initial sm:w-48"
             />
             <button
               type="button"
@@ -396,70 +514,291 @@ export function StatementImportModal({
 
         {/* Barra de Filtros, Búsqueda y Paginación para alto volumen */}
         {rows.length > 0 && (
-          <div className="px-5 py-2.5 bg-surface-container/60 border-b border-[#1e2430] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: "ALL", label: `Todos (${rows.length})` },
-                  { id: "UNMATCHED", label: `Pendientes (${unmatchedCount})` },
-                  { id: "MATCHED", label: `P2P (${matchedCount})` },
-                  { id: "FEES", label: `Comisiones (${feesCount})` },
-                  ...(mismatchCount > 0
-                    ? [{ id: "MISMATCH" as StatementFilterTab, label: `Descuadres (${mismatchCount})` }]
-                    : []),
-                  { id: "DUPLICATES", label: `Excluidas (${ignoredOrDupCount})` },
-                ] as Array<{ id: StatementFilterTab; label: string }>
-              ).map((tab) => (
+          <div className="px-4 sm:px-5 py-2.5 bg-surface-container/60 border-b border-[#1e2430] text-[11px] font-mono shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    { id: "ALL", label: `Todos (${rows.length})` },
+                    { id: "UNMATCHED", label: `Pendientes (${unmatchedCount})` },
+                    { id: "MATCHED", label: `P2P (${matchedCount})` },
+                    { id: "FEES", label: `Comisiones (${feesCount})` },
+                    ...(mismatchCount > 0
+                      ? [{ id: "MISMATCH" as StatementFilterTab, label: `Descuadres (${mismatchCount})` }]
+                      : []),
+                    { id: "DUPLICATES", label: `Excluidas (${ignoredOrDupCount})` },
+                  ] as Array<{ id: StatementFilterTab; label: string }>
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => updateFilters({ tab: tab.id })}
+                    className={`px-2.5 py-1 rounded-md border transition-colors cursor-pointer shrink-0 ${
+                      filters.tab === tab.id
+                        ? "bg-surface-container-high border-slate-500 text-white font-semibold"
+                        : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="w-full md:w-auto flex flex-wrap items-center gap-2">
+                <input
+                  type="search"
+                  aria-label="Filtrar movimientos por referencia, concepto o monto"
+                  value={filters.query}
+                  onChange={(e) => updateFilters({ query: e.target.value })}
+                  placeholder="Buscar ref, concepto o monto"
+                  className="px-2.5 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white flex-1 min-w-[160px] sm:flex-initial sm:w-56"
+                />
                 <button
-                  key={tab.id}
                   type="button"
-                  onClick={() => {
-                    setFilterTab(tab.id);
-                    setPage(1);
-                  }}
-                  className={`px-2.5 py-1 rounded-md border transition-colors cursor-pointer ${
-                    filterTab === tab.id
-                      ? "bg-surface-container-high border-slate-500 text-white font-semibold"
-                      : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                  onClick={() => setShowFilters((v) => !v)}
+                  aria-expanded={showFilters}
+                  className={`md:hidden px-2.5 py-1 rounded-md border text-[11px] inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${
+                    showFilters || extraFilterCount > 0
+                      ? "bg-primary-container/15 border-primary-container/40 text-primary font-semibold"
+                      : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
                   }`}
                 >
-                  {tab.label}
+                  <span className="material-symbols-outlined text-[14px]">tune</span>
+                  Filtros{extraFilterCount > 0 ? ` (${extraFilterCount})` : ""}
                 </button>
-              ))}
+                {anyFilterActive && (
+                  <button
+                    type="button"
+                    onClick={handleResetFilters}
+                    className="px-2.5 py-1 rounded-md bg-surface-container border border-[#2a3140] text-slate-300 hover:text-white cursor-pointer whitespace-nowrap"
+                  >
+                    Limpiar
+                  </button>
+                )}
+                {totalPages > 1 && (
+                  <div className="flex items-center gap-1 text-slate-300 tabular-nums ml-auto md:ml-0">
+                    <button
+                      type="button"
+                      disabled={safePage <= 1}
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] disabled:opacity-40 cursor-pointer"
+                    >
+                      ‹
+                    </button>
+                    <span className="px-1.5">
+                      {safePage}/{totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={safePage >= totalPages}
+                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] disabled:opacity-40 cursor-pointer"
+                    >
+                      ›
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
-            <div className="flex items-center gap-2">
-              <input
-                type="search"
-                aria-label="Filtrar movimientos por referencia, concepto o monto"
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setPage(1);
-                }}
-                placeholder="Buscar ref, concepto o monto..."
-                className="px-2.5 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white w-52"
-              />
-              {totalPages > 1 && (
-                <div className="flex items-center gap-1 text-slate-300 tabular-nums">
+            {/* Filtros avanzados: siempre visibles en escritorio (md+), plegables en móvil */}
+            <div
+              className={`${
+                showFilters ? "grid animate-panel-enter" : "hidden md:flex"
+              } grid-cols-2 md:flex md:flex-wrap items-center gap-1.5 sm:gap-2 pt-2 mt-2 border-t border-[#1e2430]/70 w-full max-h-[34vh] overflow-y-auto md:max-h-none md:overflow-visible`}
+            >
+              <div
+                className="col-span-2 md:col-span-auto inline-flex items-center justify-self-start rounded-md bg-surface-container-lowest border border-[#1e2430] p-0.5 shrink-0"
+                role="group"
+                aria-label="Filtrar por tipo de movimiento"
+              >
+                {(
+                  [
+                    { id: "ALL", label: "Todos" },
+                    { id: "CREDIT", label: "Ingresos" },
+                    { id: "DEBIT", label: "Egresos" },
+                  ] as Array<{ id: StatementMovementFilter; label: string }>
+                ).map((opt) => (
                   <button
+                    key={opt.id}
                     type="button"
-                    disabled={safePage <= 1}
-                    onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] disabled:opacity-40 cursor-pointer"
+                    onClick={() => updateFilters({ movementType: opt.id })}
+                    className={`px-2 py-0.5 rounded text-[10px] cursor-pointer whitespace-nowrap ${
+                      filters.movementType === opt.id
+                        ? opt.id === "CREDIT"
+                          ? "bg-tertiary/20 text-tertiary font-semibold"
+                          : opt.id === "DEBIT"
+                          ? "bg-red-500/20 text-red-300 font-semibold"
+                          : "bg-surface-container-high text-white font-semibold"
+                        : "text-slate-400 hover:text-white"
+                    }`}
                   >
-                    ‹
+                    {opt.label}
                   </button>
-                  <span className="px-1.5">
-                    {safePage}/{totalPages}
+                ))}
+              </div>
+
+              <select
+                aria-label="Filtrar por método de pago"
+                value={filters.paymentMethod}
+                onChange={(e) => updateFilters({ paymentMethod: e.target.value })}
+                className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white w-full md:w-auto md:max-w-[165px]"
+              >
+                <option value="ALL">Método: Todos</option>
+                {paymentMethodOptions.map((method) => (
+                  <option key={method} value={method}>
+                    {formatStatementPaymentMethod(method)}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                aria-label="Filtrar por clasificación"
+                value={filters.action}
+                onChange={(e) =>
+                  updateFilters({ action: e.target.value as StatementActionFilter })
+                }
+                className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white w-full md:w-auto md:max-w-[175px]"
+              >
+                <option value="ALL">Clasificación: Todas</option>
+                <option value="P2P_MATCH">P2P con orden</option>
+                <option value="P2P_UNMATCHED">P2P sin orden</option>
+                <option value="BANK_FEE">Comisión banco</option>
+                <option value="INTERNAL_TRANSFER">Traspaso interno</option>
+                <option value="DUPLICATE_EXISTING">Duplicado</option>
+                <option value="IGNORE">Excluir / Ignorar</option>
+              </select>
+
+              <div className="col-span-2 md:col-span-auto flex items-center gap-1.5 w-full md:w-auto">
+                <input
+                  type="date"
+                  aria-label="Fecha desde (VET)"
+                  min={dateBounds?.minDate}
+                  max={filters.dateTo || dateBounds?.maxDate}
+                  value={filters.dateFrom}
+                  onChange={(e) => updateFilters({ dateFrom: e.target.value })}
+                  className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white flex-1 min-w-0 md:flex-initial [color-scheme:dark]"
+                />
+                <span className="text-slate-500 text-[10px]">a</span>
+                <input
+                  type="date"
+                  aria-label="Fecha hasta (VET)"
+                  min={filters.dateFrom || dateBounds?.minDate}
+                  max={dateBounds?.maxDate}
+                  value={filters.dateTo}
+                  onChange={(e) => updateFilters({ dateTo: e.target.value })}
+                  className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white flex-1 min-w-0 md:flex-initial [color-scheme:dark]"
+                />
+              </div>
+
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                aria-label="Monto mínimo en bolívares"
+                placeholder="Mín Bs."
+                value={filters.minAmount}
+                onChange={(e) => updateFilters({ minAmount: e.target.value })}
+                className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white w-full md:w-24 tabular-nums"
+              />
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                aria-label="Monto máximo en bolívares"
+                placeholder="Máx Bs."
+                value={filters.maxAmount}
+                onChange={(e) => updateFilters({ maxAmount: e.target.value })}
+                className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white w-full md:w-24 tabular-nums"
+              />
+
+              <select
+                aria-label="Ordenar movimientos"
+                value={filters.sortOrder}
+                onChange={(e) =>
+                  updateFilters({ sortOrder: e.target.value as StatementSortOrder })
+                }
+                className={`px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white w-full md:w-auto ${
+                  thirdPartyAlertCount === 0 ? "col-span-2 md:col-span-auto" : ""
+                }`}
+              >
+                <option value="ORIGINAL">Orden original</option>
+                <option value="DATE_DESC">Fecha reciente</option>
+                <option value="DATE_ASC">Fecha antigua</option>
+                <option value="AMOUNT_DESC">Mayor monto</option>
+                <option value="AMOUNT_ASC">Menor monto</option>
+              </select>
+
+              {thirdPartyAlertCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    updateFilters({ onlyThirdPartyAlerts: !filters.onlyThirdPartyAlerts })
+                  }
+                  aria-pressed={filters.onlyThirdPartyAlerts}
+                  className={`px-2 py-1 rounded-md border text-[10px] cursor-pointer whitespace-nowrap w-full md:w-auto ${
+                    filters.onlyThirdPartyAlerts
+                      ? "bg-amber-500/20 border-amber-400/50 text-amber-200 font-semibold"
+                      : "bg-surface-container-lowest border-[#1e2430] text-amber-300/80 hover:text-amber-200"
+                  }`}
+                >
+                  ⚠ Terceros ({thirdPartyAlertCount})
+                </button>
+              )}
+            </div>
+
+            {/* Resumen del subconjunto filtrado y clasificación en lote sobre filas filtradas */}
+            <div className="pt-2 mt-2 border-t border-[#1e2430]/50 w-full flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400 tabular-nums">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  Mostrando <strong className="text-white">{filteredSummary.count}</strong> de{" "}
+                  <strong className="text-slate-300">{rows.length}</strong>
+                </span>
+                {filteredSummary.creditCount > 0 && (
+                  <span className="text-tertiary">
+                    +Bs.{" "}
+                    {filteredSummary.creditTotalVes.toLocaleString("es-VE", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}{" "}
+                    ({filteredSummary.creditCount})
                   </span>
+                )}
+                {filteredSummary.debitCount > 0 && (
+                  <span className="text-red-300">
+                    -Bs.{" "}
+                    {filteredSummary.debitTotalVes.toLocaleString("es-VE", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}{" "}
+                    ({filteredSummary.debitCount})
+                  </span>
+                )}
+              </div>
+
+              {anyFilterActive && filteredRows.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <label htmlFor="stmt-bulk-action" className="text-slate-400">
+                    Lote filtradas:
+                  </label>
+                  <select
+                    id="stmt-bulk-action"
+                    aria-label="Clasificación en lote para filas filtradas"
+                    value={bulkAction}
+                    onChange={(e) => setBulkAction(e.target.value as StatementAction)}
+                    className="px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white"
+                  >
+                    <option value="P2P_UNMATCHED">P2P sin orden</option>
+                    <option value="BANK_FEE">Comisión banco</option>
+                    <option value="INTERNAL_TRANSFER">Traspaso interno</option>
+                    <option value="IGNORE">Excluir / Ignorar</option>
+                  </select>
                   <button
                     type="button"
-                    disabled={safePage >= totalPages}
-                    onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] disabled:opacity-40 cursor-pointer"
+                    onClick={handleApplyBulkToFiltered}
+                    className="px-2 py-0.5 rounded bg-primary-container/15 border border-primary-container/40 hover:border-primary-container/70 text-[10px] text-primary font-semibold cursor-pointer whitespace-nowrap"
                   >
-                    ›
+                    Aplicar a {filteredRows.length}
                   </button>
                 </div>
               )}
@@ -468,164 +807,196 @@ export function StatementImportModal({
         )}
 
         {/* Tabla de Movimientos (Paginada 50/pág para fluidez con 6,000–25,000 filas) */}
-        <div className="flex-1 overflow-auto overscroll-x-contain p-4">
+        <div className="flex-1 min-h-0 overflow-auto overscroll-x-contain p-3 sm:p-4">
           {rows.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-400">
               No se extrajeron movimientos en este archivo. Revisa el formato o asigna las columnas arriba.
             </div>
           ) : visibleRows.length === 0 ? (
-            <div className="py-12 text-center text-xs text-slate-400">
-              Ningún movimiento coincide con el filtro actual.
+            <div className="py-12 text-center text-xs text-slate-400 space-y-3">
+              <p>Ningún movimiento coincide con el filtro actual.</p>
+              {anyFilterActive && (
+                <button
+                  type="button"
+                  onClick={handleResetFilters}
+                  className="px-3 py-1.5 rounded-md bg-surface-container border border-[#2a3140] text-[11px] font-mono text-white hover:border-primary-container/50 cursor-pointer"
+                >
+                  Limpiar filtros
+                </button>
+              )}
             </div>
           ) : (
-            <table className="w-full text-left border-collapse text-xs">
-              <thead className="sticky top-0 z-10 bg-surface-container text-[10px] font-mono uppercase text-slate-400 border-b border-[#1e2430]">
-                <tr>
-                  <th scope="col" className="py-2 px-2.5">Fecha (VET)</th>
-                  <th scope="col" className="py-2 px-2.5">Ref</th>
-                  <th scope="col" className="py-2 px-2.5">Concepto</th>
-                  <th scope="col" className="py-2 px-2.5">Tipo</th>
-                  <th scope="col" className="py-2 px-2.5 text-right">Monto (Bs.)</th>
-                  <th scope="col" className="py-2 px-2.5 text-right">Saldo (Bs.)</th>
-                  <th scope="col" className="py-2 px-2.5">Clasificación</th>
-                  <th scope="col" className="py-2 px-2.5">Orden Binance</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#1e2430]/70">
+            <>
+              {/* Tarjetas Apiladas para Teléfono (< md) */}
+              <div className="md:hidden space-y-2.5">
                 {visibleRows.map((r) => (
-                  <tr
-                    key={r.row_index}
-                    className={`${
+                  <div
+                    key={`mob-${r.row_index}`}
+                    className={`p-3 rounded-xl border border-[#1e2430] bg-surface-container/45 space-y-2 ${
                       r.selectedAction === "IGNORE" || r.selectedAction === "DUPLICATE_EXISTING"
-                        ? "opacity-50"
-                        : "hover:bg-surface-container/50"
+                        ? "opacity-55"
+                        : ""
                     }`}
                   >
-                    <td className="py-2 px-2.5 font-mono text-slate-300 whitespace-nowrap">
-                      {r.date_vet}
-                    </td>
-                    <td className="py-2 px-2.5 font-mono text-slate-400 whitespace-nowrap">
-                      {r.reference_number}
-                    </td>
-                    <td className="py-2 px-2.5 text-slate-200 max-w-xs truncate" title={r.concept}>
-                      {r.concept}
-                    </td>
-                    <td className="py-2 px-2.5 font-mono whitespace-nowrap">
-                      <span
-                        className={
-                          r.movement_type === "CREDIT" ? "text-tertiary" : "text-primary"
-                        }
-                      >
-                        {r.movement_type === "CREDIT" ? "INGRESO" : "EGRESO"}
-                      </span>
-                    </td>
-                    <td className="py-2 px-2.5 font-mono font-semibold text-white text-right tabular-nums whitespace-nowrap">
-                      {r.amount_ves.toFixed(2)}
-                    </td>
-                    <td className="py-2 px-2.5 font-mono text-right tabular-nums whitespace-nowrap">
-                      {r.balance_ves !== null && r.balance_ves !== undefined ? (
-                        <span
-                          className={
-                            r.balance_ok === false ? "text-error font-bold" : "text-slate-400"
-                          }
-                          title={
-                            r.balance_ok === false
-                              ? `Diferencia de saldo: Bs. ${r.balance_discrepancy.toFixed(2)}`
-                              : "Cuadre verificado"
-                          }
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase border ${
+                              r.movement_type === "CREDIT"
+                                ? "bg-tertiary/15 border-tertiary/30 text-tertiary"
+                                : "bg-primary-container/15 border-primary-container/30 text-primary"
+                            }`}
+                          >
+                            {r.movement_type === "CREDIT" ? "INGRESO" : "EGRESO"}
+                          </span>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            Ref {r.reference_number || "-"}
+                          </span>
+                          {r.payment_method && (
+                            <span className="px-1.5 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-[9px] font-mono text-slate-300">
+                              {formatStatementPaymentMethod(r.payment_method)}
+                            </span>
+                          )}
+                          {r.third_party_alert && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-400/40 text-[9px] font-mono text-amber-300">
+                              ⚠ Tercero
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400 mt-1 tabular-nums">
+                          {r.date_vet}
+                        </div>
+                      </div>
+
+                      <div className="text-right shrink-0 font-mono tabular-nums">
+                        <div
+                          className={`text-sm font-bold ${
+                            r.movement_type === "CREDIT" ? "text-tertiary" : "text-white"
+                          }`}
                         >
-                          {r.balance_ves.toFixed(2)} {r.balance_ok === false ? "⚠" : ""}
-                        </span>
-                      ) : (
-                        <span className="text-slate-600">-</span>
-                      )}
-                    </td>
-                    <td className="py-2 px-2.5">
-                      <select
-                        aria-label={`Acción fila ${r.row_index}`}
-                        value={r.selectedAction}
-                        onChange={(e) =>
-                          updateRowAction(r.row_index, e.target.value as StatementAction)
-                        }
-                        className="px-2 py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white font-mono"
-                      >
-                        <option value="P2P_MATCH">Orden P2P</option>
-                        <option value="P2P_UNMATCHED">P2P sin orden</option>
-                        <option value="BANK_FEE">Comisión bancaria</option>
-                        <option value="INTERNAL_TRANSFER">Capital / traspaso propio</option>
-                        <option value="DUPLICATE_EXISTING">Duplicado (omitir)</option>
-                        <option value="IGNORE">Ignorar (gasto personal)</option>
-                      </select>
-                    </td>
-                    <td className="py-2 px-2.5">
-                      {r.selectedAction === "P2P_MATCH" ? (
-                        (() => {
-                          const { exactMatches, nearbyDateMatches } = getCandidateOrdersForRow(
-                            r,
-                            preview.available_orders
-                          );
-                          const expectedTrade = r.movement_type === "DEBIT" ? "BUY" : "SELL";
-                          return (
-                            <div className="space-y-1">
-                              <select
-                                aria-label={`Orden P2P fila ${r.row_index}`}
-                                value={r.selectedOrder}
-                                onChange={(e) => updateRowOrder(r.row_index, e.target.value)}
-                                className="px-2 py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] font-mono text-secondary max-w-[230px]"
-                              >
-                                <option value="">
-                                  {exactMatches.length === 0 && nearbyDateMatches.length === 0
-                                    ? `-- Sin orden ${expectedTrade} (${r.date_vet}) --`
-                                    : "-- Elegir orden --"}
-                                </option>
-                                {exactMatches.length > 0 && (
-                                  <optgroup label="✓ Coincidencia de monto y fecha">
-                                    {exactMatches.map((ord) => (
-                                      <option key={ord.order_number} value={ord.order_number}>
-                                        {ord.order_number.slice(-8)} ({ord.trade_type} Bs.{ord.fiat_amount.toFixed(2)} • {ord.date_vet})
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                )}
-                                {nearbyDateMatches.length > 0 && (
-                                  <optgroup label={`Otras ${expectedTrade} del día (${r.date_vet} ±2d)`}>
-                                    {nearbyDateMatches.map((ord) => (
-                                      <option key={ord.order_number} value={ord.order_number}>
-                                        {ord.order_number.slice(-8)} ({ord.trade_type} Bs.{ord.fiat_amount.toFixed(2)} • {ord.date_vet})
-                                      </option>
-                                    ))}
-                                  </optgroup>
-                                )}
-                              </select>
-                              {r.third_party_alert && (
-                                <span
-                                  title={
-                                    r.third_party_detail ||
-                                    "Titular bancario distinto a contraparte Binance (LOCDOFT / UNIF)"
-                                  }
-                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[9px] font-mono text-amber-300"
-                                >
-                                  ⚠ Posible tercero
-                                </span>
-                              )}
-                            </div>
-                          );
-                        })()
-                      ) : (
-                        <span className="text-[10px] font-mono text-slate-500">
-                          {r.notes || "-"}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
+                          {r.movement_type === "CREDIT" ? "+" : "-"}Bs.{" "}
+                          {r.amount_ves.toLocaleString("es-VE", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </div>
+                        {r.balance_ves !== null && r.balance_ves !== undefined && (
+                          <div
+                            className={`text-[10px] ${
+                              r.balance_ok === false ? "text-error font-bold" : "text-slate-400"
+                            }`}
+                          >
+                            Saldo: Bs.{" "}
+                            {r.balance_ves.toLocaleString("es-VE", {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                            {r.balance_ok === false ? " ⚠" : ""}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="text-xs text-slate-200 leading-snug break-words">
+                      {r.concept}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-1.5 pt-1.5 border-t border-[#1e2430]/60">
+                      {renderActionSelect(r, true)}
+                      {renderOrderOrNoteControl(r, true)}
+                    </div>
+                  </div>
                 ))}
-              </tbody>
-            </table>
+              </div>
+
+              {/* Tabla Densa para Laptop y Escritorio (md+) */}
+              <div className="hidden md:block">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead className="sticky top-0 z-10 bg-surface-container text-[10px] font-mono uppercase text-slate-400 border-b border-[#1e2430]">
+                    <tr>
+                      <th scope="col" className="py-2 px-2">Fecha (VET)</th>
+                      <th scope="col" className="py-2 px-2">Ref</th>
+                      <th scope="col" className="py-2 px-2">Concepto</th>
+                      <th scope="col" className="py-2 px-2">Tipo</th>
+                      <th scope="col" className="py-2 px-2 text-right">Monto (Bs.)</th>
+                      <th scope="col" className="py-2 px-2 text-right">Saldo (Bs.)</th>
+                      <th scope="col" className="py-2 px-2">Clasificación</th>
+                      <th scope="col" className="py-2 px-2">Orden Binance</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1e2430]/70">
+                    {visibleRows.map((r) => (
+                      <tr
+                        key={r.row_index}
+                        className={`${
+                          r.selectedAction === "IGNORE" || r.selectedAction === "DUPLICATE_EXISTING"
+                            ? "opacity-50"
+                            : "hover:bg-surface-container/50"
+                        }`}
+                      >
+                        <td className="py-2 px-2 font-mono text-[11px] text-slate-300 whitespace-nowrap tabular-nums">
+                          {r.date_vet}
+                        </td>
+                        <td className="py-2 px-2 font-mono text-[11px] text-slate-400 whitespace-nowrap">
+                          {r.reference_number}
+                        </td>
+                        <td
+                          className="py-2 px-2 text-slate-200 max-w-[165px] lg:max-w-[220px] xl:max-w-[280px] truncate"
+                          title={r.concept}
+                        >
+                          {r.concept}
+                        </td>
+                        <td className="py-2 px-2 font-mono text-[11px] whitespace-nowrap">
+                          <span
+                            className={
+                              r.movement_type === "CREDIT" ? "text-tertiary" : "text-primary"
+                            }
+                          >
+                            {r.movement_type === "CREDIT" ? "INGRESO" : "EGRESO"}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2 font-mono font-semibold text-white text-right tabular-nums whitespace-nowrap">
+                          {r.amount_ves.toLocaleString("es-VE", {
+                            minimumFractionDigits: 2,
+                            maximumFractionDigits: 2,
+                          })}
+                        </td>
+                        <td className="py-2 px-2 font-mono text-right tabular-nums whitespace-nowrap">
+                          {r.balance_ves !== null && r.balance_ves !== undefined ? (
+                            <span
+                              className={
+                                r.balance_ok === false ? "text-error font-bold" : "text-slate-400"
+                              }
+                              title={
+                                r.balance_ok === false
+                                  ? `Diferencia de saldo: Bs. ${r.balance_discrepancy.toFixed(2)}`
+                                  : "Cuadre verificado"
+                              }
+                            >
+                              {r.balance_ves.toLocaleString("es-VE", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}{" "}
+                              {r.balance_ok === false ? "⚠" : ""}
+                            </span>
+                          ) : (
+                            <span className="text-slate-600">-</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-2">{renderActionSelect(r, false)}</td>
+                        <td className="py-2 px-2">{renderOrderOrNoteControl(r, false)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
           )}
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-[#1e2430] bg-surface-container flex flex-wrap items-center justify-between gap-3">
+        <div className="px-4 sm:px-5 py-3 sm:py-3.5 border-t border-[#1e2430] bg-surface-container flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0">
           <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-300 tabular-nums">
             <span>A importar: <strong className="text-white">{activeRows.length}</strong></span>
             <span>P2P: <strong className="text-secondary">{matchedCount}</strong></span>
