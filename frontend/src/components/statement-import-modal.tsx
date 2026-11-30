@@ -173,6 +173,11 @@ export function StatementImportModal({
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    setPage((prev) => (prev > totalPages ? totalPages : prev));
+  }, [totalPages]);
+
   const pageStart = (safePage - 1) * PAGE_SIZE;
   const visibleRows = useMemo(
     () => filteredRows.slice(pageStart, pageStart + PAGE_SIZE),
@@ -606,7 +611,7 @@ export function StatementImportModal({
                     <button
                       type="button"
                       disabled={safePage <= 1}
-                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      onClick={() => setPage((p) => Math.max(1, Math.min(p, totalPages) - 1))}
                       className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] disabled:opacity-40 cursor-pointer"
                     >
                       ‹
@@ -617,7 +622,7 @@ export function StatementImportModal({
                     <button
                       type="button"
                       disabled={safePage >= totalPages}
-                      onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      onClick={() => setPage((p) => Math.min(totalPages, Math.min(p, totalPages) + 1))}
                       className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] disabled:opacity-40 cursor-pointer"
                     >
                       ›

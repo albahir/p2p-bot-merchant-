@@ -433,6 +433,12 @@ test("StatementImportModal supports rich table filtering, mobile filter toggle, 
     src.includes('id="stmt-bulk-action"') && src.includes("disabled={committing}"),
     "StatementImportModal must disable classification controls while commit is in flight"
   );
+  assert.ok(
+    !src.includes("Math.max(1, p - 1)") &&
+      src.includes("Math.min(p, totalPages) - 1") &&
+      src.includes("safePage"),
+    "StatementImportModal previous-page handler must step back from clamped visible page when totalPages shrinks"
+  );
 });
 
 test("MEMORY.md PR #37 entry uses repository-relative markdown links", () => {
