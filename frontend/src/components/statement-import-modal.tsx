@@ -171,6 +171,25 @@ export function StatementImportModal({
     [rows]
   );
 
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageStart = (safePage - 1) * PAGE_SIZE;
+  const visibleRows = useMemo(
+    () => filteredRows.slice(pageStart, pageStart + PAGE_SIZE),
+    [filteredRows, pageStart]
+  );
+  const availableOrders = preview?.available_orders;
+  const candidateOrdersByRow = useMemo(() => {
+    const map = new Map<number, ReturnType<typeof getCandidateOrdersForRow>>();
+    if (!availableOrders) return map;
+    for (const row of visibleRows) {
+      if (row.selectedAction === "P2P_MATCH") {
+        map.set(row.row_index, getCandidateOrdersForRow(row, availableOrders));
+      }
+    }
+    return map;
+  }, [visibleRows, availableOrders]);
+
   if (!isOpen || !preview) return null;
 
   const activeRows = rows.filter(
@@ -181,6 +200,12 @@ export function StatementImportModal({
   const feesCount = rows.filter((r) => r.selectedAction === "BANK_FEE").length;
   const mismatchCount = rows.filter((r) => r.balance_ok === false).length;
   const ignoredOrDupCount = rows.length - activeRows.length;
+  const isViewingExcluded = filters.tab === "DUPLICATES" || filters.action === "IGNORE";
+  const bulkTargetRows = filteredRows.filter(
+    (r) =>
+      r.selectedAction !== "DUPLICATE_EXISTING" &&
+      (isViewingExcluded || r.selectedAction !== "IGNORE")
+  );
 
   function updateFilters(patch: Partial<StatementFiltersState>) {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -193,28 +218,26 @@ export function StatementImportModal({
   }
 
   function handleApplyBulkToFiltered() {
-    if (filteredRows.length === 0) return;
-    const targetIds = new Set(filteredRows.map((r) => r.row_index));
+    if (committing || bulkTargetRows.length === 0) return;
+    const targetIds = new Set(bulkTargetRows.map((r) => r.row_index));
     setRows((prev) =>
-      applyActionToFilteredStatementRows(prev, targetIds, bulkAction)
+      applyActionToFilteredStatementRows(prev, targetIds, bulkAction, {
+        preserveDuplicates: true,
+        preserveIgnored: !isViewingExcluded,
+      })
     );
   }
-
-  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
-  const safePage = Math.min(page, totalPages);
-  const pageStart = (safePage - 1) * PAGE_SIZE;
-  const visibleRows = filteredRows.slice(pageStart, pageStart + PAGE_SIZE);
-  const availableOrders = preview.available_orders;
 
   function renderActionSelect(r: EditableRow, isMobile: boolean) {
     return (
       <select
         aria-label={`${isMobile ? "Acción móvil fila" : "Acción fila"} ${r.row_index}`}
+        disabled={committing}
         value={r.selectedAction}
         onChange={(e) =>
           updateRowAction(r.row_index, e.target.value as StatementAction)
         }
-        className={`px-2 py-1.5 md:py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white font-mono ${
+        className={`px-2 py-1.5 md:py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white font-mono disabled:opacity-50 ${
           isMobile ? "w-full" : "w-full max-w-[145px] lg:max-w-[168px]"
         }`}
       >
@@ -236,18 +259,21 @@ export function StatementImportModal({
         </span>
       );
     }
-    const { exactMatches, nearbyDateMatches } = getCandidateOrdersForRow(
-      r,
-      availableOrders
-    );
+    const { exactMatches, nearbyDateMatches } = candidateOrdersByRow.get(
+      r.row_index
+    ) ?? {
+      exactMatches: [],
+      nearbyDateMatches: [],
+    };
     const expectedTrade = r.movement_type === "DEBIT" ? "BUY" : "SELL";
     return (
       <div className="space-y-1">
         <select
           aria-label={`${isMobile ? "Orden P2P móvil fila" : "Orden P2P fila"} ${r.row_index}`}
+          disabled={committing}
           value={r.selectedOrder}
           onChange={(e) => updateRowOrder(r.row_index, e.target.value)}
-          className={`px-2 py-1.5 md:py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] font-mono text-secondary ${
+          className={`px-2 py-1.5 md:py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-[11px] font-mono text-secondary disabled:opacity-50 ${
             isMobile ? "w-full" : "w-full max-w-[165px] lg:max-w-[205px]"
           }`}
         >
@@ -776,7 +802,7 @@ export function StatementImportModal({
                 )}
               </div>
 
-              {anyFilterActive && filteredRows.length > 0 && (
+              {anyFilterActive && bulkTargetRows.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <label htmlFor="stmt-bulk-action" className="text-slate-400">
                     Lote filtradas:
@@ -784,9 +810,10 @@ export function StatementImportModal({
                   <select
                     id="stmt-bulk-action"
                     aria-label="Clasificación en lote para filas filtradas"
+                    disabled={committing}
                     value={bulkAction}
                     onChange={(e) => setBulkAction(e.target.value as StatementAction)}
-                    className="px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white"
+                    className="px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white disabled:opacity-50"
                   >
                     <option value="P2P_UNMATCHED">P2P sin orden</option>
                     <option value="BANK_FEE">Comisión banco</option>
@@ -795,10 +822,11 @@ export function StatementImportModal({
                   </select>
                   <button
                     type="button"
+                    disabled={committing}
                     onClick={handleApplyBulkToFiltered}
-                    className="px-2 py-0.5 rounded bg-primary-container/15 border border-primary-container/40 hover:border-primary-container/70 text-[10px] text-primary font-semibold cursor-pointer whitespace-nowrap"
+                    className="px-2 py-0.5 rounded bg-primary-container/15 border border-primary-container/40 hover:border-primary-container/70 text-[10px] text-primary font-semibold disabled:opacity-50 cursor-pointer whitespace-nowrap"
                   >
-                    Aplicar a {filteredRows.length}
+                    Aplicar a {bulkTargetRows.length}
                   </button>
                 </div>
               )}
@@ -1005,8 +1033,9 @@ export function StatementImportModal({
             {rows.some((r) => r.selectedAction === "P2P_UNMATCHED") && (
               <button
                 type="button"
+                disabled={committing}
                 onClick={handleIgnoreAllUnmatched}
-                className="px-2.5 py-1 rounded bg-surface-container-high border border-[#1e2430] hover:border-primary-container/50 text-[10px] text-amber-300 cursor-pointer"
+                className="px-2.5 py-1 rounded bg-surface-container-high border border-[#1e2430] hover:border-primary-container/50 text-[10px] text-amber-300 disabled:opacity-50 cursor-pointer"
               >
                 Excluir no conciliados
               </button>

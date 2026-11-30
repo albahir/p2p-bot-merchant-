@@ -286,4 +286,52 @@ test("countActiveExtraFilters tracks non-default criteria and applyActionToFilte
   assert.equal(updated.find((r) => r.row_index === 5)?.selectedAction, "INTERNAL_TRANSFER");
   assert.equal(updated.find((r) => r.row_index === 6)?.selectedAction, "DUPLICATE_EXISTING");
   assert.equal(updated.find((r) => r.row_index === 1)?.selectedAction, "P2P_UNMATCHED");
+
+  // With preserveIgnored: true, IGNORE rows remain excluded during mixed-view bulk edits
+  const withIgnored = SAMPLE_ROWS.map((r) =>
+    r.row_index === 1 ? { ...r, selectedAction: "IGNORE" as const } : r
+  );
+  const protectedIgnored = applyActionToFilteredStatementRows(
+    withIgnored,
+    new Set([1, 5]),
+    "BANK_FEE",
+    { preserveIgnored: true }
+  );
+  assert.equal(protectedIgnored.find((r) => r.row_index === 1)?.selectedAction, "IGNORE");
+  assert.equal(protectedIgnored.find((r) => r.row_index === 5)?.selectedAction, "BANK_FEE");
+});
+
+test("filterAndSortStatementRows supports exponential amount bounds and es-VE localized search", () => {
+  const base = createDefaultStatementFilters();
+
+  const sciMin = filterAndSortStatementRows(SAMPLE_ROWS, { ...base, minAmount: "1e3" });
+  assert.deepEqual(
+    sciMin.map((r) => r.row_index),
+    [1, 2, 4, 5, 6]
+  );
+  assert.equal(countActiveExtraFilters({ ...base, minAmount: "1e3" }), 1);
+
+  const sciRange = filterAndSortStatementRows(SAMPLE_ROWS, {
+    ...base,
+    minAmount: "1.2e+4",
+    maxAmount: "2,8e+4",
+  });
+  assert.deepEqual(
+    sciRange.map((r) => r.row_index),
+    [2, 4]
+  );
+
+  // Invalid numeric input remains distinct from valid bounds and does not count as active
+  assert.equal(countActiveExtraFilters({ ...base, minAmount: "abc", maxAmount: "1e+" }), 0);
+  assert.equal(filterAndSortStatementRows(SAMPLE_ROWS, { ...base, minAmount: "abc" }).length, 6);
+
+  // Localized es-VE amount ("12.293,50") matches alongside raw dot and comma forms
+  for (const amountQuery of ["12.293,50", "12293.50", "12293,50"]) {
+    const matched = filterAndSortStatementRows(SAMPLE_ROWS, { ...base, query: amountQuery });
+    assert.deepEqual(
+      matched.map((r) => r.row_index),
+      [2],
+      `Expected query ${amountQuery} to match row 2`
+    );
+  }
 });

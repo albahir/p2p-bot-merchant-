@@ -89,7 +89,7 @@ function normalizeSearchText(value: string): string {
 
 function parseAmountFilter(raw: string): number | null {
   const cleaned = raw.trim().replace(/\s+/g, "");
-  if (!cleaned || !/^\d+([.,]\d+)?$/.test(cleaned)) {
+  if (!cleaned || !/^\d+([.,]\d+)?([eE][+-]?\d+)?$/.test(cleaned)) {
     return null;
   }
   const parsed = Number(cleaned.replace(",", "."));
@@ -194,6 +194,10 @@ function matchesFilterTab(
 function buildSearchHaystack(row: StatementFilterableRow): string {
   const fixedAmount = row.amount_ves.toFixed(2);
   const commaAmount = fixedAmount.replace(".", ",");
+  const localizedAmount = row.amount_ves.toLocaleString("es-VE", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
   return normalizeSearchText(
     [
       row.date_vet,
@@ -201,6 +205,7 @@ function buildSearchHaystack(row: StatementFilterableRow): string {
       row.concept,
       fixedAmount,
       commaAmount,
+      localizedAmount,
       row.payment_method,
       formatStatementPaymentMethod(row.payment_method),
       row.selectedOrder,
@@ -317,14 +322,15 @@ export function summarizeStatementRows(
   };
 }
 
-/** Apply a bulk action to targeted rows while protecting existing duplicates by default. */
+/** Apply a bulk action to targeted rows while protecting duplicates (and optionally ignored rows). */
 export function applyActionToFilteredStatementRows<T extends StatementFilterableRow>(
   allRows: readonly T[],
   targetRowIndices: ReadonlySet<number>,
   action: StatementAction,
-  options: { preserveDuplicates?: boolean } = {}
+  options: { preserveDuplicates?: boolean; preserveIgnored?: boolean } = {}
 ): T[] {
   const preserveDuplicates = options.preserveDuplicates ?? true;
+  const preserveIgnored = options.preserveIgnored ?? false;
   if (targetRowIndices.size === 0) {
     return [...allRows];
   }
@@ -334,6 +340,9 @@ export function applyActionToFilteredStatementRows<T extends StatementFilterable
       return row;
     }
     if (preserveDuplicates && row.selectedAction === "DUPLICATE_EXISTING") {
+      return row;
+    }
+    if (preserveIgnored && row.selectedAction === "IGNORE") {
       return row;
     }
     return {

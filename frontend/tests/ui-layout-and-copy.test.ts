@@ -421,6 +421,30 @@ test("StatementImportModal supports rich table filtering, mobile filter toggle, 
     src.includes("md:hidden") && src.includes("hidden md:block") && src.includes("xl:max-w-7xl"),
     "StatementImportModal must render mobile stacked cards below md and unclipped wide table on laptop/desktop"
   );
+  assert.ok(
+    src.includes("candidateOrdersByRow") && !src.includes("getCandidateOrdersForRow(\n      r,"),
+    "StatementImportModal must memoize getCandidateOrdersForRow once per row across mobile and desktop renders"
+  );
+  assert.ok(
+    src.includes("preserveIgnored"),
+    "StatementImportModal bulk action must protect manually ignored rows unless explicitly filtering excluded rows"
+  );
+  assert.ok(
+    src.includes('id="stmt-bulk-action"') && src.includes("disabled={committing}"),
+    "StatementImportModal must disable classification controls while commit is in flight"
+  );
+});
+
+test("MEMORY.md PR #37 entry uses repository-relative markdown links", () => {
+  const mem = fs.readFileSync(path.join(frontendRoot, "..", "MEMORY.md"), "utf8");
+  const entrySlice = mem.slice(
+    mem.indexOf("Filtros Avanzados y Vistas Móvil vs Laptop"),
+    mem.indexOf("Correcciones de CodeRabbit (PR #35)")
+  );
+  assert.ok(entrySlice.includes("](frontend/src/lib/statement-filters.ts)"));
+  assert.ok(entrySlice.includes("](frontend/src/components/statement-import-modal.tsx)"));
+  assert.ok(entrySlice.includes("](frontend/src/app/accounting/page.tsx)"));
+  assert.ok(!entrySlice.includes("file:///c:/p2p-bot-merchant/"));
 });
 
 test("/accounting renders mobile cards below md and dense tables on desktop for journal, ledger, and USDT movements", () => {
