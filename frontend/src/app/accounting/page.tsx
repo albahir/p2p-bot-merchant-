@@ -88,6 +88,14 @@ const MONTHS = [
   { value: 12, label: "Diciembre" },
 ];
 
+const WALLET_CHANNEL_LABELS: Record<string, string> = {
+  BINANCE_PAY: "Binance Pay",
+  BINANCE_ID: "Binance ID",
+  TRC20: "Red TRC20",
+  BSC: "Red BSC",
+  INTERNAL: "Interno",
+};
+
 export default function AccountingPage() {
   const voucherInputRef = useRef<HTMLInputElement>(null);
   const statementInputRef = useRef<HTMLInputElement>(null);
@@ -1571,7 +1579,68 @@ export default function AccountingPage() {
             aria-hidden={activeTab !== "JOURNAL"}
             className={`spa-tab-panel ${activeTab === "JOURNAL" ? "" : "inactive"}`}
           >
-            <div className="overflow-x-auto overscroll-x-contain">
+            {/* Tarjetas compactas móvil (< md) */}
+            <div className="md:hidden divide-y divide-[#1e2430]/70 text-xs">
+              {loading ? (
+                <div className="py-10 text-center text-slate-400 font-mono">
+                  Cargando asientos...
+                </div>
+              ) : journalEntries.length === 0 ? (
+                <div className="py-10 text-center text-slate-400 font-mono">
+                  Sin asientos en este mes.
+                </div>
+              ) : (
+                journalEntries.map((entry, idx) => (
+                  <div
+                    key={`mob-${entry.entry_number}-${entry.account_code}-${idx}`}
+                    className="p-3.5 space-y-2"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap font-mono">
+                          <span className="text-white font-semibold">
+                            #{entry.entry_number}
+                          </span>
+                          <span className="text-[10px] text-slate-400">
+                            {entry.account_code}
+                          </span>
+                        </div>
+                        <div className="text-white font-medium mt-0.5 truncate">
+                          {entry.account_name}
+                        </div>
+                      </div>
+                      <span className="text-[10px] font-mono text-slate-500 shrink-0 tabular-nums">
+                        {entry.date_time}
+                      </span>
+                    </div>
+                    <div className="text-slate-300 text-[11px] break-words">
+                      {entry.description}
+                      {entry.reference && (
+                        <span className="block text-[10px] font-mono text-slate-500 mt-0.5">
+                          Ref: {entry.reference}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-[#1e2430]/50 font-mono tabular-nums text-[11px]">
+                      <div>
+                        <div className="text-[9px] text-slate-500 uppercase">Debe (VES)</div>
+                        <div className="text-slate-100 font-semibold">
+                          {entry.debit > 0 ? `Bs. ${entry.debit.toFixed(2)}` : "-"}
+                        </div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[9px] text-slate-500 uppercase">Haber (VES)</div>
+                        <div className="text-slate-300 font-semibold">
+                          {entry.credit > 0 ? `Bs. ${entry.credit.toFixed(2)}` : "-"}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="hidden md:block overflow-x-auto overscroll-x-contain">
               <table className="w-full text-left border-collapse">
                 <thead className="sticky top-0 z-10 bg-surface-container">
                   <tr className="border-b border-[#1e2430] bg-surface-container/95 text-[10px] font-mono uppercase tracking-wider text-slate-400">
@@ -1642,7 +1711,50 @@ export default function AccountingPage() {
             aria-hidden={activeTab !== "LEDGER"}
             className={`spa-tab-panel ${activeTab === "LEDGER" ? "" : "inactive"}`}
           >
-            <div className="overflow-x-auto overscroll-x-contain">
+            {/* Tarjetas compactas móvil (< md) */}
+            <div className="md:hidden divide-y divide-[#1e2430]/70 text-xs">
+              {ledgerSummaries.length === 0 ? (
+                <div className="py-10 px-4 text-center text-slate-400 font-mono">
+                  Sin saldos consolidados en el Libro Mayor para este mes.
+                </div>
+              ) : (
+                ledgerSummaries.map((l) => (
+                  <div key={`mob-${l.account_code}`} className="p-3.5 space-y-2">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="font-mono text-[10px] text-slate-400 mr-1.5">
+                          {l.account_code}
+                        </span>
+                        <span className="text-white font-medium">{l.account_name}</span>
+                      </div>
+                      <span className="px-2 py-0.5 rounded bg-surface-container border border-[#1e2430] font-mono text-[10px] text-slate-300 shrink-0 tabular-nums">
+                        {l.entries_count} mov.
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2 pt-1.5 border-t border-[#1e2430]/50 font-mono tabular-nums text-[11px]">
+                      <div>
+                        <div className="text-[9px] text-slate-500 uppercase">Inicial</div>
+                        <div className="text-slate-300">Bs. {l.initial_balance.toFixed(2)}</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[9px] text-slate-500 uppercase">Saldo final</div>
+                        <div className="text-white font-bold">Bs. {l.final_balance.toFixed(2)}</div>
+                      </div>
+                      <div>
+                        <div className="text-[9px] text-slate-500 uppercase">Total Debe</div>
+                        <div className="text-slate-200">Bs. {l.total_debit.toFixed(2)}</div>
+                      </div>
+                      <div className="text-right">
+                        <div className="text-[9px] text-slate-500 uppercase">Total Haber</div>
+                        <div className="text-slate-300">Bs. {l.total_credit.toFixed(2)}</div>
+                      </div>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="hidden md:block overflow-x-auto overscroll-x-contain">
               <table className="w-full text-left border-collapse">
                 <thead className="sticky top-0 z-10 bg-surface-container">
                   <tr className="border-b border-[#1e2430] bg-surface-container/95 text-[10px] font-mono uppercase tracking-wider text-slate-400">
@@ -1875,7 +1987,80 @@ export default function AccountingPage() {
               </div>
             )}
 
-            <div className="overflow-x-auto overscroll-x-contain">
+            {/* Tarjetas compactas móvil (< md) */}
+            <div className="md:hidden divide-y divide-[#1e2430]/70 text-xs">
+              {walletMovements.length === 0 ? (
+                <div className="py-10 px-4 text-center text-slate-400 font-mono">
+                  Sin transferencias Binance Pay, depósitos ni salidas en Binance en este período.
+                </div>
+              ) : (
+                walletMovements.map((wm) => {
+                  const isDeposit = wm.movement_type === "DEPOSIT";
+                  const channelLabel = WALLET_CHANNEL_LABELS[wm.channel] ?? wm.channel;
+                  return (
+                    <div key={`mob-${wm.id}`} className="p-3.5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-semibold border ${
+                                isDeposit
+                                  ? "bg-tertiary/10 border-tertiary/30 text-tertiary"
+                                  : "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                              }`}
+                            >
+                              {isDeposit ? "↓ Entrada" : "↑ Salida"}
+                            </span>
+                            <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-[10px] font-mono text-slate-300">
+                              {channelLabel}
+                            </span>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-400 mt-1 tabular-nums">
+                            {wm.date_vet}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 font-mono tabular-nums">
+                          <div
+                            className={`text-sm font-bold ${
+                              isDeposit ? "text-tertiary" : "text-amber-300"
+                            }`}
+                          >
+                            {isDeposit ? "+" : "-"}
+                            {wm.amount.toFixed(4)} {wm.asset}
+                          </div>
+                          {wm.fee > 0 && (
+                            <div className="text-[10px] text-slate-400">
+                              Com: {wm.fee.toFixed(4)} {wm.asset}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 pt-1 border-t border-[#1e2430]/50">
+                        <div className="min-w-0">
+                          <div className="text-white font-medium truncate">
+                            {wm.counterparty ||
+                              (isDeposit ? "Entrada a billetera Binance" : "Salida desde Binance")}
+                          </div>
+                          {wm.note && (
+                            <div className="text-[10px] text-slate-500 truncate">{wm.note}</div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          disabled={periodClosed}
+                          onClick={() => void handleDeleteWalletMovement(wm.id)}
+                          className="text-[11px] font-mono text-slate-400 hover:text-error disabled:opacity-40 shrink-0 cursor-pointer"
+                        >
+                          Eliminar
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="hidden md:block overflow-x-auto overscroll-x-contain">
               <table className="w-full text-left border-collapse">
                 <thead className="sticky top-0 z-10 bg-surface-container">
                   <tr className="border-b border-[#1e2430] bg-surface-container/95 text-[10px] font-mono uppercase tracking-wider text-slate-400">
@@ -1897,18 +2082,7 @@ export default function AccountingPage() {
                   ) : (
                     walletMovements.map((wm) => {
                       const isDeposit = wm.movement_type === "DEPOSIT";
-                      const channelLabel =
-                        wm.channel === "BINANCE_PAY"
-                          ? "Binance Pay"
-                          : wm.channel === "BINANCE_ID"
-                          ? "Binance ID"
-                          : wm.channel === "TRC20"
-                          ? "Red TRC20"
-                          : wm.channel === "BSC"
-                          ? "Red BSC"
-                          : wm.channel === "INTERNAL"
-                          ? "Interno"
-                          : wm.channel;
+                      const channelLabel = WALLET_CHANNEL_LABELS[wm.channel] ?? wm.channel;
                       return (
                         <tr key={wm.id} className="hover:bg-surface-container/70 transition-colors">
                           <td className="py-3 px-4 font-mono tabular-nums text-slate-300">
