@@ -1,7 +1,7 @@
 """Pruebas TDD para login por correo electrónico y Continuar con Google (scopes no sensibles)."""
 
-from urllib.parse import parse_qs, urlparse
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,9 +18,8 @@ from src.integrations.google_oauth import (
     LOGIN_SCOPES,
     GoogleOAuthError,
     build_login_authorization_url,
-    create_login_state,
     create_state,
-    verify_login_state,
+    verify_state,
 )
 from src.security.auth_service import AuthService
 
@@ -102,8 +101,8 @@ def test_login_route_accepts_long_email_and_password(client, test_db):
 
 def test_google_login_url_uses_only_non_sensitive_scopes(oauth_settings):
     assert set(LOGIN_SCOPES) == {"openid", "email", "profile"}
-    state = create_login_state(TEST_SECRET, now=1_700_000_000)
-    verify_login_state(state, TEST_SECRET, now=1_700_000_010)
+    state = create_state(0, TEST_SECRET, now=1_700_000_000)
+    assert verify_state(state, TEST_SECRET, now=1_700_000_010) == 0
 
     url = build_login_authorization_url(
         oauth_settings,
@@ -119,8 +118,9 @@ def test_google_login_url_uses_only_non_sensitive_scopes(oauth_settings):
     assert qs["redirect_uri"] == ["http://localhost:3000/login"]
 
     sheets_state = create_state(user_id=7, secret=TEST_SECRET, now=1_700_000_000)
+    assert verify_state(sheets_state, TEST_SECRET, now=1_700_000_010) == 7
     with pytest.raises(GoogleOAuthError):
-        verify_login_state(sheets_state, TEST_SECRET, now=1_700_000_010)
+        verify_state(f"{sheets_state}x", TEST_SECRET, now=1_700_000_010)
 
 
 def test_google_login_start_rejects_open_redirect_and_builds_url(client):
@@ -133,7 +133,10 @@ def test_google_login_start_rejects_open_redirect_and_builds_url(client):
     ok = client.get("/api/auth/google/start", params={"redirect_uri": "http://localhost:3000/login"})
     assert ok.status_code == 200
     auth_url = ok.json()["authorization_url"]
-    assert "accounts.google.com/o/oauth2/v2/auth" in auth_url
+    parsed_auth = urlparse(auth_url)
+    assert parsed_auth.scheme == "https"
+    assert parsed_auth.hostname == "accounts.google.com"
+    assert parsed_auth.path == "/o/oauth2/v2/auth"
     assert "drive.file" not in auth_url
     assert "spreadsheets" not in auth_url
 
@@ -148,13 +151,13 @@ def test_google_login_callback_existing_and_new_user(client, test_db):
         is_active=True,
     )
 
-    state = create_login_state(TEST_SECRET)
+    state = create_state(0, TEST_SECRET)
     with patch(
         "src.api.routes.auth.exchange_login_code",
         return_value={"email": "jkjkjkjkjk@gmail.com", "name": "Trader Existente", "email_verified": True},
     ):
         resp_existing = client.post(
-            "/api/auth/google/callback",
+            "/api/auth/google",
             json={"code": "fake-code-1", "state": state, "redirect_uri": "http://localhost:3000/login"},
         )
     assert resp_existing.status_code == 200
@@ -162,13 +165,13 @@ def test_google_login_callback_existing_and_new_user(client, test_db):
     assert data_existing["user"]["id"] == existing.id
     assert data_existing["user"]["role"] == "TRADER"
 
-    state2 = create_login_state(TEST_SECRET)
+    state2 = create_state(0, TEST_SECRET)
     with patch(
         "src.api.routes.auth.exchange_login_code",
         return_value={"email": "nuevo.usuario@gmail.com", "name": "Nuevo Usuario", "email_verified": True},
     ):
         resp_new = client.post(
-            "/api/auth/google/callback",
+            "/api/auth/google",
             json={"code": "fake-code-2", "state": state2, "redirect_uri": "http://localhost:3000/login"},
         )
     assert resp_new.status_code == 200

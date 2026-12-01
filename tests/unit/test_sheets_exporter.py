@@ -172,3 +172,26 @@ def test_sheets_exporter_compliance_report():
         assert mock_ws_traza.clear.called
         assert mock_ws_traza.append_rows.called
 
+
+def test_sheets_exporter_never_logs_sensitive_exception_payload(caplog):
+    mock_client = MagicMock()
+    mock_client.open_by_key.side_effect = ValueError("OAuth client_secret=SUPER_SECRET_KEY_12345 token=ya29.secret")
+
+    with caplog.at_level("ERROR"), patch("gspread.service_account_from_dict", return_value=mock_client):
+        exporter = SheetsExporter(credentials_json={"type": "service_account"})
+        success = exporter.export_period_supplements(
+            sheet_id="sheet_123",
+            period="2026-11",
+            orders=[],
+            wallet_movements=[],
+            vouchers=[],
+        )
+
+    assert success is False
+    assert exporter.last_error is not None
+    assert "SUPER_SECRET_KEY_12345" not in exporter.last_error
+    assert "ya29.secret" not in exporter.last_error
+    assert "SUPER_SECRET_KEY_12345" not in caplog.text
+    assert "ya29.secret" not in caplog.text
+    assert "ValueError" in caplog.text
+

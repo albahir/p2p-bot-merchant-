@@ -99,7 +99,7 @@ class SheetsExporter:
         """Obtiene una instancia autenticada de gspread (OAuth 2.0 o Service Account)."""
         if self.auth_error:
             self.last_error = self.auth_error
-            logger.warning(self.last_error)
+            logger.warning("Cliente Google Sheets no disponible: error de autenticación configurado.")
             return None
 
         if gspread is None:
@@ -139,9 +139,32 @@ class SheetsExporter:
             logger.warning(self.last_error)
             return None
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = f"Error en credenciales de Google: {e}"
-            logger.error(f"Error inicializando cliente de Google Sheets: {e}")
+            err_label = self._classify_exception_name(e)
+            self.last_error = f"Error en credenciales de Google ({err_label})."
+            logger.error("Error inicializando cliente de Google Sheets: %s.", err_label)
             return None
+
+    @staticmethod
+    def _classify_exception_name(e: Exception) -> str:
+        """Devuelve un nombre constante seguro de excepción sin arrastrar texto o credenciales."""
+        if RefreshError is not None and isinstance(e, RefreshError):
+            return "RefreshError"
+        if GSpreadException is not None and isinstance(e, GSpreadException):
+            return "GSpreadException"
+        for exc_cls, label in (
+            (OSError, "OSError"),
+            (ValueError, "ValueError"),
+            (TypeError, "TypeError"),
+            (KeyError, "KeyError"),
+        ):
+            if isinstance(e, exc_cls):
+                return label
+        return "UnexpectedError"
+
+    @classmethod
+    def _log_gspread_failure(cls, action: str, e: Exception) -> None:
+        """Registra en log únicamente acción y clase de error, nunca payloads sensibles."""
+        logger.error("Error en Google Sheets [%s]: %s.", action, cls._classify_exception_name(e))
 
     def _format_gspread_error(self, e: Exception, sheet_id: str, action: str = "exportando a Google Sheets") -> str:
         """Traduce errores comunes de Google Sheets API en mensajes claros sin filtrar secretos."""
@@ -160,7 +183,7 @@ class SheetsExporter:
             return f"Hoja no encontrada (HTTP 404). Verifica que el GOOGLE_SHEET_ID '{sheet_id}' sea correcto."
         if "API has not been used" in err_str or "SERVICE_DISABLED" in err_str:
             return "Google Sheets API o Google Drive API no están habilitadas en Google Cloud."
-        return f"Error {action}: {e}"
+        return f"Error {action} ({self._classify_exception_name(e)})."
 
     def create_spreadsheet(self, title: str = "P2P Merchant - Contabilidad") -> str | None:
         """Crea una hoja nueva en el Google Drive del usuario autenticado y devuelve su ID."""
@@ -172,8 +195,9 @@ class SheetsExporter:
             self.last_error = None
             return str(sh.id)
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, "", action="creando hoja en Google Drive")
-            logger.error(self.last_error)
+            action = "creando hoja en Google Drive"
+            self.last_error = self._format_gspread_error(e, "", action=action)
+            self._log_gspread_failure(action, e)
             return None
 
     @staticmethod
@@ -588,8 +612,9 @@ class SheetsExporter:
             self.last_error = None
             return True
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id)
-            logger.error(self.last_error)
+            action = "exportando a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     def export_fiscal_reconstruction(
@@ -716,8 +741,9 @@ class SheetsExporter:
             self.last_error = None
             return True
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id)
-            logger.error(self.last_error)
+            action = "exportando a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     def export_compliance_report(
@@ -869,8 +895,9 @@ class SheetsExporter:
             self.last_error = None
             return True
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id, action="exportando Compliance a Google Sheets")
-            logger.error(self.last_error)
+            action = "exportando Compliance a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     def export_accounting(
@@ -1027,8 +1054,9 @@ class SheetsExporter:
             self.last_error = None
             return True
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id, action="exportando contabilidad a Google Sheets")
-            logger.error(self.last_error)
+            action = "exportando contabilidad a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     def export_period_supplements(
@@ -1301,8 +1329,9 @@ class SheetsExporter:
             self.last_error = None
             return True
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id, action="exportando detalle del período a Google Sheets")
-            logger.error(self.last_error)
+            action = "exportando detalle del período a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     @staticmethod
@@ -1376,7 +1405,8 @@ class SheetsExporter:
             self.last_error = None
             return True
         except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id, action="al agregar registro en Google Sheets")
-            logger.error(self.last_error)
+            action = "al agregar registro en Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 

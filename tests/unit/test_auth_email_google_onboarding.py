@@ -1,6 +1,7 @@
 """Pruebas TDD para login por correo, Google Sign-In (scopes no sensibles) y perfil obligatorio SSO."""
 
 from unittest.mock import MagicMock, patch
+from urllib.parse import urlparse
 
 import pytest
 from sqlalchemy import create_engine
@@ -112,7 +113,9 @@ def test_google_login_creates_user_with_mandatory_profile_completion_flag(db_ses
         settings=settings,
         db=db_session,
     )
-    assert "accounts.google.com" in start_res.authorization_url
+    parsed_auth_url = urlparse(start_res.authorization_url)
+    assert parsed_auth_url.scheme == "https"
+    assert parsed_auth_url.hostname == "accounts.google.com"
 
     state = create_state(user_id=0, secret=settings.jwt_secret)
     with patch(
