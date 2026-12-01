@@ -145,6 +145,7 @@ class FiscalReconciler:
         period: str,
         initial_balance: float | None = None,
         initial_bcv_rate: float | None = None,
+        initial_usdt_cost_ves: float | None = None,
         actual_final_balance: float | None = None,
         asset: str = "USDT",
         cost_method: str = "FIFO",
@@ -170,7 +171,7 @@ class FiscalReconciler:
             or min_amount is not None
             or max_amount is not None
             or (search and search.strip())
-            or (norm_status_filter and norm_status_filter != "ALL")
+            or (norm_status_filter and norm_status_filter not in ("ALL", "COMPLETED"))
         )
         has_custom_slice = bool(
             all_time
@@ -191,14 +192,17 @@ class FiscalReconciler:
 
         # 1. Pieza 1: Saldo Inicial
         if initial_balance is None:
-            prev_month = 12 if period_month == 1 else period_month - 1
-            prev_year = period_year - 1 if period_month == 1 else period_year
-            prev_period = f"{prev_year:04d}-{prev_month:02d}"
-            prev_snap = self.snapshot_repo.get_by_period(prev_period)
-            if prev_snap is not None:
-                initial_balance = float(prev_snap.actual_final_balance)
-            else:
+            if all_time:
                 initial_balance = 0.0
+            else:
+                prev_month = 12 if period_month == 1 else period_month - 1
+                prev_year = period_year - 1 if period_month == 1 else period_year
+                prev_period = f"{prev_year:04d}-{prev_month:02d}"
+                prev_snap = self.snapshot_repo.get_by_period(prev_period)
+                if prev_snap is not None:
+                    initial_balance = float(prev_snap.actual_final_balance)
+                else:
+                    initial_balance = 0.0
 
         if initial_bcv_rate is None or initial_bcv_rate <= 0:
             try:
@@ -382,11 +386,16 @@ class FiscalReconciler:
         # Cálculo ISLR mediante FIFO o Costo Promedio con inventario inicial
         initial_lots: list[TaxLot] = []
         if initial_balance > 0:
+            init_cost = (
+                float(initial_usdt_cost_ves)
+                if (initial_usdt_cost_ves is not None and float(initial_usdt_cost_ves) > 0.0)
+                else initial_balance * initial_bcv_rate
+            )
             initial_lots.append(
                 TaxLot(
                     crypto_amount=initial_balance,
-                    total_cost_fiat=initial_balance * initial_bcv_rate,
-                    unit_cost_fiat=initial_bcv_rate,
+                    total_cost_fiat=init_cost,
+                    unit_cost_fiat=(init_cost / initial_balance),
                 )
             )
 
@@ -488,14 +497,27 @@ class FiscalReconciler:
             tax_id=tax_id,
         )
         eff_bcv_spe = eff_bcv_for_bank_fee if eff_bcv_for_bank_fee > 0 else float(initial_bcv_rate or 0.0)
+        spe_yr: int | None = None
+        spe_mo: int | None = None
+        if not all_time and eff_start_dt is not None and eff_end_dt is not None:
+            vet_tz_spe = timezone(timedelta(hours=-4))
+            eff_s_vet = (
+                eff_start_dt.replace(tzinfo=UTC) if eff_start_dt.tzinfo is None else eff_start_dt
+            ).astimezone(vet_tz_spe)
+            eff_e_vet = (
+                eff_end_dt.replace(tzinfo=UTC) if eff_end_dt.tzinfo is None else eff_end_dt
+            ).astimezone(vet_tz_spe)
+            if (eff_s_vet.year, eff_s_vet.month) == (eff_e_vet.year, eff_e_vet.month):
+                spe_yr, spe_mo = eff_s_vet.year, eff_s_vet.month
         biweekly = compute_spe_biweekly_metrics(
             orders=asset_orders,
             wallet_movements=asset_movements,
-            year=None if all_time else period_year,
-            month=None if all_time else period_month,
+            year=spe_yr,
+            month=spe_mo,
             bcv_rate=eff_bcv_spe,
             tax_id=tax_id,
             net_profit_ves=net_profit_ves,
+            bcv_rate_by_date=bcv_map,
         )
 
         # Riesgo 3: Detectar desacople entre Libro Diario inmutable (asentado en FIFO al momento) vs AVG o compras retroactivas
@@ -530,8 +552,13 @@ class FiscalReconciler:
                         if normalized_method == "AVG"
                         else "ingesta retroactiva de órdenes de compra (BUY) posterior al asiento original"
                     )
+                    drift_parts: list[str] = []
+                    if abs(cogs_drift) > 0.05:
+                        drift_parts.append(f"6.1.01 Costo Ventas: Bs. {cogs_drift:+,.2f}")
+                    if abs(fee_drift) > 0.05:
+                        drift_parts.append(f"5.1.02 Comisiones: Bs. {fee_drift:+,.2f}")
                     ledger_drift_warning = (
-                        f"Desacople Contable vs Libro Diario (6.1.01): diferencia de Bs. {cogs_drift:+,.2f} por {reason}. "
+                        f"Desacople Contable vs Libro Diario ({' | '.join(drift_parts)}) por {reason}. "
                         "El Libro Diario append-only SHA-256 conserva su historial intacto; registra un asiento de ajuste si deseas reclasificarlo."
                     )
 

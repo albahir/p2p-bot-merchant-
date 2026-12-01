@@ -140,12 +140,18 @@ export default function LoginPage() {
     if ((oauthCode && oauthState) || oauthErr) {
       if (googleHandledRef.current) return;
       googleHandledRef.current = true;
+      const expectedState = sessionStorage.getItem("p2p_google_oauth_state");
+      sessionStorage.removeItem("p2p_google_oauth_state");
       window.history.replaceState({}, "", "/login");
       if (oauthErr) {
         setError("Autenticación con Google cancelada o rechazada.");
         return;
       }
       if (oauthCode && oauthState) {
+        if (!expectedState || expectedState !== oauthState) {
+          setError("Estado OAuth inválido o iniciado desde otro navegador. Intenta iniciar sesión nuevamente.");
+          return;
+        }
         setLoading(true);
         setError(null);
         loginGoogle(oauthCode, oauthState, `${window.location.origin}/login`)
@@ -203,6 +209,11 @@ export default function LoginPage() {
     setLoading(true);
     try {
       const { authorization_url } = await startGoogleLogin(`${window.location.origin}/login`);
+      const parsed = new URL(authorization_url);
+      const oauthState = parsed.searchParams.get("state");
+      if (oauthState) {
+        sessionStorage.setItem("p2p_google_oauth_state", oauthState);
+      }
       window.location.assign(authorization_url);
     } catch (err: any) {
       setError(err.message || "No se pudo iniciar Google Sign-In en este momento.");

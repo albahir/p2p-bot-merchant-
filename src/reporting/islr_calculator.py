@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_DOWN, Decimal
 from difflib import SequenceMatcher
 from typing import Any, Literal
@@ -423,14 +423,22 @@ class SpeBiweeklyMetrics:
 def extract_wallet_transfer_scope(note: str | None) -> str:
     """Identifica si un movimiento no-P2P está etiquetado como traspaso propio o pago a tercero (IGTF 3%)."""
     text = str(note or "").upper()
-    if "THIRD_PARTY_PAYMENT" in text or "[TERCERO" in text or "IGTF 3%" in text or "IGTF3%" in text:
+    if "[THIRD_PARTY_PAYMENT]" in text or "THIRD_PARTY_PAYMENT" in text:
         return "THIRD_PARTY_PAYMENT"
-    if "SELF_TRANSFER" in text or "[PROPIO" in text or "EXENTO IGTF" in text:
+    if "[SELF_TRANSFER]" in text or "SELF_TRANSFER" in text:
+        return "SELF_TRANSFER"
+    if "[TERCERO" in text or "IGTF 3%" in text or "IGTF3%" in text:
+        return "THIRD_PARTY_PAYMENT"
+    if "[PROPIO" in text or "EXENTO IGTF" in text:
         return "SELF_TRANSFER"
     return "UNCLASSIFIED"
 
 
 _COST_VES_TAG_RE = re.compile(r"\[COST_VES:\s*([0-9]+(?:\.[0-9]+)?)\s*\]", re.IGNORECASE)
+_SCOPE_TAG_RE = re.compile(
+    r"\[(?:THIRD_PARTY_PAYMENT|SELF_TRANSFER|Tercero(?:\s*·\s*IGTF\s*3%)?|Propio(?:\s*·\s*Exento\s*IGTF)?)\]",
+    re.IGNORECASE,
+)
 
 
 def extract_wallet_unit_cost_ves(note: str | None) -> float | None:
@@ -453,15 +461,18 @@ def build_wallet_movement_note(
     unit_cost_ves: float | None = None,
 ) -> str | None:
     """Compone la nota persistida preservando prefijo IGTF y costo unitario real para traspasos propios."""
-    cleaned = _COST_VES_TAG_RE.sub("", str(raw_note or "")).strip()
+    cleaned = _COST_VES_TAG_RE.sub("", str(raw_note or ""))
+    cleaned = _SCOPE_TAG_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     tags: list[str] = []
-    detected_scope = extract_wallet_transfer_scope(cleaned)
-    if transfer_scope == "THIRD_PARTY_PAYMENT" and detected_scope != "THIRD_PARTY_PAYMENT":
+    if transfer_scope == "THIRD_PARTY_PAYMENT":
         tags.append("[Tercero · IGTF 3%]")
-    elif transfer_scope == "SELF_TRANSFER" and detected_scope != "SELF_TRANSFER":
+    elif transfer_scope == "SELF_TRANSFER":
         tags.append("[Propio · Exento IGTF]")
     if unit_cost_ves is not None and float(unit_cost_ves) > 0.0:
-        tags.append(f"[COST_VES:{float(unit_cost_ves):.4f}]")
+        unit_dec = Decimal(str(unit_cost_ves)).quantize(Decimal("0.00000001"))
+        unit_str = f"{unit_dec:.8f}".rstrip("0").rstrip(".")
+        tags.append(f"[COST_VES:{unit_str}]")
     prefix = " ".join(tags)
     combined = f"{prefix} {cleaned}".strip() if (prefix and cleaned) else (prefix or cleaned)
     return combined[:255] or None
@@ -475,6 +486,8 @@ def compute_spe_biweekly_metrics(
     bcv_rate: float = 0.0,
     tax_id: str | None = None,
     net_profit_ves: float | None = None,
+    bcv_rate_by_date: dict[date, float] | None = None,
+    spe_qualified: bool | None = None,
 ) -> SpeBiweeklyMetrics:
     """Calcula anticipo quincenal de ISLR SPE (1% sobre ingreso bruto de ventas P2P, días 1-15 vs 16-fin VET) e IGTF 3%."""
     vet_tz = timezone(timedelta(hours=-4))
@@ -513,21 +526,43 @@ def compute_spe_biweekly_metrics(
     q1_adv = _d2(q1_gross_q * Decimal("0.01"))
     q2_adv = _d2(q2_gross_q * Decimal("0.01"))
 
+    bcv_dec = Decimal(str(max(0.0, float(bcv_rate or 0.0))))
     igtf_usdt = Decimal("0.0000")
+    igtf_ves_accum = Decimal("0.00")
+    unvalued_igtf_cnt = 0
     for m in wallet_movements or []:
         if str(getattr(m, "asset", "") or "").upper() != "USDT":
             continue
         if str(getattr(m, "status", "") or "").upper() not in ("COMPLETED", "SUCCESS"):
             continue
         scope = extract_wallet_transfer_scope(getattr(m, "note", None))
-        if scope == "THIRD_PARTY_PAYMENT":
-            igtf_usdt += Decimal(str(float(getattr(m, "amount", 0.0) or 0.0)))
+        if scope != "THIRD_PARTY_PAYMENT":
+            continue
+        amt_u = Decimal(str(float(getattr(m, "amount", 0.0) or 0.0)))
+        igtf_usdt += amt_u
+        mov_dt = getattr(m, "timestamp", None) or getattr(m, "created_at", None)
+        rate_for_mov = Decimal(0)
+        if mov_dt is not None and bcv_rate_by_date:
+            aware_m = mov_dt.replace(tzinfo=UTC) if getattr(mov_dt, "tzinfo", None) is None else mov_dt
+            vet_d = aware_m.astimezone(vet_tz).date()
+            day_r = float(bcv_rate_by_date.get(vet_d, 0.0) or 0.0)
+            if day_r > 0.0:
+                rate_for_mov = Decimal(str(day_r))
+        if rate_for_mov <= 0:
+            mov_r = float(getattr(m, "bcv_rate", 0.0) or 0.0)
+            if mov_r > 0.0:
+                rate_for_mov = Decimal(str(mov_r))
+        if rate_for_mov <= 0 and bcv_dec > 0:
+            rate_for_mov = bcv_dec
+        if rate_for_mov > 0:
+            igtf_ves_accum += amt_u * rate_for_mov * Decimal("0.03")
+        elif amt_u > 0:
+            unvalued_igtf_cnt += 1
 
-    bcv_dec = Decimal(str(max(0.0, float(bcv_rate or 0.0))))
-    igtf_ves = _d2(igtf_usdt * bcv_dec * Decimal("0.03")) if bcv_dec > 0 else Decimal("0.00")
+    igtf_ves = _d2(igtf_ves_accum)
 
     taxpayer_type, form_code = classify_taxpayer_from_rif(tax_id)
-    spe_advance_applicable = taxpayer_type == "JURIDICA"
+    spe_advance_applicable = (taxpayer_type == "JURIDICA") if spe_qualified is None else bool(spe_qualified)
     eff_q1 = float(q1_adv) if spe_advance_applicable else 0.0
     eff_q2 = float(q2_adv) if spe_advance_applicable else 0.0
 
@@ -541,20 +576,29 @@ def compute_spe_biweekly_metrics(
             exceeds_margin = True
 
     warnings_parts: list[str] = []
-    if not spe_advance_applicable:
+    if spe_qualified is False:
+        warnings_parts.append(
+            f"Referencial: contribuyente ({form_code}) sin calificación SPE activa; no entera anticipo quincenal SPE 1%."
+        )
+    elif not spe_advance_applicable:
         warnings_parts.append(
             f"Referencial: Persona Natural ({form_code}) tributa anual y no entera anticipo quincenal SPE 1% "
             "salvo calificación expresa del SENIAT."
         )
     else:
+        qual_note = " (sujeto a calificación SPE)" if spe_qualified is None else ""
         warnings_parts.append(
-            f"Contribuyente Persona Jurídica SPE ({form_code}): sujeto a declaración/enteramiento quincenal del 1% "
+            f"Contribuyente Persona Jurídica SPE ({form_code}){qual_note}: sujeto a declaración/enteramiento quincenal del 1% "
             "sobre ventas brutas."
         )
     if exceeds_margin and total_gross_f > 0.0:
         warnings_parts.append(
             f"Alerta de flujo de caja: el anticipo 1% bruto (Bs. {total_adv_f:,.2f}) supera la utilidad neta del "
             f"período (margen {net_margin_pct:.2f}%), absorbiendo >100% del resultado y acumulando crédito fiscal ISLR."
+        )
+    if unvalued_igtf_cnt > 0:
+        warnings_parts.append(
+            f"IGTF 3%: {unvalued_igtf_cnt} pago(s) a terceros carecen de tasa BCV histórica para valoración en VES."
         )
 
     return SpeBiweeklyMetrics(

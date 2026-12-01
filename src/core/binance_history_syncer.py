@@ -651,6 +651,7 @@ class BinanceHistorySyncer:
 
             parsed_entities: list[Order] = []
             parsed_nums: list[str] = []
+            fee_present_by_order: dict[str, bool] = {}
 
             for _, row in df.iterrows():
                 order_num = _get_val(
@@ -702,26 +703,26 @@ class BinanceHistorySyncer:
                 if crypto_amt <= 0.0 and unit_price > 0.0:
                     crypto_amt = fiat_amt / unit_price
 
-                maker_fee = self._parse_numeric_cell(
-                    _get_val(row, "maker fee", "tarifa de creador", "comisión maker", "comision maker"),
-                    0.0,
-                )
-                taker_fee = self._parse_numeric_cell(
-                    _get_val(row, "taker fee", "comisión de tomador", "comision de tomador", "comisión taker"),
-                    0.0,
-                )
-                generic_fee = self._parse_numeric_cell(
-                    _get_val(row, "comisión cripto", "comision cripto", "commission", "fee"),
-                    0.0,
-                )
+                raw_maker_fee = _get_val(row, "maker fee", "tarifa de creador", "comisión maker", "comision maker")
+                raw_taker_fee = _get_val(row, "taker fee", "comisión de tomador", "comision de tomador", "comisión taker")
+                raw_generic_fee = _get_val(row, "comisión cripto", "comision cripto", "commission", "fee")
+                has_maker = raw_maker_fee is not None and not pd.isna(raw_maker_fee) and str(raw_maker_fee).strip() != ""
+                has_taker = raw_taker_fee is not None and not pd.isna(raw_taker_fee) and str(raw_taker_fee).strip() != ""
+                has_generic = raw_generic_fee is not None and not pd.isna(raw_generic_fee) and str(raw_generic_fee).strip() != ""
+                maker_fee = self._parse_numeric_cell(raw_maker_fee, 0.0)
+                taker_fee = self._parse_numeric_cell(raw_taker_fee, 0.0)
+                generic_fee = self._parse_numeric_cell(raw_generic_fee, 0.0)
                 raw_role = _get_val(row, "advertisementrole", "rol", "role", "tu rol", "your role")
                 role_str = "" if (raw_role is None or pd.isna(raw_role)) else str(raw_role).strip().upper()
                 if "MAKER" in role_str or "CREADOR" in role_str:
-                    fee_crypto = round(maker_fee if maker_fee > 0.0 else generic_fee, 8)
+                    has_fee_data = has_maker or has_generic
+                    fee_crypto = round(maker_fee if (has_maker and (maker_fee > 0.0 or not has_generic)) else generic_fee, 8)
                 elif "TAKER" in role_str or "TOMADOR" in role_str:
+                    has_fee_data = has_taker or (not has_maker and not has_generic)
                     fee_crypto = round(max(0.0, taker_fee), 8)
                 else:
-                    fee_crypto = round(maker_fee + taker_fee, 8) if (maker_fee > 0.0 or taker_fee > 0.0) else round(generic_fee, 8)
+                    has_fee_data = has_maker or has_taker or has_generic
+                    fee_crypto = round(maker_fee + taker_fee, 8) if (has_maker or has_taker) else round(generic_fee, 8)
                 fee_fiat = round(fee_crypto * unit_price, 2) if fee_crypto > 0.0 else 0.0
 
                 raw_cp = _get_val(row, "counterparty", "contraparte", "counterpart", "usuario")
@@ -767,6 +768,7 @@ class BinanceHistorySyncer:
                 )
                 parsed_entities.append(order_entity)
                 parsed_nums.append(order_num)
+                fee_present_by_order[order_num] = has_fee_data
 
             existing_map = self._load_existing_orders_map(db, parsed_nums, user_id)
             for order_entity in parsed_entities:
@@ -795,7 +797,7 @@ class BinanceHistorySyncer:
                     if float(existing.bcv_rate or 0.0) <= 0.0 and float(order_entity.bcv_rate or 0.0) > 0.0:
                         existing.bcv_rate = order_entity.bcv_rate  # type: ignore[assignment]
                         changed = True
-                    if (
+                    if fee_present_by_order.get(o_num, True) and (
                         abs(float(existing.fee_crypto or 0.0) - float(order_entity.fee_crypto or 0.0)) > 1e-8
                         or abs(float(existing.fee_fiat or 0.0) - float(order_entity.fee_fiat or 0.0)) > 0.01
                     ):

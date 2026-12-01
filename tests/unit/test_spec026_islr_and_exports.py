@@ -185,7 +185,7 @@ def test_fiscal_reconciler_and_live_balance_unify_bank_and_crypto_fees() -> None
         fres = FiscalReconciler(db).reconcile_period("2026-11", initial_balance=10.0, initial_bcv_rate=900.0)
         # FIFO físico: 10 USDT @ 900 (9,000 Bs) + 90.25 USDT de ORD-U1 @ (90,000/99.75) = 90,428.57 Bs (COGS + fee SELL)
         # Ganancia = 95,000 - 90,428.57 - 270.00 (Bank fee 5.2.01) = 4,301.43 VES
-        assert fres.net_profit_ves == pytest.approx(4301.43, abs=0.05)
+        assert fres.net_profit_ves == pytest.approx(4301.43, abs=0.01)
         # Saldo teórico USDT: 10 + 100 - 100 - 0.50 fee_crypto = 9.50 USDT
         assert fres.calculated_final_balance == pytest.approx(9.50, abs=0.001)
 

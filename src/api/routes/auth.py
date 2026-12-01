@@ -1,7 +1,9 @@
 """Rutas de autenticación, generación de tokens JWT y Telegram SSO."""
 
+import hashlib
 import re
 import secrets
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -51,6 +53,24 @@ router = APIRouter(prefix="/api/auth", tags=["Autenticación"])
 # Almacén de códigos OTP de recuperación (sincronizado con Neon PostgreSQL SystemState para Render + Local)
 _RECOVERY_CODES: dict[str, dict[str, Any]] = {}
 _BOT_PROFILE_CACHE: dict[str, Any] = {"expires_at": 0.0, "data": None}
+_GOOGLE_LOGIN_STATES_LOCK = threading.Lock()
+_CONSUMED_GOOGLE_STATES: dict[str, float] = {}
+
+
+def _consume_google_login_state(state: str, ttl_seconds: int = 660) -> None:
+    """Garantiza uso único del state de Google Sign-In en el servidor (anti-replay)."""
+    digest = hashlib.sha256(state.encode("utf-8")).hexdigest()
+    now = time.time()
+    with _GOOGLE_LOGIN_STATES_LOCK:
+        expired = [k for k, exp in _CONSUMED_GOOGLE_STATES.items() if exp <= now]
+        for k in expired:
+            del _CONSUMED_GOOGLE_STATES[k]
+        if digest in _CONSUMED_GOOGLE_STATES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="El estado de Google Sign-In ya fue utilizado o expiró.",
+            )
+        _CONSUMED_GOOGLE_STATES[digest] = now + ttl_seconds
 
 
 def _hash_otp(username: str, otp: str) -> str:
@@ -1236,6 +1256,8 @@ def complete_google_login(
     if state_uid != 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Estado de Google Sign-In inválido.")
 
+    _consume_google_login_state(payload.state)
+
     effective_settings, _ = _resolve_oauth_settings(settings, db, None)
     default_login_uri = effective_settings.GOOGLE_OAUTH_REDIRECT_URI.strip().replace("/sheets", "/login")
     target_redirect = (payload.redirect_uri or default_login_uri).strip()
@@ -1267,10 +1289,12 @@ def complete_google_login(
         db.commit()
         db.refresh(user)
     else:
-        changed = False
         if not bool(user.email_verified):
-            user.email_verified = True  # type: ignore[assignment]
-            changed = True
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Este correo pertenece a una cuenta sin verificar. Verifícalo por OTP antes de usar Google Sign-In.",
+            )
+        changed = False
         if google_name and not str(user.full_name or "").strip():
             user.full_name = google_name  # type: ignore[assignment]
             changed = True

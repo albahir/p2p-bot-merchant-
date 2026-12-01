@@ -66,6 +66,11 @@ class MonthlyFiscalCloser:
         db = self.session_factory()
         try:
             repo = OrderRepository(db)
+            prior_orders = repo.list_completed(end_date=start_dt - timedelta(microseconds=1))
+            if prior_orders:
+                self.cost_method.process_orders(prior_orders)
+            prior_lots = list(getattr(self.cost_method, "open_lots", []) or [])
+
             orders = repo.list_completed(start_date=start_dt, end_date=end_dt)
             if not orders:
                 logger.info(f"No hay órdenes completadas para el período {year}-{month:02d}.")
@@ -74,7 +79,7 @@ class MonthlyFiscalCloser:
                     "message": f"No hay órdenes completadas para {year}-{month:02d}.",
                 }
 
-            results = self.cost_method.process_orders(orders)
+            results = self.cost_method.process_orders(orders, initial_inventory=prior_lots)
             if not results:
                 logger.info(f"No se generaron resultados gravables para {year}-{month:02d}.")
                 return None, {

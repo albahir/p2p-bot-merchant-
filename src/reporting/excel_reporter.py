@@ -7,7 +7,8 @@ completos de Reconstrucción Fiscal de 4 pestañas:
 4. 'Conciliación Bancaria': Comprobantes en bolívares conciliados con órdenes.
 """
 
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import TYPE_CHECKING, cast
 
 import pandas as pd
@@ -325,6 +326,7 @@ class ExcelReporter:
         actual_final_ves: float | None = None,
         cost_method: str = "FIFO",
         tcmv_rate: float | None = None,
+        bcv_rate_by_date: dict[date, float] | None = None,
     ) -> str:
         """Crea el informe contable venezolano de 8 pestañas conformes con LISLR / BA VEN-NIF N° 12 / SENIAT:
         1. 'Resumen Ejecutivo SENIAT': Papel de trabajo con casillas DPN-99025 / DPJ-99026 y semáforo SPE.
@@ -453,39 +455,55 @@ class ExcelReporter:
         df_resultados = pd.DataFrame(estado_resultados_rows)
 
         # 4. Kardex Inventario USDT (Reglamento LISLR Art. 177)
-        compras_usdt = round(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "BUY"), 4)
-        compras_ves = round(
-            sum(
-                float(o.fiat_amount)
+        def _d2_val(v: Decimal) -> float:
+            return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+
+        def _d4_val(v: Decimal) -> float:
+            return float(v.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+
+        compras_usdt_dec = sum(
+            (Decimal(str(float(o.crypto_amount or 0.0))) for o in usdt_orders if o.trade_type == "BUY"),
+            Decimal(0),
+        )
+        compras_ves_dec = sum(
+            (
+                Decimal(str(float(o.fiat_amount or 0.0)))
                 if float(getattr(o, "fee_crypto", 0.0) or 0.0) > 0.0
-                else float(o.fiat_amount) + float(getattr(o, "fee_fiat", 0.0) or 0.0)
+                else Decimal(str(float(o.fiat_amount or 0.0))) + Decimal(str(float(getattr(o, "fee_fiat", 0.0) or 0.0)))
                 for o in usdt_orders
                 if o.trade_type == "BUY"
             ),
-            2,
+            Decimal(0),
         )
-        p2p_crypto_fees = round(
-            sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in usdt_orders),
-            4,
+        p2p_crypto_fees_dec = sum(
+            (Decimal(str(float(getattr(o, "fee_crypto", 0.0) or 0.0))) for o in usdt_orders),
+            Decimal(0),
         )
-        sell_crypto_fees_ves = round(
-            sum(
-                float(r.fee_fiat or 0.0)
-                for r in results
-                if getattr(r, "sell_fee_from_crypto", False)
-            ),
-            2,
+        sell_crypto_fees_ves_dec = sum(
+            (Decimal(str(float(r.fee_fiat or 0.0))) for r in results if getattr(r, "sell_fee_from_crypto", False)),
+            Decimal(0),
         )
-        ventas_usdt = round(
-            sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "SELL")
+        ventas_usdt_dec = (
+            sum((Decimal(str(float(o.crypto_amount or 0.0))) for o in usdt_orders if o.trade_type == "SELL"), Decimal(0))
             if usdt_orders
-            else sum(float(r.crypto_amount) for r in results),
-            4,
+            else sum((Decimal(str(float(r.crypto_amount or 0.0))) for r in results), Decimal(0))
         )
-        init_usdt_val = round(float(initial_usdt or 0.0), 4)
-        init_usdt_cost = round(float(initial_usdt_cost_ves or 0.0), 2)
-        if init_usdt_cost <= 0.0 and init_usdt_val > 0.0 and ref_bcv > 0.0:
-            init_usdt_cost = round(init_usdt_val * ref_bcv, 2)
+        init_usdt_dec = Decimal(str(float(initial_usdt or 0.0))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        init_usdt_cost_dec = Decimal(str(float(initial_usdt_cost_ves or 0.0))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_EVEN
+        )
+        if init_usdt_cost_dec <= Decimal("0.00") and init_usdt_dec > Decimal(0) and ref_bcv > 0.0:
+            init_usdt_cost_dec = (init_usdt_dec * Decimal(str(ref_bcv))).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_EVEN
+            )
+
+        compras_usdt = _d4_val(compras_usdt_dec)
+        compras_ves = _d2_val(compras_ves_dec)
+        p2p_crypto_fees = _d4_val(p2p_crypto_fees_dec)
+        sell_crypto_fees_ves = _d2_val(sell_crypto_fees_ves_dec)
+        ventas_usdt = _d4_val(ventas_usdt_dec)
+        init_usdt_val = float(init_usdt_dec)
+        init_usdt_cost = float(init_usdt_cost_dec)
 
         wm_usdt = [
             m
@@ -493,18 +511,20 @@ class ExcelReporter:
             if str(getattr(m, "asset", "") or "").upper() == "USDT"
             and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
         ]
-        otros_ingresos_usdt = round(
-            sum(float(m.amount or 0.0) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"),
-            4,
+        otros_ing_usdt_dec = sum(
+            (Decimal(str(float(m.amount or 0.0))) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"),
+            Decimal(0),
         )
-        otros_egresos_usdt = round(
-            sum(
-                float(m.amount or 0.0) + float(m.fee or 0.0)
+        otros_egr_usdt_dec = sum(
+            (
+                Decimal(str(float(m.amount or 0.0))) + Decimal(str(float(m.fee or 0.0)))
                 for m in wm_usdt
                 if str(m.movement_type or "").upper() == "WITHDRAWAL"
             ),
-            4,
+            Decimal(0),
         )
+        otros_ingresos_usdt = _d4_val(otros_ing_usdt_dec)
+        otros_egresos_usdt = _d4_val(otros_egr_usdt_dec)
         if usdt_orders or wm_usdt:
             otros_ingresos_ves, otros_egresos_ves, inventario_final_ves = compute_kardex_wallet_and_inventory_costs(
                 orders=usdt_orders,
@@ -513,15 +533,23 @@ class ExcelReporter:
                 initial_usdt_cost_ves=init_usdt_cost,
                 bcv_rate=ref_bcv,
                 cost_method=cost_method,
+                bcv_rate_by_date=bcv_rate_by_date,
             )
+            if not usdt_orders and results:
+                adj_inv = (
+                    Decimal(str(inventario_final_ves))
+                    - Decimal(str(costo_ventas_peps))
+                    - Decimal(str(sell_crypto_fees_ves))
+                )
+                inventario_final_ves = _d2_val(max(Decimal("0.00"), adj_inv))
         else:
             otros_ingresos_ves = 0.0
             otros_egresos_ves = 0.0
-            inventario_final_ves = round(max(0.0, init_usdt_cost - costo_ventas_peps - sell_crypto_fees_ves), 2)
+            adj_inv = init_usdt_cost_dec - Decimal(str(costo_ventas_peps)) - Decimal(str(sell_crypto_fees_ves))
+            inventario_final_ves = _d2_val(max(Decimal("0.00"), adj_inv))
 
-        inventario_final_usdt = round(
-            init_usdt_val + compras_usdt + otros_ingresos_usdt - ventas_usdt - otros_egresos_usdt - p2p_crypto_fees,
-            4,
+        inventario_final_usdt = _d4_val(
+            init_usdt_dec + compras_usdt_dec + otros_ing_usdt_dec - ventas_usdt_dec - otros_egr_usdt_dec - p2p_crypto_fees_dec
         )
 
         kardex_rows: list[dict[str, object]] = [
@@ -739,12 +767,13 @@ class ExcelReporter:
             bcv_rate=ref_bcv,
             tax_id=rif,
             net_profit_ves=enriquecimiento_neto,
+            bcv_rate_by_date=bcv_rate_by_date,
         )
         ledger_6101 = round(
             sum(float(e.debit) - float(e.credit) for e in journal_entries if str(e.account_code) == "6.1.01"),
             2,
         )
-        cogs_drift_ves = round(costo_ventas_peps - ledger_6101, 2) if ledger_6101 > 0.0 else 0.0
+        cogs_drift_ves = round(costo_ventas_peps - ledger_6101, 2) if journal_entries else 0.0
         contrapartes_unicas = len(
             {
                 str(o.counterparty_name).strip()

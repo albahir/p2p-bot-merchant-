@@ -167,6 +167,8 @@ def get_fiscal_summary(
         uid = int(current_user.id) if current_user and current_user.id is not None else None
         bcv_svc = BCVService()
         reconciler = FiscalReconciler(db_session=db, bcv_service=bcv_svc, user_id=uid)
+        from decimal import ROUND_HALF_EVEN, Decimal
+
         has_custom_slice = bool(
             all_time
             or start_dt is not None
@@ -176,7 +178,6 @@ def get_fiscal_summary(
             or min_amount is not None
             or max_amount is not None
             or (search and search.strip())
-            or (order_status and order_status.strip() and order_status.strip().upper() != "ALL")
         )
         cfg_q = db.query(AccountingPeriodBalance).filter(AccountingPeriodBalance.period == period)
         if uid is not None:
@@ -194,15 +195,20 @@ def get_fiscal_summary(
             eff_initial_balance = 0.0
 
         eff_init_bcv: float | None = None
+        eff_init_cost_ves: float | None = None
         if cfg_row is not None and eff_initial_balance and eff_initial_balance > 0.0:
-            cost_ves = float(cfg_row.initial_usdt_cost_ves or 0.0)
-            if cost_ves > 0.0:
-                eff_init_bcv = cost_ves / eff_initial_balance
+            cost_ves_dec = Decimal(str(float(cfg_row.initial_usdt_cost_ves or 0.0))).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_EVEN
+            )
+            if cost_ves_dec > Decimal("0.00"):
+                eff_init_cost_ves = float(cost_ves_dec)
+                eff_init_bcv = float(cost_ves_dec / Decimal(str(eff_initial_balance)))
 
         res = reconciler.reconcile_period(
             period=period,
             initial_balance=eff_initial_balance,
             initial_bcv_rate=eff_init_bcv,
+            initial_usdt_cost_ves=eff_init_cost_ves,
             actual_final_balance=actual_final_balance,
             cost_method=cost_method,
             cutoff_start_date=cutoff_dt,  # type: ignore[arg-type]

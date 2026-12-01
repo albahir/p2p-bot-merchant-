@@ -137,7 +137,13 @@ def test_google_login_creates_user_with_mandatory_profile_completion_flag(db_ses
             settings=settings,
         )
 
+    from src.api.security import decode_access_token
+
     assert res.access_token
+    claims = decode_access_token(res.access_token, secret_key=settings.jwt_secret, algorithm=settings.JWT_ALGORITHM)
+    assert claims is not None
+    assert str(claims.get("sub")) == str(res.user.id)
+    assert claims.get("role") == res.user.role
     assert res.user.email == "tradernuevo@gmail.com"
     assert res.user.email_verified is True
     assert res.user.full_name == "Trader Nuevo"
@@ -170,3 +176,56 @@ def test_google_login_creates_user_with_mandatory_profile_completion_flag(db_ses
     # Verificar que ahora puede iniciar sesión con correo + contraseña
     auth = AuthService(db_session=db_session)
     assert auth.authenticate("tradernuevo@gmail.com", "MiClaveNueva2026!") is not None
+
+
+def test_google_login_rejects_unverified_account_merge_and_state_replay(db_session):
+    from fastapi import HTTPException
+
+    from src.data.models import User
+
+    settings = _oauth_settings()
+    pending_user = User(
+        username="pendiente_local",
+        password_hash=AuthService.hash_password("ClavePrev2026!"),
+        role="TRADER",
+        email="victima@gmail.com",
+        email_verified=False,
+        is_active=True,
+    )
+    db_session.add(pending_user)
+    db_session.commit()
+
+    state = create_state(user_id=0, secret=settings.jwt_secret)
+    with patch(
+        "src.api.routes.auth.exchange_login_code",
+        return_value={
+            "sub": "google-sub-victim",
+            "email": "victima@gmail.com",
+            "email_verified": True,
+            "name": "Google User",
+        },
+    ):
+        with pytest.raises(HTTPException) as exc_409:
+            complete_google_login(
+                payload=GoogleAuthCallbackRequest(
+                    code="code-1",
+                    state=state,
+                    redirect_uri="http://localhost:3000/login",
+                ),
+                db=db_session,
+                settings=settings,
+            )
+        assert exc_409.value.status_code == 409
+
+        # Estado de login es de un solo uso even tras respuesta; segundo intento con mismo state debe fallar
+        with pytest.raises(HTTPException) as exc_replay:
+            complete_google_login(
+                payload=GoogleAuthCallbackRequest(
+                    code="code-2",
+                    state=state,
+                    redirect_uri="http://localhost:3000/login",
+                ),
+                db=db_session,
+                settings=settings,
+            )
+        assert exc_replay.value.status_code == 400

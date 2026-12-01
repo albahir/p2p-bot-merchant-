@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class BinanceStatusResponse(BaseModel):
@@ -64,7 +64,23 @@ class GoogleSheetsSyncRequest(BaseModel):
     """Solicitud opcional para acotar la sincronización de Google Sheets a un período VET específico."""
     year: int | None = Field(default=None, ge=2020, le=2100)
     month: int | None = Field(default=None, ge=1, le=12)
-    cost_method: str = Field(default="FIFO")
+    cost_method: Literal["FIFO", "AVG"] = Field(default="FIFO")
+
+    @field_validator("cost_method", mode="before")
+    @classmethod
+    def _normalize_cost_method(cls, value: object) -> str:
+        raw = str(value or "FIFO").strip().upper()
+        if raw in ("AVG", "AVERAGE", "PROMEDIO", "WEIGHTED_AVG"):
+            return "AVG"
+        if raw in ("FIFO", "PEPS"):
+            return "FIFO"
+        raise ValueError("cost_method debe ser 'FIFO' o 'AVG'.")
+
+    @model_validator(mode="after")
+    def _validate_year_month_pair(self) -> "GoogleSheetsSyncRequest":
+        if (self.year is None) != (self.month is None):
+            raise ValueError("Debes indicar 'year' y 'month' juntos o omitir ambos.")
+        return self
 
 
 class GoogleSheetsSyncResponse(BaseModel):

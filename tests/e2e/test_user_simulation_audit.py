@@ -538,6 +538,15 @@ def test_accounting_ocr_hash_chain_multi_bank_and_close_month_persistence(sim_en
     entries_db = db.query(JournalEntry).order_by(JournalEntry.id.asc()).all()
     assert len(entries_db) == 7  # Compra (3 líneas: 1.1.05, 5.2.01, 1.1.01) + Venta (4 líneas: 1.1.01, 4.1.01, 6.1.01, 1.1.05)
     assert sum(float(e.debit) for e in entries_db) == pytest.approx(sum(float(e.credit) for e in entries_db), abs=0.01)
+    entries_by_order: dict[str, list[JournalEntry]] = {}
+    for e in entries_db:
+        if e.order_number:
+            entries_by_order.setdefault(str(e.order_number), []).append(e)
+    assert any(
+        any(str(e.account_code) == "6.1.01" and float(e.debit) > 0 for e in grp)
+        and any(str(e.account_code) == "1.1.05" and float(e.credit) > 0 for e in grp)
+        for grp in entries_by_order.values()
+    )
     assert entries_db[0].prev_hash == "0" * 64
     for idx in range(1, len(entries_db)):
         assert entries_db[idx].prev_hash == entries_db[idx - 1].entry_hash

@@ -11,6 +11,7 @@ Verifica de extremo a extremo la exactitud al céntimo en:
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -662,15 +663,11 @@ def test_stress_4_sha256_chain_integrity_and_double_entry_balance(db) -> None:
 
     for row in sorted(entries, key=lambda e: int(e.id)):
         assert row.prev_hash == expected_prev
-        recomputed = eng._compute_hash(
-            prev_hash=expected_prev,
-            entry_number=int(row.entry_number),
-            date_time=row.date_time,
-            account_code=str(row.account_code),
-            debit=float(row.debit),
-            credit=float(row.credit),
-            reference=str(row.reference),
+        payload = (
+            f"{expected_prev}|{int(row.entry_number)}|{row.date_time.isoformat()}|"
+            f"{row.account_code!s}|{float(row.debit):.2f}|{float(row.credit):.2f}|{row.reference!s}"
         )
+        recomputed = hashlib.sha256(payload.encode("utf-8")).hexdigest()
         assert row.entry_hash == recomputed
         expected_prev = str(row.entry_hash)
 
@@ -977,7 +974,17 @@ def test_risk4_unmatched_vouchers_excluded_and_orders_kpi_filters_sync(db) -> No
         assert sep_res["bank_fees_ves"] == pytest.approx(0.0, abs=0.01)
         assert sep_res["net_profit_ves"] == pytest.approx(0.0, abs=0.01)
 
-        # Filtro min_amount=100 en /api/fiscal/summary -> debe aislar R4-BUY (200) y R4-SELL-BIG (140), excluyendo R4-SELL-SMALL (20)
+        # Filtro min_amount=100 sin search -> debe incluir R4-BUY (200) y R4-SELL-BIG (140), excluyendo R4-SELL-SMALL (20)
+        min_only_res = _request(
+            app,
+            "GET",
+            "/api/fiscal/summary?period=2026-10&min_amount=100",
+        ).json()
+        assert min_only_res["orders_count"] == 2
+        assert min_only_res["volume_operated"] == pytest.approx(340.0, abs=0.01)
+        assert min_only_res["gross_revenue_ves"] == pytest.approx(168_000.0, abs=0.01)
+
+        # Filtro min_amount=100 en /api/fiscal/summary + search -> debe aislar R4-SELL-BIG (140)
         filt_res = _request(
             app,
             "GET",
@@ -990,7 +997,8 @@ def test_risk4_unmatched_vouchers_excluded_and_orders_kpi_filters_sync(db) -> No
     orders_page = (REPO_ROOT / "frontend" / "src" / "app" / "orders" / "page.tsx").read_text(encoding="utf-8")
     assert "min_amount:" in orders_page
     assert "search:" in orders_page
-    assert orders_page.count("min_amount") >= 2
+    assert "sharedFilters" in orders_page
+    assert orders_page.count("sharedFilters") >= 3
 
 
 def test_risk5_spe_advance_distinguishes_pn_vs_pj_and_low_margin_warning() -> None:

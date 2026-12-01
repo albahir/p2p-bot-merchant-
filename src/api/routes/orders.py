@@ -173,12 +173,32 @@ def sync_binance_orders(
     if result.orders_inserted > 0 or result.orders_updated > 0 or result.reconciled_vouchers > 0:
         from datetime import UTC, datetime, timedelta, timezone
 
+        from src.data.models import FiscalPeriodSnapshot
         from src.reporting.accounting_engine import AccountingEngine
 
-        vet_now = datetime.now(UTC).astimezone(timezone(timedelta(hours=-4)))
-        target_y = int(req.year) if req.year is not None else vet_now.year
-        target_m = int(req.month) if req.month is not None else vet_now.month
-        AccountingEngine(db=db, user_id=uid).reconcile_retroactive_sell_adjustments(target_y, target_m)
+        vet_tz = timezone(timedelta(hours=-4))
+        vet_now = datetime.now(UTC).astimezone(vet_tz)
+        affected_months: set[tuple[int, int]] = set()
+        if req.year is not None and req.month is not None:
+            affected_months.add((int(req.year), int(req.month)))
+        for ord_item in result.orders or []:
+            dt_ord = getattr(ord_item, "created_at", None)
+            if dt_ord is not None:
+                aware = dt_ord.replace(tzinfo=UTC) if dt_ord.tzinfo is None else dt_ord
+                vet_dt = aware.astimezone(vet_tz)
+                affected_months.add((vet_dt.year, vet_dt.month))
+        if not affected_months:
+            affected_months.add((vet_now.year, vet_now.month))
+
+        eng = AccountingEngine(db=db, user_id=uid)
+        for target_y, target_m in sorted(affected_months):
+            per_str = f"{target_y}-{target_m:02d}"
+            snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == per_str)
+            if uid is not None:
+                snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == uid)
+            if snap_q.first() is not None:
+                continue
+            eng.reconcile_retroactive_sell_adjustments(target_y, target_m)
 
     parts = [f"Sincronización completada ({result.effective_days}d): {result.orders_inserted} nuevas órdenes"]
     if result.orders_updated > 0:

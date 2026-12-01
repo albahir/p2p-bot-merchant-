@@ -787,8 +787,9 @@ def sync_user_sheets_now(
 
     ok_fiscal = exporter.export(sheet_id, trade_results)
     ok_acc = exporter.export_accounting(sheet_id, journal_entries, ledger_summaries) if ok_fiscal else False
-    if ok_fiscal and hasattr(exporter, "export_period_supplements"):
-        exporter.export_period_supplements(
+    ok_supplements = True
+    if ok_fiscal and ok_acc and hasattr(exporter, "export_period_supplements"):
+        ok_supplements = exporter.export_period_supplements(
             sheet_id,
             period=period_str,
             orders=period_orders,
@@ -799,10 +800,12 @@ def sync_user_sheets_now(
             initial_usdt_cost_ves=ctx["initial_usdt_cost_ves"],
             bcv_rate=ctx["bcv_rate"],
             actual_final_usdt=ctx["actual_final_usdt"],
+            cost_method=ctx["cost_method"],
+            bcv_rate_by_date=ctx.get("bcv_rate_by_date"),
         )
 
     sheet_url = SheetsExporter.get_sheet_url(sheet_id)
-    if not ok_fiscal:
+    if not ok_fiscal or not ok_acc or not ok_supplements:
         return GoogleSheetsSyncResponse(
             success=False,
             google_sheet_id=sheet_id,
@@ -810,7 +813,7 @@ def sync_user_sheets_now(
             period=period_str,
             service_account_email=exporter.client_email,
             oauth_connected=exporter.uses_oauth,
-            message=exporter.last_error or "No se pudo sincronizar con Google Sheets.",
+            message=exporter.last_error or "No se pudo completar la sincronización del período con Google Sheets.",
         )
 
     orders_count = len(period_orders) if period_orders else len(trade_results)

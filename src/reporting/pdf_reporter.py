@@ -6,7 +6,8 @@ y Providencia SNAT/2026/00099: tablas estructuradas con alineación numérica, p
 automática completa sin truncamiento, hora legal VET (UTC-4), tasa BCV oficial y Sumas Iguales.
 """
 
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, cast
 
 from src.data.models import BankVoucher, JournalEntry, Order
@@ -83,6 +84,7 @@ class PDFReporter:
         actual_final_usdt: float | None = None,
         actual_final_ves: float | None = None,
         cost_method: str = "FIFO",
+        bcv_rate_by_date: dict[date, float] | None = None,
     ) -> str:
         """Construye un informe contable PDF 1.4 multipágina estructurado sin truncar asientos."""
         now_vet = datetime.now(VET_TZ).strftime("%Y-%m-%d %H:%M:%S VET")
@@ -306,46 +308,55 @@ class PDFReporter:
             "0.35 0.40 0.48",
         )
         y -= 10.0
-        compras_bs_tmp = round(
-            sum(
-                float(o.fiat_amount)
+        def _d2_val(v: Decimal) -> float:
+            return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+
+        def _d4_val(v: Decimal) -> float:
+            return float(v.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN))
+
+        compras_bs_dec = sum(
+            (
+                Decimal(str(float(o.fiat_amount or 0.0)))
                 if float(getattr(o, "fee_crypto", 0.0) or 0.0) > 0.0
-                else float(o.fiat_amount) + float(getattr(o, "fee_fiat", 0.0) or 0.0)
+                else Decimal(str(float(o.fiat_amount or 0.0))) + Decimal(str(float(getattr(o, "fee_fiat", 0.0) or 0.0)))
                 for o in usdt_orders
                 if o.trade_type == "BUY"
             ),
-            2,
+            Decimal(0),
         )
-        sell_crypto_fees_ves_tmp = round(
+        compras_bs_tmp = _d2_val(compras_bs_dec)
+        sell_crypto_fees_ves_tmp = _d2_val(
             sum(
-                float(r.fee_fiat or 0.0)
-                for r in results
-                if getattr(r, "sell_fee_from_crypto", False)
-            ),
-            2,
+                (Decimal(str(float(r.fee_fiat or 0.0))) for r in results if getattr(r, "sell_fee_from_crypto", False)),
+                Decimal(0),
+            )
         )
-        init_usdt_tmp = round(float(initial_usdt or 0.0), 4)
-        init_cost_tmp = round(float(initial_usdt_cost_ves or 0.0), 2)
-        if init_cost_tmp <= 0.0 and init_usdt_tmp > 0.0 and ref_bcv > 0.0:
-            init_cost_tmp = round(init_usdt_tmp * ref_bcv, 2)
+        init_usdt_dec = Decimal(str(float(initial_usdt or 0.0))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        init_cost_dec = Decimal(str(float(initial_usdt_cost_ves or 0.0))).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        if init_cost_dec <= Decimal("0.00") and init_usdt_dec > Decimal(0) and ref_bcv > 0.0:
+            init_cost_dec = (init_usdt_dec * Decimal(str(ref_bcv))).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        init_usdt_tmp = float(init_usdt_dec)
+        init_cost_tmp = float(init_cost_dec)
         wm_usdt_tmp = [
             m
             for m in (wallet_movements or [])
             if str(getattr(m, "asset", "") or "").upper() == "USDT"
             and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
         ]
-        otros_ing_usdt_tmp = round(
-            sum(float(m.amount or 0.0) for m in wm_usdt_tmp if str(m.movement_type or "").upper() == "DEPOSIT"),
-            4,
+        otros_ing_usdt_dec = sum(
+            (Decimal(str(float(m.amount or 0.0))) for m in wm_usdt_tmp if str(m.movement_type or "").upper() == "DEPOSIT"),
+            Decimal(0),
         )
-        otros_egr_usdt_tmp = round(
-            sum(
-                float(m.amount or 0.0) + float(m.fee or 0.0)
+        otros_egr_usdt_dec = sum(
+            (
+                Decimal(str(float(m.amount or 0.0))) + Decimal(str(float(m.fee or 0.0)))
                 for m in wm_usdt_tmp
                 if str(m.movement_type or "").upper() == "WITHDRAWAL"
             ),
-            4,
+            Decimal(0),
         )
+        otros_ing_usdt_tmp = _d4_val(otros_ing_usdt_dec)
+        otros_egr_usdt_tmp = _d4_val(otros_egr_usdt_dec)
         if usdt_orders or wm_usdt_tmp:
             otros_ing_ves_tmp, otros_egr_ves_tmp, fin_inv_tmp = compute_kardex_wallet_and_inventory_costs(
                 orders=usdt_orders,
@@ -354,11 +365,16 @@ class PDFReporter:
                 initial_usdt_cost_ves=init_cost_tmp,
                 bcv_rate=ref_bcv,
                 cost_method=cost_method,
+                bcv_rate_by_date=bcv_rate_by_date,
             )
+            if not usdt_orders and results:
+                adj_fin = Decimal(str(fin_inv_tmp)) - Decimal(str(costo_peps)) - Decimal(str(sell_crypto_fees_ves_tmp))
+                fin_inv_tmp = _d2_val(max(Decimal("0.00"), adj_fin))
         else:
             otros_ing_ves_tmp = 0.0
             otros_egr_ves_tmp = 0.0
-            fin_inv_tmp = round(max(0.0, init_cost_tmp - costo_peps - sell_crypto_fees_ves_tmp), 2)
+            adj_fin = init_cost_dec - Decimal(str(costo_peps)) - Decimal(str(sell_crypto_fees_ves_tmp))
+            fin_inv_tmp = _d2_val(max(Decimal("0.00"), adj_fin))
         casillas = build_seniat_casillas(
             islr=islr_est,
             initial_inventory_ves=init_cost_tmp,
@@ -366,7 +382,7 @@ class PDFReporter:
             final_inventory_ves=fin_inv_tmp,
             exchange_fees_ves=comisiones_bin,
             bank_fees_ves=comisiones_bco,
-            net_wallet_transfers_ves=round(otros_ing_ves_tmp - otros_egr_ves_tmp, 2),
+            net_wallet_transfers_ves=_d2_val(Decimal(str(otros_ing_ves_tmp)) - Decimal(str(otros_egr_ves_tmp))),
             sell_crypto_fees_ves=sell_crypto_fees_ves_tmp,
         )
         draw_table_header([
@@ -408,9 +424,17 @@ class PDFReporter:
         otros_ing_ves = otros_ing_ves_tmp
         otros_egr_ves = otros_egr_ves_tmp
 
-        inv_final_usdt = round(
-            init_usdt_val + compras_usdt + otros_ing_usdt - ventas_usdt - otros_egr_usdt - p2p_crypto_fees,
-            4,
+        inv_final_usdt = _d4_val(
+            init_usdt_dec
+            + Decimal(str(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "BUY")))
+            + otros_ing_usdt_dec
+            - (
+                Decimal(str(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "SELL")))
+                if usdt_orders
+                else Decimal(str(sum(float(r.crypto_amount) for r in results)))
+            )
+            - otros_egr_usdt_dec
+            - Decimal(str(sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in usdt_orders)))
         )
         inv_final_ves = fin_inv_tmp
 
@@ -481,7 +505,7 @@ class PDFReporter:
         )
         if p2p_crypto_fees > 0:
             kx_rows.append(
-                ("(-) Comisiones P2P Binance (USDT)", f"{p2p_crypto_fees:,.4f} USDT", f"Bs. {sell_crypto_fees_ves_tmp:,.2f}", False, False)
+                ("(-) Comisiones P2P Binance (USDT · Costo VES solo Venta)", f"{p2p_crypto_fees:,.4f} USDT", f"Bs. {sell_crypto_fees_ves_tmp:,.2f}", False, False)
             )
         if otros_egr_usdt > 0:
             kx_rows.append(

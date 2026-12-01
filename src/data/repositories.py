@@ -166,7 +166,11 @@ class OrderRepository:
             payment_method=payment_method,
             min_amount=min_amount,
             max_amount=max_amount,
-        ).filter(Order.order_status == "COMPLETED")
+        ).filter(
+            Order.order_status == "COMPLETED",
+            Order.asset == "USDT",
+            Order.fiat == "VES",
+        )
         row = query.with_entities(
             func.count(Order.id),
             func.coalesce(func.sum(Order.crypto_amount), 0.0),
@@ -262,12 +266,15 @@ class WalletMovementRepository:
         self.db = db
         self.user_id = user_id
 
-    def create(self, movement: WalletMovement) -> WalletMovement:
+    def create(self, movement: WalletMovement, auto_commit: bool = True) -> WalletMovement:
         if movement.user_id is None and self.user_id is not None:
             movement.user_id = self.user_id  # type: ignore[assignment]
         self.db.add(movement)
-        self.db.commit()
-        self.db.refresh(movement)
+        if auto_commit:
+            self.db.commit()
+            self.db.refresh(movement)
+        else:
+            self.db.flush()
         return movement
 
     def get_by_txid(self, txid: str, user_id: int | None = None) -> WalletMovement | None:

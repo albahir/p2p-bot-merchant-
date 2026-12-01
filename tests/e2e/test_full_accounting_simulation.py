@@ -17,7 +17,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from config.settings import Settings
-from src.api.deps import get_current_user, get_db, require_trader
+from src.api.deps import get_current_user, get_db, get_settings, require_trader
 from src.api.main import create_app
 from src.api.routes import accounting as accounting_route
 from src.core.binance_schemas import BinanceOrderHistoryResponse, BinanceOrderMatchItem
@@ -270,9 +270,32 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
     sync_mock_client.__exit__.return_value = False
     sync_mock_client.sync_time.return_value = 0
 
+    nov_order = BinanceOrderMatchItem(
+        orderNumber="SIM-NOV-EXCL",
+        tradeType="SELL",
+        asset="USDT",
+        fiat="VES",
+        amount="5.00000000",
+        totalPrice="5600.00000000",
+        unitPrice="1120.00",
+        orderStatus="COMPLETED",
+        createTime=int(datetime(2026, 11, 1, 5, 0, tzinfo=UTC).timestamp() * 1000),  # 01:00 VET del 01/11
+        advertisementRole="MAKER",
+        commission="0.02500000",
+        takerCommission="0.00000000",
+        payMethodName="Banco de Venezuela",
+    )
+
     def _hist_side_effect(trade_type="BUY", start_timestamp=0, end_timestamp=0, **kw):
         if trade_type == "SELL":
-            return BinanceOrderHistoryResponse(code="000000", message="ok", data=[api_late_order], total=1, success=True)
+            all_sells = [api_late_order, nov_order]
+            in_range = [
+                it
+                for it in all_sells
+                if (not start_timestamp or it.createTime >= start_timestamp)
+                and (not end_timestamp or it.createTime <= end_timestamp)
+            ]
+            return BinanceOrderHistoryResponse(code="000000", message="ok", data=in_range, total=len(in_range), success=True)
         return BinanceOrderHistoryResponse(code="000000", message="ok", data=[], total=0, success=True)
 
     sync_mock_client.get_order_history.side_effect = _hist_side_effect
@@ -492,15 +515,24 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
     real_exporter = SheetsExporter(credentials_json={"type": "service_account"})
     real_exporter._get_client = MagicMock(return_value=mock_client)  # type: ignore[method-assign]
 
-    with (
-        patch("src.api.routes.settings.build_user_sheets_exporter", return_value=real_exporter),
-        patch("src.api.routes.settings.get_settings", return_value=Settings()),
-        patch("src.reporting.bcv_history_service.BCVHistoryService.get_rate_for_date", return_value=900.0),
-        patch("src.reporting.bcv_history_service.BCVHistoryService.get_or_fetch_current_rates", return_value={"usd": 900.0, "eur": 950.0}),
-    ):
-        sh_res = _request(app, "POST", "/api/settings/sheets/sync")
+    test_sheets_settings = Settings(
+        MASTER_ENCRYPTION_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        JWT_SECRET_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    app.dependency_overrides[get_settings] = lambda: test_sheets_settings
+
+    try:
+        with (
+            patch("src.api.routes.settings.build_user_sheets_exporter", return_value=real_exporter),
+            patch("src.reporting.bcv_history_service.BCVHistoryService.get_rate_for_date", return_value=900.0),
+            patch("src.reporting.bcv_history_service.BCVHistoryService.get_or_fetch_current_rates", return_value={"usd": 900.0, "eur": 950.0}),
+        ):
+            sh_res = _request(app, "POST", "/api/settings/sheets/sync")
+    finally:
+        app.dependency_overrides.pop(get_settings, None)
 
     assert sh_res.status_code == 200
+    assert sim_db.query(Order).filter(Order.order_number == "SIM-NOV-EXCL").first() is None
     assert sh_res.json()["period"] == "2026-10"
     assert sh_res.json()["rows_exported"] == 4  # SIM-BUY-1, SIM-BUY-2, SIM-SELL-1, SIM-SELL-2 (excluye SIM-CANCEL)
     assert set(ws_map.keys()) >= {

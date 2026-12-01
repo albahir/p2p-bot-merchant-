@@ -527,13 +527,7 @@ def get_live_balance(
     period_cfg = get_period_config(year=year, month=month, db=db, current_user=current_user)
     cutoff_date = _parse_cutoff_date(period_cfg.cutoff_start_date, year, month)
 
-    eff_usdt = (
-        float(initial_usdt)
-        if isinstance(initial_usdt, (int, float)) and float(initial_usdt) > 0.0
-        else float(period_cfg.initial_usdt or 0.0)
-    )
-    if isinstance(initial_usdt, (int, float)) and float(initial_usdt) == 0.0 and period_cfg.source != "saved":
-        eff_usdt = 0.0
+    eff_usdt = float(initial_usdt) if initial_usdt is not None else float(period_cfg.initial_usdt or 0.0)
 
     explicit_banks: dict[str, float] = {}
     if isinstance(bank_balances_json, str) and bank_balances_json.strip():
@@ -893,6 +887,19 @@ def _build_accounting_export_context(
         )
     else:
         all_wm = wallet_repo.list_by_period(start_date=datetime(2020, 1, 1), end_date=end_dt, user_id=uid)
+        for m in all_wm:
+            if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT" or not getattr(m, "timestamp", None):
+                continue
+            if extract_wallet_unit_cost_ves(cast(str | None, m.note)) is not None:
+                continue
+            try:
+                vet_d = bcv_hist.to_venezuela_time(cast(datetime, m.timestamp)).date()
+                if vet_d not in bcv_map:
+                    day_r = bcv_hist.get_rate_for_date(vet_d)
+                    if day_r and float(day_r) > 0.0:
+                        bcv_map[vet_d] = float(day_r)
+            except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                pass
         all_tax_results = calc.process_orders(
             all_orders,
             wallet_movements=all_wm or None,
@@ -912,6 +919,7 @@ def _build_accounting_export_context(
         "tax_results": period_tax_results,
         "bcv_rate": bcv_rate,
         "tcmv_rate": tcmv_rate,
+        "bcv_rate_by_date": bcv_map,
         "cost_method": normalized_method,
         "account_holder": holder,
         "tax_id": tax_id,
@@ -956,6 +964,7 @@ def export_accounting_excel(
         actual_final_ves=ctx["actual_final_ves"],
         cost_method=ctx["cost_method"],
         tcmv_rate=ctx["tcmv_rate"],
+        bcv_rate_by_date=ctx.get("bcv_rate_by_date"),
     )
 
     return FileResponse(
@@ -998,6 +1007,7 @@ def export_accounting_pdf(
         actual_final_usdt=ctx["actual_final_usdt"],
         actual_final_ves=ctx["actual_final_ves"],
         cost_method=ctx["cost_method"],
+        bcv_rate_by_date=ctx.get("bcv_rate_by_date"),
     )
 
     return FileResponse(
@@ -1779,11 +1789,17 @@ def create_wallet_movement(
         timestamp=ts_utc,
     )
     repo = WalletMovementRepository(db, user_id=uid)
-    saved = repo.create(mov)
     eng = AccountingEngine(db=db, user_id=uid)
-    eng.record_wallet_movement(saved, unit_cost_ves=payload.unit_cost_ves)
     dt_vet_saved = ts_utc.replace(tzinfo=UTC).astimezone(vet_tz)
-    eng.reconcile_retroactive_sell_adjustments(dt_vet_saved.year, dt_vet_saved.month)
+    try:
+        saved = repo.create(mov, auto_commit=False)
+        eng.record_wallet_movement(saved, unit_cost_ves=payload.unit_cost_ves, auto_commit=False)
+        eng.reconcile_retroactive_sell_adjustments(dt_vet_saved.year, dt_vet_saved.month, auto_commit=False)
+        db.commit()
+        db.refresh(saved)
+    except Exception:
+        db.rollback()
+        raise
     return _serialize_wallet_movement(saved)
 
 
@@ -1891,8 +1907,11 @@ def sync_binance_pay_movements(
     if callable(sync_time_fn):
         try:
             sync_time_fn()
-        except (BinanceTransientError, httpx.HTTPError, RuntimeError, ValueError, OSError):
-            pass
+        except (BinanceTransientError, httpx.HTTPError, RuntimeError, ValueError, OSError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Fallo sincronizando reloj con Binance antes de consultar movimientos (Fail-closed): {exc}",
+            ) from exc
 
     raw_items: list[dict[str, Any]] = []
     try:
@@ -2043,7 +2062,7 @@ def sync_binance_pay_movements(
             status="COMPLETED",
             timestamp=ts_utc,
         )
-        saved_pay = repo.create(mov)
+        saved_pay = repo.create(mov, auto_commit=False)
         inserted_movs.append(saved_pay)
         inserted += 1
         if mov_type == "DEPOSIT":
@@ -2094,7 +2113,7 @@ def sync_binance_pay_movements(
             status="COMPLETED",
             timestamp=ts_utc,
         )
-        saved_pay = repo.create(mov)
+        saved_pay = repo.create(mov, auto_commit=False)
         inserted_movs.append(saved_pay)
         inserted += 1
         deposits_count += 1
@@ -2142,19 +2161,28 @@ def sync_binance_pay_movements(
             status="COMPLETED",
             timestamp=ts_utc,
         )
-        saved_pay = repo.create(mov)
+        saved_pay = repo.create(mov, auto_commit=False)
         inserted_movs.append(saved_pay)
         inserted += 1
         withdrawals_count += 1
 
-    if inserted_movs:
-        eng = AccountingEngine(db=db, user_id=uid or None)
+    eng = AccountingEngine(db=db, user_id=uid or None)
+    try:
+        db.flush()
+        period_movs = repo.list_by_period(start_date=start_dt, end_date=end_dt, user_id=uid or None)
+        seen_mov_ids = {int(m.id) for m in period_movs if getattr(m, "id", None) is not None}
+        all_to_post = list(period_movs) + [
+            m for m in inserted_movs if getattr(m, "id", None) not in seen_mov_ids
+        ]
         for m_ins in sorted(
-            inserted_movs, key=lambda x: cast(datetime, x.timestamp or datetime.now(UTC))
+            all_to_post, key=lambda x: cast(datetime, x.timestamp or datetime.now(UTC))
         ):
             eng.record_wallet_movement(m_ins, auto_commit=False)
+        eng.reconcile_retroactive_sell_adjustments(payload.year, payload.month, auto_commit=False)
         db.commit()
-        eng.reconcile_retroactive_sell_adjustments(payload.year, payload.month)
+    except Exception:
+        db.rollback()
+        raise
 
     pay_count = pay_in_count + pay_out_count
     total_fetched = len(raw_items) + len(raw_deposits) + len(raw_withdrawals)

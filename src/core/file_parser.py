@@ -142,7 +142,19 @@ class BinanceFileParser:
             else:
                 total_fee = fee_m + fee_t
             fee_crypto = round(total_fee, 8)
-            fee_fiat = round(fee_crypto * unit_price, 2) if unit_price > 0.0 else round(fee_crypto, 2)
+            eff_price = (
+                unit_price
+                if unit_price > 0.0
+                else (fiat_amount / crypto_amount if fiat_amount > 0.0 and crypto_amount > 0.0 else 0.0)
+            )
+            if fee_crypto > 0.0:
+                if eff_price <= 0.0:
+                    raise ValueError(
+                        f"FAIL-CLOSED: Orden '{order_num}' sin precio unitario válido para convertir fee_crypto a VES."
+                    )
+                fee_fiat = round(fee_crypto * eff_price, 2)
+            else:
+                fee_fiat = 0.0
 
             created_at = self._parse_datetime(row[col_date]) if col_date else datetime.now(UTC)
             counterparty = (

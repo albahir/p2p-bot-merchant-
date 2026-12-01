@@ -4425,8 +4425,20 @@ class BankStatementImporter:
         norm_bank = normalize_bank_name(bank_name)
         active_rows = [r for r in rows if r.action not in ("IGNORE", "DUPLICATE_EXISTING")]
 
-        # 1. Fail-Closed: verificar si alguno de los períodos activos ya tiene cierre mensual sellado
-        periods_to_touch = {r.date_vet[:7] for r in active_rows if len(r.date_vet) >= 7}
+        # 1. Normalizar fechas VET primero y validar períodos cerrados (Fail-closed)
+        parsed_entries: list[tuple[str, datetime]] = []
+        default_year = datetime.now(VET_TZ).year
+        for r in active_rows:
+            p_dt = _parse_vet_date(r.date_vet, default_year)
+            if p_dt is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Fecha bancaria inválida o ilegible en fila #{r.row_index}: '{r.date_vet}'. Corrige el formato (YYYY-MM-DD) antes de importar.",
+                )
+            parsed_entries.append(p_dt)
+        parsed_dates = [dt for _, dt in parsed_entries]
+
+        periods_to_touch = {norm_d[:7] for norm_d, _ in parsed_entries if len(norm_d) >= 7}
         for per in sorted(periods_to_touch):
             snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == per)
             snap = _apply_user_scope(db, snap_q, FiscalPeriodSnapshot, user_id).first()
@@ -4442,18 +4454,6 @@ class BankStatementImporter:
         voucher_repo = BankVoucherRepository(db, user_id=user_id)
         order_repo = OrderRepository(db, user_id=user_id)
         acct_engine = AccountingEngine(db=db, user_id=user_id)
-
-        # Cargar comprobantes previos acotados al rango real de fechas del lote (Fail-closed si hay fechas inválidas)
-        parsed_entries: list[tuple[str, datetime]] = []
-        for r in active_rows:
-            p_dt = _parse_vet_date(r.date_vet, datetime.now(VET_TZ).year)
-            if p_dt is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"Fecha bancaria inválida o ilegible en fila #{r.row_index}: '{r.date_vet}'. Corrige el formato (YYYY-MM-DD) antes de importar.",
-                )
-            parsed_entries.append(p_dt)
-        parsed_dates = [dt for _, dt in parsed_entries]
 
         if parsed_dates:
             min_dt = (min(parsed_dates) - timedelta(days=4)).astimezone(UTC).replace(tzinfo=None)

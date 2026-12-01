@@ -494,12 +494,131 @@ def test_orders_trade_type_sell_excludes_buy_bank_fees_from_net_profit(db):
     )
     db.commit()
 
-    recon_sell = FiscalReconciler(db, user_id=user.id).reconcile_period(
-        period="2026-11",
-        initial_balance=0.0,
-        initial_bcv_rate=900.0,
-        trade_type_filter="SELL",
-        payment_method_filter="Banesco",
-    )
+    with (
+        patch("src.reporting.bcv_service.BCVService.fetch_current_rate", return_value=900.0),
+        patch("src.reporting.bcv_history_service.BCVHistoryService.get_rate_for_date", return_value=900.0),
+        patch(
+            "src.reporting.bcv_history_service.BCVHistoryService.get_or_fetch_current_rates",
+            return_value={"usd": 900.0, "eur": 900.0},
+        ),
+    ):
+        recon_sell = FiscalReconciler(db, user_id=user.id).reconcile_period(
+            period="2026-11",
+            initial_balance=0.0,
+            initial_bcv_rate=900.0,
+            trade_type_filter="SELL",
+            payment_method_filter="Banesco",
+        )
     assert recon_sell.bank_fees_ves == 0.0
     assert recon_sell.net_profit_ves == pytest.approx(1000.0, abs=0.01)
+
+
+def test_orders_sync_endpoint_triggers_retroactive_sell_adjustment_automatically(db):
+    """Syncing a prior BUY order via POST /api/orders/sync must emit append-only adjustments without manual endpoint calls."""
+    from unittest.mock import MagicMock
+
+    from config.settings import Settings
+    from src.api.deps import get_settings
+    from src.core.binance_schemas import BinanceOrderHistoryResponse, BinanceOrderMatchItem
+
+    user = User(username="auto_retro", email="auto_retro@local", password_hash="x", role="TRADER", is_active=True)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    # Venta ya contabilizada sin lote previo (costo 0) el 10/11/2026 12:00 VET
+    o_sell = Order(
+        user_id=user.id,
+        order_number="AUTO-RETRO-SELL",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=110_000.0,
+        crypto_amount=100.0,
+        unit_price=1100.0,
+        fee_crypto=0.25,
+        fee_fiat=275.0,
+        bcv_rate=900.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 11, 10, 16, 0),
+    )
+    v_sell = BankVoucher(
+        user_id=user.id,
+        bank_name="Mercantil",
+        reference_number="AR-SELL-1",
+        amount_ves=110_000.0,
+        bank_fee_ves=0.0,
+        total_debited_ves=110_000.0,
+        payment_method="PAGO_MOVIL",
+        movement_type="CREDIT",
+        voucher_date=datetime(2026, 11, 10, 16, 0),
+        verification_status="MATCHED",
+        associated_order_number="AUTO-RETRO-SELL",
+    )
+    db.add_all([o_sell, v_sell])
+    db.commit()
+    AccountingEngine(db=db, user_id=user.id).record_p2p_trade(o_sell, v_sell)
+
+    app = create_app()
+    test_settings = Settings(
+        MASTER_ENCRYPTION_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        JWT_SECRET_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[require_trader] = lambda: user
+    app.dependency_overrides[require_authenticated] = lambda: user
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    retro_item = BinanceOrderMatchItem(
+        orderNumber="AUTO-RETRO-BUY",
+        tradeType="BUY",
+        asset="USDT",
+        fiat="VES",
+        amount="120.00000000",
+        totalPrice="120000.00000000",
+        unitPrice="1000.00",
+        orderStatus="COMPLETED",
+        createTime=int(datetime(2026, 11, 5, 12, 0, tzinfo=VET_TZ).timestamp() * 1000),
+        advertisementRole="MAKER",
+        commission="0.25000000",
+        takerCommission="0.00000000",
+        payMethodName="Banesco",
+    )
+    mock_client = MagicMock()
+    mock_client.__enter__.return_value = mock_client
+    mock_client.__exit__.return_value = False
+    mock_client.sync_time.return_value = 0
+
+    def _hist_side(trade_type="BUY", start_timestamp=0, end_timestamp=0, **kw):
+        if trade_type == "BUY":
+            return BinanceOrderHistoryResponse(code="000000", message="ok", data=[retro_item], total=1, success=True)
+        return BinanceOrderHistoryResponse(code="000000", message="ok", data=[], total=0, success=True)
+
+    mock_client.get_order_history.side_effect = _hist_side
+    fake_km = MagicMock()
+    fake_km.get_secret.return_value = "dummy"
+
+    try:
+        with (
+            patch("src.security.api_key_manager.ApiKeyManager", return_value=fake_km),
+            patch("src.core.binance_client.BinanceP2PClient", return_value=mock_client),
+            patch("src.reporting.bcv_history_service.BCVHistoryService.get_rate_for_date", return_value=900.0),
+        ):
+            res = _request(app, "POST", "/api/orders/sync", json={"year": 2026, "month": 11})
+        assert res.status_code == 200
+    finally:
+        app.dependency_overrides.clear()
+
+    adj_rows = (
+        db.query(JournalEntry)
+        .filter(
+            JournalEntry.user_id == user.id,
+            JournalEntry.reference == "AUTO-RETRO-SELL",
+            JournalEntry.account_code == "6.1.01",
+            JournalEntry.description.like("Ajuste retroactivo%"),
+        )
+        .all()
+    )
+    assert len(adj_rows) == 1
+    assert float(adj_rows[0].debit) > 0.0

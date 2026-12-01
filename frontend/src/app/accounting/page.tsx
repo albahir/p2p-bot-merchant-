@@ -185,11 +185,15 @@ export default function AccountingPage() {
 
   const [liveBalance, setLiveBalance] = useState<LiveBalanceState | null>(initialBalance);
   const [journalEntries, setJournalEntries] = useState<JournalEntryItem[]>(initialJournal || []);
+  const [journalStatus, setJournalStatus] = useState<"unknown" | "verified" | "error">(
+    initialJournal ? "verified" : "unknown"
+  );
   const [ledgerSummaries, setLedgerSummaries] = useState<LedgerSummaryItem[]>([]);
   const [fiscalSummary, setFiscalSummary] = useState<FiscalSummary | null>(null);
   const [costMethod, setCostMethod] = useState<"FIFO" | "AVG">("FIFO");
   const [showAlertsDetail, setShowAlertsDetail] = useState<boolean>(false);
-  const hasSealedJournal = journalEntries.length > 0;
+  const hasSealedJournal = journalStatus !== "verified" || journalEntries.length > 0;
+  const loadAccountingDataRef = useRef<(cutoffOverride?: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
     if (hasSealedJournal && costMethod !== "FIFO") {
@@ -504,7 +508,7 @@ export default function AccountingPage() {
         type: "success",
         text: res.message || `Ajuste retroactivo completado (${res.adjusted_entries} asiento(s)).`,
       });
-      await loadAccountingData();
+      await loadAccountingDataRef.current();
     } catch (err: any) {
       setFeedback({
         type: "error",
@@ -578,12 +582,16 @@ export default function AccountingPage() {
       const endDate = `${periodStr}-${String(lastDay).padStart(2, "0")}T23:59:59`;
 
       try {
+        let journalFetchError = false;
         const [liveRes, journalRes, ledgerRes, fiscalRes, snapshotRes, wmRes] =
           await Promise.all([
             getLiveBalance(year, month, committedUsdt, committedVes, committedBankMap).catch(
               () => null
             ),
-            getJournalEntries(startDate, endDate).catch(() => []),
+            getJournalEntries(startDate, endDate).catch(() => {
+              journalFetchError = true;
+              return null;
+            }),
             getLedgerSummaries(year, month, undefined, committedVes).catch(() => []),
             getFiscalSummary(periodStr, committedUsdt, undefined, costMethod).catch(() => null),
             getFiscalSnapshot(periodStr).catch(() => null),
@@ -594,13 +602,23 @@ export default function AccountingPage() {
         if (seq !== reqSeqRef.current) return;
 
         if (liveRes) setLiveBalance(liveRes);
-        setJournalEntries(journalRes || []);
+        if (journalFetchError || journalRes === null) {
+          setJournalStatus("error");
+          setFeedback({
+            type: "error",
+            text: "No se pudo verificar el Libro Diario; el método PEPS y las exportaciones permanecen bloqueados por seguridad.",
+          });
+        } else {
+          setJournalEntries(journalRes || []);
+          setJournalStatus("verified");
+        }
         setLedgerSummaries(ledgerRes || []);
         if (fiscalRes) setFiscalSummary(fiscalRes);
         setPeriodClosed(Boolean(snapshotRes?.is_closed));
         setWalletMovements(wmRes || []);
       } catch (err: any) {
         if (seq !== reqSeqRef.current) return;
+        setJournalStatus("error");
         setFeedback({
           type: "error",
           text: err.message || "Error al consultar el motor contable SENIAT.",
@@ -615,6 +633,7 @@ export default function AccountingPage() {
   );
 
   useEffect(() => {
+    loadAccountingDataRef.current = loadAccountingData;
     loadAccountingData();
   }, [loadAccountingData]);
 
@@ -957,6 +976,12 @@ export default function AccountingPage() {
           <div className="grid grid-cols-2 sm:flex items-center gap-2 w-full sm:w-auto">
             <button
               type="button"
+              disabled={journalStatus !== "verified"}
+              title={
+                journalStatus !== "verified"
+                  ? "Esperando verificación del Libro Diario antes de exportar."
+                  : undefined
+              }
               onClick={async () => {
                 try {
                   await downloadAccountingExcel(year, month, costMethod);
@@ -967,7 +992,7 @@ export default function AccountingPage() {
                   });
                 }
               }}
-              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <span className="material-symbols-outlined text-[15px] text-slate-400">grid_on</span>
               <span>Excel</span>
@@ -975,6 +1000,12 @@ export default function AccountingPage() {
 
             <button
               type="button"
+              disabled={journalStatus !== "verified"}
+              title={
+                journalStatus !== "verified"
+                  ? "Esperando verificación del Libro Diario antes de exportar."
+                  : undefined
+              }
               onClick={async () => {
                 try {
                   await downloadAccountingPdf(year, month, costMethod);
@@ -985,7 +1016,7 @@ export default function AccountingPage() {
                   });
                 }
               }}
-              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
             >
               <span className="material-symbols-outlined text-[15px] text-slate-400">
                 picture_as_pdf
@@ -1332,20 +1363,31 @@ export default function AccountingPage() {
                     </div>
 
                     <div className="pt-1 border-t border-[#1e2430]/80 flex items-center justify-between gap-1.5">
-                      <label
-                        htmlFor={inputId}
-                        className="text-[9px] font-mono uppercase text-slate-400 shrink-0"
-                      >
-                        Inicial:
-                      </label>
-                      <BankAmountInput
-                        id={inputId}
-                        value={b.initial_ves}
-                        onChange={(val) => handleUpdateBankInitial(b.bank_name, val)}
-                        onCommit={(val) => handleCommitBankInitial(b.bank_name, val)}
-                        ariaLabel={`Saldo inicial en ${b.bank_name} (VES)`}
-                        className="w-full max-w-[125px] px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-slate-500 focus:outline-hidden text-right text-[11px] font-mono text-slate-100 tabular-nums"
-                      />
+                      {bankMatchesProfile(b.bank_name, userBanks) ? (
+                        <>
+                          <label
+                            htmlFor={inputId}
+                            className="text-[9px] font-mono uppercase text-slate-400 shrink-0"
+                          >
+                            Inicial:
+                          </label>
+                          <BankAmountInput
+                            id={inputId}
+                            value={b.initial_ves}
+                            onChange={(val) => handleUpdateBankInitial(b.bank_name, val)}
+                            onCommit={(val) => handleCommitBankInitial(b.bank_name, val)}
+                            ariaLabel={`Saldo inicial en ${b.bank_name} (VES)`}
+                            className="w-full max-w-[125px] px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-slate-500 focus:outline-hidden text-right text-[11px] font-mono text-slate-100 tabular-nums"
+                          />
+                        </>
+                      ) : (
+                        <span
+                          className="text-[9px] font-mono text-slate-400 truncate"
+                          title="Este banco proviene de movimientos importados. Actívalo en 'Mis bancos' para fijar saldo inicial."
+                        >
+                          Solo lectura (movimientos · actívalo en Mis bancos)
+                        </span>
+                      )}
                     </div>
                   </div>
                 );
@@ -2469,12 +2511,13 @@ export default function AccountingPage() {
               )}
 
               <div>
-                <span className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
+                <span id="wm-scope-label" className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
                   Clasificación fiscal (IGTF Decreto 4.972)
                 </span>
-                <div className="grid grid-cols-2 gap-2">
+                <div role="group" aria-labelledby="wm-scope-label" className="grid grid-cols-2 gap-2">
                   <button
                     type="button"
+                    aria-pressed={wmTransferScope === "SELF_TRANSFER"}
                     onClick={() => setWmTransferScope("SELF_TRANSFER")}
                     className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
                       wmTransferScope === "SELF_TRANSFER"
@@ -2486,6 +2529,7 @@ export default function AccountingPage() {
                   </button>
                   <button
                     type="button"
+                    aria-pressed={wmTransferScope === "THIRD_PARTY_PAYMENT"}
                     onClick={() => setWmTransferScope("THIRD_PARTY_PAYMENT")}
                     className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
                       wmTransferScope === "THIRD_PARTY_PAYMENT"

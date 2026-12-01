@@ -9,7 +9,9 @@ import {
   getCurrentUser,
   getMyProfile,
   logout,
+  sendEmailVerificationCode,
   updateRecoveryProfile,
+  verifyEmailCode,
 } from "@/lib/api";
 
 const PRESET_SECURITY_QUESTIONS = [
@@ -42,6 +44,12 @@ export default function CompleteProfilePage() {
   const [taxPrefix, setTaxPrefix] = useState<TaxDocPrefix>("V");
   const [taxNumber, setTaxNumber] = useState("");
   const [email, setEmail] = useState("");
+  const [emailOtpCode, setEmailOtpCode] = useState("");
+  const [emailOtpSent, setEmailOtpSent] = useState(false);
+  const [emailOtpSending, setEmailOtpSending] = useState(false);
+  const [emailOtpVerifying, setEmailOtpVerifying] = useState(false);
+  const [emailVerificationToken, setEmailVerificationToken] = useState("");
+  const [emailOtpInfo, setEmailOtpInfo] = useState<string | null>(null);
   const [telegramId, setTelegramId] = useState("");
   const [preferredBanks, setPreferredBanks] = useState<string[]>(["Banesco", "Pago Móvil"]);
   const [securityQuestion, setSecurityQuestion] = useState(PRESET_SECURITY_QUESTIONS[0]);
@@ -94,6 +102,54 @@ export default function CompleteProfilePage() {
     );
   }
 
+  const normalizedEmail = email.trim().toLowerCase();
+  const isCurrentEmailAlreadyVerified = Boolean(
+    user?.email_verified &&
+      user?.email &&
+      normalizedEmail === String(user.email).trim().toLowerCase()
+  );
+  const needsEmailOtp = !isCurrentEmailAlreadyVerified && !emailVerificationToken;
+
+  async function handleSendEmailOtp() {
+    setError(null);
+    setEmailOtpInfo(null);
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(normalizedEmail)) {
+      setError("Ingresa un correo electrónico válido antes de solicitar el código.");
+      return;
+    }
+    setEmailOtpSending(true);
+    try {
+      const res = await sendEmailVerificationCode(normalizedEmail);
+      setEmailOtpSent(true);
+      setEmailOtpInfo(res.message || "Código OTP de 6 dígitos enviado a tu correo.");
+    } catch (err: any) {
+      setError(err.message || "No se pudo enviar el código OTP al correo.");
+    } finally {
+      setEmailOtpSending(false);
+    }
+  }
+
+  async function handleVerifyEmailOtp() {
+    setError(null);
+    setEmailOtpInfo(null);
+    const code = emailOtpCode.replace(/\D/g, "");
+    if (code.length !== 6) {
+      setError("Ingresa el código numérico de 6 dígitos enviado a tu correo.");
+      return;
+    }
+    setEmailOtpVerifying(true);
+    try {
+      const res = await verifyEmailCode(normalizedEmail, code);
+      setEmailVerificationToken(res.verification_token);
+      setEmailOtpSent(false);
+      setEmailOtpInfo(res.message || "Correo verificado correctamente.");
+    } catch (err: any) {
+      setError(err.message || "El código OTP ingresado es incorrecto o expiró.");
+    } finally {
+      setEmailOtpVerifying(false);
+    }
+  }
+
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
@@ -103,9 +159,13 @@ export default function CompleteProfilePage() {
       return;
     }
 
-    const cleanEmail = email.trim().toLowerCase();
-    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(cleanEmail)) {
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(normalizedEmail)) {
       setError("Ingresa un correo electrónico válido.");
+      return;
+    }
+
+    if (needsEmailOtp) {
+      setError("Verifica tu correo con el código OTP antes de vincular tu Telegram ID.");
       return;
     }
 
@@ -146,7 +206,8 @@ export default function CompleteProfilePage() {
       const res = await updateRecoveryProfile({
         full_name: fullName.trim(),
         tax_id: formattedTaxId,
-        email: cleanEmail,
+        email: normalizedEmail,
+        ...(emailVerificationToken ? { email_verification_token: emailVerificationToken } : {}),
         telegram_id: cleanTg,
         preferred_banks: preferredBanks,
         security_question: securityQuestion.trim(),
@@ -243,10 +304,11 @@ export default function CompleteProfilePage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div className="sm:col-span-2">
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-fullname" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Nombre completo o razón comercial *
                   </label>
                   <input
+                    id="cp-fullname"
                     type="text"
                     required
                     value={fullName}
@@ -257,31 +319,78 @@ export default function CompleteProfilePage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-email" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Correo electrónico *
-                    {user?.email_verified && (
+                    {(isCurrentEmailAlreadyVerified || Boolean(emailVerificationToken)) && (
                       <span className="ml-2 text-tertiary normal-case">(verificado)</span>
                     )}
                   </label>
                   <input
+                    id="cp-email"
                     type="email"
                     required
                     disabled={Boolean(user?.email_verified && user?.email)}
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      setEmail(e.target.value);
+                      setEmailVerificationToken("");
+                      setEmailOtpSent(false);
+                      setEmailOtpInfo(null);
+                    }}
                     placeholder="correo@gmail.com"
                     className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-sm text-white font-mono disabled:opacity-70"
                   />
+                  {needsEmailOtp && (
+                    <div className="mt-2 space-y-2">
+                      <button
+                        type="button"
+                        disabled={emailOtpSending}
+                        onClick={handleSendEmailOtp}
+                        className="px-2.5 py-1.5 rounded-lg border border-primary-container/40 bg-primary-container/10 text-[11px] font-mono text-primary hover:bg-primary-container/20 disabled:opacity-50"
+                      >
+                        {emailOtpSending ? "Enviando OTP..." : "Enviar código de verificación OTP"}
+                      </button>
+                      {emailOtpSent && (
+                        <div className="flex gap-2 items-center">
+                          <label htmlFor="cp-email-otp" className="sr-only">
+                            Código OTP de correo
+                          </label>
+                          <input
+                            id="cp-email-otp"
+                            type="text"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={emailOtpCode}
+                            onChange={(e) => setEmailOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                            placeholder="Código 6 dígitos"
+                            className="flex-1 px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white"
+                          />
+                          <button
+                            type="button"
+                            disabled={emailOtpVerifying}
+                            onClick={handleVerifyEmailOtp}
+                            className="px-2.5 py-1.5 rounded-lg bg-tertiary/20 border border-tertiary/40 text-xs font-mono text-tertiary hover:bg-tertiary/30 disabled:opacity-50"
+                          >
+                            {emailOtpVerifying ? "Validando..." : "Verificar"}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {emailOtpInfo && (
+                    <p className="mt-1 text-[11px] font-mono text-tertiary">{emailOtpInfo}</p>
+                  )}
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-telegram" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Telegram ID numérico *
                     {user?.telegram_linked && (
                       <span className="ml-2 text-tertiary normal-case">(vinculado)</span>
                     )}
                   </label>
                   <input
+                    id="cp-telegram"
                     type="text"
                     required
                     disabled={Boolean(user?.telegram_linked && user?.telegram_id)}
@@ -293,11 +402,13 @@ export default function CompleteProfilePage() {
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-tax-number" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Cédula / RIF (para reportes DPN-99025 / DPJ-99026)
                   </label>
                   <div className="flex gap-2">
                     <select
+                      id="cp-tax-prefix"
+                      aria-label="Tipo de documento fiscal"
                       value={taxPrefix}
                       onChange={(e) => setTaxPrefix(e.target.value as TaxDocPrefix)}
                       className="px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-sm text-white font-mono"
@@ -310,6 +421,7 @@ export default function CompleteProfilePage() {
                     </select>
                     {taxPrefix !== "NONE" && (
                       <input
+                        id="cp-tax-number"
                         type="text"
                         value={taxNumber}
                         onChange={(e) => setTaxNumber(e.target.value)}
@@ -322,16 +434,21 @@ export default function CompleteProfilePage() {
               </div>
 
               <div>
-                <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1.5">
+                <span id="cp-banks-label" className="block text-[11px] font-mono uppercase text-slate-400 mb-1.5">
                   Bancos de operación *
-                </label>
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                </span>
+                <div
+                  role="group"
+                  aria-labelledby="cp-banks-label"
+                  className="grid grid-cols-2 sm:grid-cols-3 gap-2"
+                >
                   {VENEZUELAN_BANK_CATALOG.slice(0, 9).map((bank) => {
                     const active = preferredBanks.includes(bank);
                     return (
                       <button
                         key={bank}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => toggleBank(bank)}
                         className={`px-2.5 py-2 rounded-lg border text-left text-xs flex items-center gap-2 transition-colors ${
                           active
@@ -349,10 +466,11 @@ export default function CompleteProfilePage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div className="sm:col-span-2">
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-security-question" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Pregunta secreta de recuperación *
                   </label>
                   <select
+                    id="cp-security-question"
                     value={securityQuestion}
                     onChange={(e) => setSecurityQuestion(e.target.value)}
                     className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
@@ -366,10 +484,11 @@ export default function CompleteProfilePage() {
                 </div>
 
                 <div className="sm:col-span-2">
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-security-answer" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Respuesta secreta *
                   </label>
                   <input
+                    id="cp-security-answer"
                     type="text"
                     required
                     minLength={3}
@@ -381,10 +500,11 @@ export default function CompleteProfilePage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-password" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Contraseña para login con correo (opcional)
                   </label>
                   <input
+                    id="cp-password"
                     type="password"
                     minLength={8}
                     value={password}
@@ -395,10 +515,11 @@ export default function CompleteProfilePage() {
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
+                  <label htmlFor="cp-confirm-password" className="block text-[11px] font-mono uppercase text-slate-400 mb-1">
                     Confirmar contraseña
                   </label>
                   <input
+                    id="cp-confirm-password"
                     type="password"
                     minLength={8}
                     value={confirmPassword}

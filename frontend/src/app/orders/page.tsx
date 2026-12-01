@@ -175,6 +175,8 @@ export default function OrdersPage() {
     setDateTo(range.to);
   }
 
+  const latestLoadRef = useRef<number>(0);
+
   const loadOrdersAndSummary = useCallback(
     async (opts?: { silent?: boolean; fresh?: boolean }) => {
       const current = getCurrentUser();
@@ -184,6 +186,7 @@ export default function OrdersPage() {
         return;
       }
 
+      const requestId = ++latestLoadRef.current;
       if (!opts?.silent) setLoading(true);
       try {
         const apiMethod = costMethod === "AVERAGE" ? "AVG" : "FIFO";
@@ -199,34 +202,37 @@ export default function OrdersPage() {
             : undefined;
         const cleanSearch = searchQuery.trim() || undefined;
         const cleanStatus = statusFilter === "ALL" ? undefined : statusFilter;
+        const cleanTrade = tradeFilter === "ALL" ? undefined : tradeFilter;
         const isAllTime = !dateFrom && !dateTo && datePreset === "ALL";
+        const sharedFilters = {
+          trade_type: cleanTrade,
+          order_status: cleanStatus,
+          payment_method: bankFilter || undefined,
+          date_from: dateFrom || undefined,
+          date_to: dateTo || undefined,
+          min_amount: cleanMin,
+          max_amount: cleanMax,
+          search: cleanSearch,
+        };
+        let summaryFailed = false;
         const [ordersRes, summaryRes] = await Promise.all([
           getOrders({
             page,
             page_size: pageSize,
-            trade_type: tradeFilter === "ALL" ? undefined : tradeFilter,
-            order_status: cleanStatus,
-            payment_method: bankFilter || undefined,
-            date_from: dateFrom || undefined,
-            date_to: dateTo || undefined,
-            min_amount: cleanMin,
-            max_amount: cleanMax,
+            ...sharedFilters,
             sort_by: sortBy,
-            search: cleanSearch,
             fresh: opts?.fresh,
           }),
           getFiscalSummary(undefined, undefined, undefined, apiMethod, {
-            date_from: dateFrom || undefined,
-            date_to: dateTo || undefined,
-            payment_method: bankFilter || undefined,
-            trade_type: tradeFilter === "ALL" ? undefined : tradeFilter,
+            ...sharedFilters,
             all_time: isAllTime,
-            min_amount: cleanMin,
-            max_amount: cleanMax,
-            search: cleanSearch,
-            order_status: cleanStatus,
-          }).catch(() => null),
+          }).catch(() => {
+            summaryFailed = true;
+            return null;
+          }),
         ]);
+        if (requestId !== latestLoadRef.current) return;
+
         setOrders(ordersRes.items || []);
         setTotalOrders(ordersRes.total || 0);
         setFilteredAvgUnitPrice(
@@ -234,14 +240,23 @@ export default function OrdersPage() {
             ? ordersRes.filtered_avg_unit_price
             : null
         );
-        if (summaryRes) setFiscalSummary(summaryRes);
+        if (summaryFailed) {
+          setFiscalSummary(null);
+          setFeedback({
+            type: "error",
+            text: "No se pudo actualizar el resumen fiscal para el filtro seleccionado.",
+          });
+        } else {
+          setFiscalSummary(summaryRes);
+        }
       } catch (err: any) {
+        if (requestId !== latestLoadRef.current) return;
         setFeedback({
           type: "error",
           text: err.message || "Error consultando historial de órdenes P2P.",
         });
       } finally {
-        if (!opts?.silent) setLoading(false);
+        if (!opts?.silent && requestId === latestLoadRef.current) setLoading(false);
       }
     },
     [

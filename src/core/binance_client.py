@@ -370,7 +370,7 @@ class BinanceP2PClient:
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=0.2, min=0.1, max=1),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError, BinanceTransientError)),
+        retry=retry_if_exception_type(BinanceTransientError),
         reraise=True,
     )
     def _fetch_pay_transactions_page(
@@ -400,7 +400,7 @@ class BinanceP2PClient:
             items = raw_data.get("data")
             if isinstance(items, list):
                 return [item for item in items if isinstance(item, dict)]
-            return []
+            raise RuntimeError("Respuesta inválida de Binance Pay: el campo 'data' no es un array.")
 
     def get_pay_transactions(
         self,
@@ -425,6 +425,7 @@ class BinanceP2PClient:
         all_items: list[dict[str, Any]] = []
         seen_ids: set[str] = set()
         max_pages = 25
+        completed_cleanly = False
 
         for _ in range(max_pages):
             batch = self._fetch_pay_transactions_page(
@@ -433,6 +434,7 @@ class BinanceP2PClient:
                 limit=eff_limit,
             )
             if not batch:
+                completed_cleanly = True
                 break
 
             max_tx_ms: int | None = None
@@ -455,20 +457,26 @@ class BinanceP2PClient:
                         pass
 
             if len(batch) < eff_limit or new_in_batch == 0 or max_tx_ms is None:
+                completed_cleanly = True
                 break
             next_start = max_tx_ms + 1
             if (curr_start is not None and next_start <= curr_start) or (
                 end_timestamp is not None and next_start > int(end_timestamp)
             ):
+                completed_cleanly = True
                 break
             curr_start = next_start
 
+        if not completed_cleanly:
+            raise RuntimeError(
+                "FAIL-CLOSED: El historial de Binance Pay supera el límite de 25 páginas; acota el período de búsqueda."
+            )
         return all_items
 
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=0.2, min=0.1, max=1),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError, BinanceTransientError)),
+        retry=retry_if_exception_type(BinanceTransientError),
         reraise=True,
     )
     def _fetch_deposit_history_page(
@@ -502,11 +510,11 @@ class BinanceP2PClient:
             if response.status_code != 200:
                 self._handle_response_errors(response)
             raw = response.json()
-            if isinstance(raw, dict) and raw.get("code") not in (None, 0, "000000"):
-                self._handle_response_errors(response)
             if isinstance(raw, list):
                 return [item for item in raw if isinstance(item, dict)]
-            return []
+            if isinstance(raw, dict):
+                self._handle_response_errors(response)
+            raise RuntimeError("Respuesta inválida de Binance Depósitos: se esperaba un array.")
 
     def get_deposit_history(
         self,
@@ -521,6 +529,7 @@ class BinanceP2PClient:
         seen_ids: set[str] = set()
         offset = 0
         max_pages = 25
+        completed_cleanly = False
 
         for _ in range(max_pages):
             batch = self._fetch_deposit_history_page(
@@ -531,6 +540,7 @@ class BinanceP2PClient:
                 offset=offset,
             )
             if not batch:
+                completed_cleanly = True
                 break
             new_in_batch = 0
             for item in batch:
@@ -542,15 +552,20 @@ class BinanceP2PClient:
                 all_items.append(item)
                 new_in_batch += 1
             if len(batch) < eff_limit or new_in_batch == 0:
+                completed_cleanly = True
                 break
             offset += len(batch)
 
+        if not completed_cleanly:
+            raise RuntimeError(
+                "FAIL-CLOSED: El historial de depósitos supera el límite de 25 páginas; acota el período de búsqueda."
+            )
         return all_items
 
     @retry(
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=0.2, min=0.1, max=1),
-        retry=retry_if_exception_type((httpx.RequestError, httpx.HTTPStatusError, BinanceTransientError)),
+        retry=retry_if_exception_type(BinanceTransientError),
         reraise=True,
     )
     def _fetch_withdraw_history_page(
@@ -584,11 +599,11 @@ class BinanceP2PClient:
             if response.status_code != 200:
                 self._handle_response_errors(response)
             raw = response.json()
-            if isinstance(raw, dict) and raw.get("code") not in (None, 0, "000000"):
-                self._handle_response_errors(response)
             if isinstance(raw, list):
                 return [item for item in raw if isinstance(item, dict)]
-            return []
+            if isinstance(raw, dict):
+                self._handle_response_errors(response)
+            raise RuntimeError("Respuesta inválida de Binance Retiros: se esperaba un array.")
 
     def get_withdraw_history(
         self,
@@ -603,6 +618,7 @@ class BinanceP2PClient:
         seen_ids: set[str] = set()
         offset = 0
         max_pages = 25
+        completed_cleanly = False
 
         for _ in range(max_pages):
             batch = self._fetch_withdraw_history_page(
@@ -613,6 +629,7 @@ class BinanceP2PClient:
                 offset=offset,
             )
             if not batch:
+                completed_cleanly = True
                 break
             new_in_batch = 0
             for item in batch:
@@ -624,7 +641,12 @@ class BinanceP2PClient:
                 all_items.append(item)
                 new_in_batch += 1
             if len(batch) < eff_limit or new_in_batch == 0:
+                completed_cleanly = True
                 break
             offset += len(batch)
 
+        if not completed_cleanly:
+            raise RuntimeError(
+                "FAIL-CLOSED: El historial de retiros supera el límite de 25 páginas; acota el período de búsqueda."
+            )
         return all_items

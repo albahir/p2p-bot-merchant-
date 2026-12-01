@@ -4,10 +4,29 @@ import json
 import logging
 import os
 import re
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any
 
 VET_TZ = timezone(timedelta(hours=-4))
+_Q2 = Decimal("0.01")
+_Q4 = Decimal("0.0001")
+
+
+def _dec(val: Any) -> Decimal:
+    if isinstance(val, Decimal):
+        return val
+    if val is None or val == "":
+        return Decimal(0)
+    return Decimal(str(val))
+
+
+def _d2(val: Any) -> float:
+    return float(_dec(val).quantize(_Q2, rounding=ROUND_HALF_EVEN))
+
+
+def _d4(val: Any) -> float:
+    return float(_dec(val).quantize(_Q4, rounding=ROUND_HALF_EVEN))
 
 
 def _to_vet_str(dt: datetime | None) -> str:
@@ -25,6 +44,16 @@ def _safe_cell_text(raw: Any, default: str = "-") -> str:
     if not text:
         return default
     if len(text) > 1 and text.startswith(("=", "+", "-", "@")) and not re.match(r"^[-+]?\d+(?:[.,]\d+)?$", text):
+        return f"'{text}"
+    return text
+
+
+def _safe_id_cell_text(raw: Any, default: str = "-") -> str:
+    """Preserva identificadores, ceros a la izquierda y períodos YYYY-MM como texto literal bajo USER_ENTERED."""
+    text = _safe_cell_text(raw, default=default)
+    if text == default or text.startswith("'"):
+        return text
+    if re.match(r"^(?:0\d+|\d{12,}|\d{4}-\d{2})$", text):
         return f"'{text}"
     return text
 
@@ -138,7 +167,7 @@ class SheetsExporter:
             )
             logger.warning(self.last_error)
             return None
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             err_label = self._classify_exception_name(e)
             self.last_error = f"Error en credenciales de Google ({err_label})."
             logger.error("Error inicializando cliente de Google Sheets: %s.", err_label)
@@ -156,6 +185,7 @@ class SheetsExporter:
             (ValueError, "ValueError"),
             (TypeError, "TypeError"),
             (KeyError, "KeyError"),
+            (AttributeError, "AttributeError"),
         ):
             if isinstance(e, exc_cls):
                 return label
@@ -194,7 +224,7 @@ class SheetsExporter:
             sh = client.create(title)
             self.last_error = None
             return str(sh.id)
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             action = "creando hoja en Google Drive"
             self.last_error = self._format_gspread_error(e, "", action=action)
             self._log_gspread_failure(action, e)
@@ -441,10 +471,7 @@ class SheetsExporter:
         if extra_requests:
             requests.extend(extra_requests)
         if requests:
-            try:
-                batch_fn({"requests": requests})
-            except (GSpreadException, ValueError, TypeError, AttributeError, OSError) as fmt_err:
-                logger.warning("No se pudo aplicar formato estético en Google Sheets: %s", type(fmt_err).__name__)
+            batch_fn({"requests": requests})
 
     def _get_or_create_worksheet(self, sh: Any, title: str, rows: int = 100, cols: int = 20) -> Any:
         """Busca una pestaña por título o la crea si no existe."""
@@ -488,9 +515,9 @@ class SheetsExporter:
                 date_str = r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "-"
                 data_detalle.append([
                     date_str,
-                    r.order_number,
+                    _safe_id_cell_text(r.order_number),
                     _to_vet_str(r.created_at),
-                    r.trade_type,
+                    _safe_cell_text(r.trade_type, default="SELL"),
                     round(r.crypto_amount, 4),
                     round(r.sell_price_fiat, 2),
                     round(r.total_revenue_fiat, 2),
@@ -611,7 +638,7 @@ class SheetsExporter:
             logger.info(f"Google Sheets '{sheet_id}' sincronizado exitosamente con 2 pestañas.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             action = "exportando a Google Sheets"
             self.last_error = self._format_gspread_error(e, sheet_id, action=action)
             self._log_gspread_failure(action, e)
@@ -740,7 +767,7 @@ class SheetsExporter:
             logger.info(f"Google Sheets '{sheet_id}' sincronizado exitosamente con 4 pestañas.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             action = "exportando a Google Sheets"
             self.last_error = self._format_gspread_error(e, sheet_id, action=action)
             self._log_gspread_failure(action, e)
@@ -894,7 +921,7 @@ class SheetsExporter:
             logger.info(f"Google Sheets '{sheet_id}' Compliance exportado exitosamente con 4 pestañas.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             action = "exportando Compliance a Google Sheets"
             self.last_error = self._format_gspread_error(e, sheet_id, action=action)
             self._log_gspread_failure(action, e)
@@ -941,17 +968,17 @@ class SheetsExporter:
                 data_diario.append([
                     int(e.entry_number),
                     dt_str,
-                    _safe_cell_text(e.account_code),
+                    _safe_id_cell_text(e.account_code),
                     _safe_cell_text(e.account_name),
                     deb,
                     cred,
-                    _safe_cell_text(e.reference),
+                    _safe_id_cell_text(e.reference),
                     _safe_cell_text(e.description),
-                    _safe_cell_text(e.order_number),
+                    _safe_id_cell_text(e.order_number),
                 ])
             last_diario_row = len(journal_entries) + 1
-            sum_debe: Any = f"=SUM(E2:E{last_diario_row})" if (is_real_diario and journal_entries) else round(tot_d, 2)
-            sum_haber: Any = f"=SUM(F2:F{last_diario_row})" if (is_real_diario and journal_entries) else round(tot_h, 2)
+            sum_debe: Any = f"=SUM(E2:E{last_diario_row})" if (is_real_diario and journal_entries) else _d2(tot_d)
+            sum_haber: Any = f"=SUM(F2:F{last_diario_row})" if (is_real_diario and journal_entries) else _d2(tot_h)
             data_diario.append([
                 "", "", "", "SUMAS IGUALES",
                 sum_debe, sum_haber, "",
@@ -974,19 +1001,19 @@ class SheetsExporter:
             data_mayor: list[list[Any]] = [headers_mayor]
             for s in ledger_summaries:
                 data_mayor.append([
-                    str(s.account_code),
-                    str(s.account_name),
-                    f"{s.year}-{s.month:02d}",
-                    float(s.initial_balance),
-                    float(s.total_debit),
-                    float(s.total_credit),
-                    float(s.final_balance),
+                    _safe_id_cell_text(s.account_code),
+                    _safe_cell_text(s.account_name),
+                    _safe_id_cell_text(f"{s.year}-{s.month:02d}"),
+                    _d2(s.initial_balance),
+                    _d2(s.total_debit),
+                    _d2(s.total_credit),
+                    _d2(s.final_balance),
                     int(s.entries_count),
                 ])
             mayor_summary_row: int | None = None
             if ledger_summaries:
                 last_m_row = len(ledger_summaries) + 1
-                mayor_period = f"{ledger_summaries[0].year}-{ledger_summaries[0].month:02d}"
+                mayor_period = _safe_id_cell_text(f"{ledger_summaries[0].year}-{ledger_summaries[0].month:02d}")
                 if is_real_mayor:
                     data_mayor.append([
                         "",
@@ -1053,7 +1080,7 @@ class SheetsExporter:
             logger.info(f"Google Sheets '{sheet_id}' sincronizado con Libro Diario y Libro Mayor.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             action = "exportando contabilidad a Google Sheets"
             self.last_error = self._format_gspread_error(e, sheet_id, action=action)
             self._log_gspread_failure(action, e)
@@ -1073,6 +1100,7 @@ class SheetsExporter:
         bcv_rate: float | None = None,
         actual_final_usdt: float | None = None,
         cost_method: str = "FIFO",
+        bcv_rate_by_date: dict[date, float] | None = None,
     ) -> bool:
         """Sincroniza pestañas complementarias del período: Detalle P2P, Kardex USDT, Depósitos/Retiros y Conciliación Bancaria."""
         if not sheet_id:
@@ -1084,6 +1112,7 @@ class SheetsExporter:
         try:
             sh = client.open_by_key(sheet_id)
             results = tax_results or []
+            safe_period = _safe_id_cell_text(period)
             completed_orders = [
                 o for o in orders if str(getattr(o, "order_status", "COMPLETED") or "").upper() == "COMPLETED"
             ]
@@ -1104,16 +1133,16 @@ class SheetsExporter:
             for o in completed_orders:
                 p2p_rows.append([
                     _to_vet_str(getattr(o, "created_at", None)),
-                    _safe_cell_text(getattr(o, "order_number", None)),
+                    _safe_id_cell_text(getattr(o, "order_number", None)),
                     _safe_cell_text(getattr(o, "trade_type", ""), default=""),
                     _safe_cell_text(getattr(o, "payment_method", None)),
                     _safe_cell_text(getattr(o, "asset", "USDT"), default="USDT"),
-                    round(float(getattr(o, "crypto_amount", 0.0) or 0.0), 4),
-                    round(float(getattr(o, "unit_price", 0.0) or 0.0), 2),
-                    round(float(getattr(o, "fiat_amount", 0.0) or 0.0), 2),
-                    round(float(getattr(o, "fee_crypto", 0.0) or 0.0), 4),
-                    round(float(getattr(o, "fee_fiat", 0.0) or 0.0), 2),
-                    round(float(getattr(o, "bcv_rate", 0.0) or 0.0), 4),
+                    _d4(getattr(o, "crypto_amount", 0.0)),
+                    _d2(getattr(o, "unit_price", 0.0)),
+                    _d2(getattr(o, "fiat_amount", 0.0)),
+                    _d4(getattr(o, "fee_crypto", 0.0)),
+                    _d2(getattr(o, "fee_fiat", 0.0)),
+                    _d4(getattr(o, "bcv_rate", 0.0)),
                     _safe_cell_text(getattr(o, "counterparty_name", None)),
                     _safe_cell_text(getattr(o, "order_status", "COMPLETED"), default="COMPLETED"),
                 ])
@@ -1127,11 +1156,11 @@ class SheetsExporter:
                     "",
                     "",
                     "USDT",
-                    f"=SUM(F2:F{last_p2p})" if is_real_p2p else round(sum(float(o.crypto_amount or 0) for o in completed_orders), 4),
+                    f"=SUM(F2:F{last_p2p})" if is_real_p2p else _d4(sum((_dec(getattr(o, "crypto_amount", 0)) for o in completed_orders), Decimal(0))),
                     "",
-                    f"=SUM(H2:H{last_p2p})" if is_real_p2p else round(sum(float(o.fiat_amount or 0) for o in completed_orders), 2),
-                    f"=SUM(I2:I{last_p2p})" if is_real_p2p else round(sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in completed_orders), 4),
-                    f"=SUM(J2:J{last_p2p})" if is_real_p2p else round(sum(float(getattr(o, "fee_fiat", 0.0) or 0.0) for o in completed_orders), 2),
+                    f"=SUM(H2:H{last_p2p})" if is_real_p2p else _d2(sum((_dec(getattr(o, "fiat_amount", 0)) for o in completed_orders), Decimal(0))),
+                    f"=SUM(I2:I{last_p2p})" if is_real_p2p else _d4(sum((_dec(getattr(o, "fee_crypto", 0)) for o in completed_orders), Decimal(0))),
+                    f"=SUM(J2:J{last_p2p})" if is_real_p2p else _d2(sum((_dec(getattr(o, "fee_fiat", 0)) for o in completed_orders), Decimal(0))),
                     "",
                     f"Período {period}",
                     "",
@@ -1140,34 +1169,42 @@ class SheetsExporter:
             ws_p2p.clear()
             ws_p2p.append_rows(p2p_rows, value_input_option="USER_ENTERED")
 
-            # 2. Kardex USDT (Paridad matemática exacta con ExcelReporter, PDFReporter y Saldo USDT)
+            # 2. Kardex USDT (Paridad matemática exacta con Decimal ROUND_HALF_EVEN)
             ws_kardex = self._get_or_create_worksheet(sh, "Kardex USDT", rows=25, cols=6)
-            ref_bcv = float(bcv_rate or 0.0)
-            if ref_bcv <= 0 and results:
-                valid_bcv = [float(r.bcv_rate) for r in results if float(r.bcv_rate) > 0]
-                ref_bcv = valid_bcv[-1] if valid_bcv else 0.0
-            init_u = round(float(initial_usdt or 0.0), 4)
-            init_cost = round(float(initial_usdt_cost_ves or 0.0), 2)
-            if init_cost <= 0.0 and init_u > 0.0 and ref_bcv > 0.0:
-                init_cost = round(init_u * ref_bcv, 2)
+            ref_bcv_dec = _dec(bcv_rate)
+            if ref_bcv_dec <= Decimal(0) and results:
+                valid_bcv = [_dec(r.bcv_rate) for r in results if _dec(r.bcv_rate) > Decimal(0)]
+                ref_bcv_dec = valid_bcv[-1] if valid_bcv else Decimal(0)
+            ref_bcv = float(ref_bcv_dec)
 
-            compras_u = round(sum(float(o.crypto_amount or 0.0) for o in usdt_orders if str(o.trade_type).upper() == "BUY"), 4)
-            compras_ves = round(
-                sum(
-                    float(o.fiat_amount or 0.0)
-                    if float(getattr(o, "fee_crypto", 0.0) or 0.0) > 0.0
-                    else float(o.fiat_amount or 0.0) + float(getattr(o, "fee_fiat", 0.0) or 0.0)
+            init_u_dec = _dec(initial_usdt)
+            init_cost_dec = _dec(initial_usdt_cost_ves)
+            if init_cost_dec <= Decimal(0) and init_u_dec > Decimal(0) and ref_bcv_dec > Decimal(0):
+                init_cost_dec = (init_u_dec * ref_bcv_dec).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+
+            compras_u_dec = sum(
+                (_dec(getattr(o, "crypto_amount", 0)) for o in usdt_orders if str(o.trade_type).upper() == "BUY"),
+                Decimal(0),
+            )
+            compras_ves_dec = sum(
+                (
+                    _dec(getattr(o, "fiat_amount", 0))
+                    if _dec(getattr(o, "fee_crypto", 0)) > Decimal(0)
+                    else _dec(getattr(o, "fiat_amount", 0)) + _dec(getattr(o, "fee_fiat", 0))
                     for o in usdt_orders
                     if str(o.trade_type).upper() == "BUY"
                 ),
-                2,
+                Decimal(0),
             )
-            ventas_u = round(sum(float(o.crypto_amount or 0.0) for o in usdt_orders if str(o.trade_type).upper() == "SELL"), 4)
-            costo_ventas = round(sum(float(r.acquisition_cost_fiat or 0.0) for r in results), 2)
-            p2p_crypto_fees = round(sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in usdt_orders), 4)
-            sell_crypto_fees_ves = round(
-                sum(float(r.fee_fiat or 0.0) for r in results if getattr(r, "sell_fee_from_crypto", False)),
-                2,
+            ventas_u_dec = sum(
+                (_dec(getattr(o, "crypto_amount", 0)) for o in usdt_orders if str(o.trade_type).upper() == "SELL"),
+                Decimal(0),
+            )
+            costo_ventas_dec = sum((_dec(r.acquisition_cost_fiat) for r in results), Decimal(0))
+            p2p_crypto_fees_dec = sum((_dec(getattr(o, "fee_crypto", 0)) for o in usdt_orders), Decimal(0))
+            sell_crypto_fees_ves_dec = sum(
+                (_dec(r.fee_fiat) for r in results if getattr(r, "sell_fee_from_crypto", False)),
+                Decimal(0),
             )
 
             wm_usdt = [
@@ -1175,42 +1212,62 @@ class SheetsExporter:
                 if str(getattr(m, "asset", "") or "").upper() == "USDT"
                 and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
             ]
-            ing_otros_u = round(sum(float(m.amount or 0.0) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"), 4)
-            egr_otros_u = round(sum(float(m.amount or 0.0) + float(m.fee or 0.0) for m in wm_usdt if str(m.movement_type or "").upper() == "WITHDRAWAL"), 4)
+            ing_otros_u_dec = sum(
+                (_dec(getattr(m, "amount", 0)) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"),
+                Decimal(0),
+            )
+            egr_otros_u_dec = sum(
+                (
+                    _dec(getattr(m, "amount", 0)) + _dec(getattr(m, "fee", 0))
+                    for m in wm_usdt
+                    if str(m.movement_type or "").upper() == "WITHDRAWAL"
+                ),
+                Decimal(0),
+            )
             from src.reporting.tax_engine import compute_kardex_wallet_and_inventory_costs
 
             if usdt_orders or wm_usdt:
                 ing_otros_ves, egr_otros_ves, inv_final_ves = compute_kardex_wallet_and_inventory_costs(
                     orders=usdt_orders,
                     wallet_movements=wm_usdt,
-                    initial_usdt=init_u,
-                    initial_usdt_cost_ves=init_cost,
+                    initial_usdt=float(init_u_dec),
+                    initial_usdt_cost_ves=float(init_cost_dec),
                     bcv_rate=ref_bcv,
                     cost_method=cost_method,
+                    bcv_rate_by_date=bcv_rate_by_date,
                 )
             else:
                 ing_otros_ves = 0.0
                 egr_otros_ves = 0.0
-                inv_final_ves = round(max(0.0, init_cost - costo_ventas - sell_crypto_fees_ves), 2)
+                inv_final_ves = _d2(max(Decimal(0), init_cost_dec - costo_ventas_dec - sell_crypto_fees_ves_dec))
 
-            inv_final_u = round(init_u + compras_u + ing_otros_u - ventas_u - egr_otros_u - p2p_crypto_fees, 4)
+            inv_final_u_dec = (
+                init_u_dec
+                + compras_u_dec
+                + ing_otros_u_dec
+                - ventas_u_dec
+                - egr_otros_u_dec
+                - p2p_crypto_fees_dec
+            )
 
             kardex_rows: list[list[Any]] = [
                 ["Concepto (Art. 177 Rgto. LISLR)", "Cantidad (USDT)", "Valor / Costo Ref. (VES)", "Período"],
-                ["Saldo Inicial USDT", init_u, init_cost, period],
-                ["(+) Compras P2P USDT", compras_u, compras_ves, period],
-                ["(+) Entradas Binance Pay / Depósitos USDT", ing_otros_u, ing_otros_ves, period],
-                ["(-) Ventas P2P USDT (Costo PEPS/Prom.)", ventas_u, costo_ventas, period],
-                ["(-) Comisiones P2P Binance (USDT)", p2p_crypto_fees, sell_crypto_fees_ves, period],
-                ["(-) Salidas Binance Pay / Retiros USDT", egr_otros_u, egr_otros_ves, period],
-                ["(=) Inventario Final Teórico USDT", inv_final_u, inv_final_ves, period],
+                ["Saldo Inicial USDT", _d4(init_u_dec), _d2(init_cost_dec), safe_period],
+                ["(+) Compras P2P USDT", _d4(compras_u_dec), _d2(compras_ves_dec), safe_period],
+                ["(+) Entradas Binance Pay / Depósitos USDT", _d4(ing_otros_u_dec), _d2(ing_otros_ves), safe_period],
+                ["(-) Ventas P2P USDT (Costo PEPS/Prom.)", _d4(ventas_u_dec), _d2(costo_ventas_dec), safe_period],
+                ["(-) Comisiones P2P Binance (USDT)", _d4(p2p_crypto_fees_dec), _d2(sell_crypto_fees_ves_dec), safe_period],
+                ["(-) Salidas Binance Pay / Retiros USDT", _d4(egr_otros_u_dec), _d2(egr_otros_ves), safe_period],
+                ["(=) Inventario Final Teórico USDT", _d4(inv_final_u_dec), _d2(inv_final_ves), safe_period],
             ]
             kardex_sum_row = len(kardex_rows)
             if actual_final_usdt is not None:
-                real_u = round(float(actual_final_usdt), 4)
-                diff_u = round(real_u - inv_final_u, 4)
-                kardex_rows.append(["Arqueo Final Real Declarado", real_u, round(real_u * ref_bcv, 2) if ref_bcv > 0 else 0.0, period])
-                kardex_rows.append(["Diferencia de Arqueo (Real - Teórico)", diff_u, round(diff_u * ref_bcv, 2) if ref_bcv > 0 else 0.0, period])
+                real_u_dec = _dec(actual_final_usdt)
+                diff_u_dec = real_u_dec - inv_final_u_dec
+                real_ves = _d2(real_u_dec * ref_bcv_dec) if ref_bcv_dec > Decimal(0) else 0.0
+                diff_ves = _d2(diff_u_dec * ref_bcv_dec) if ref_bcv_dec > Decimal(0) else 0.0
+                kardex_rows.append(["Arqueo Final Real Declarado", _d4(real_u_dec), real_ves, safe_period])
+                kardex_rows.append(["Diferencia de Arqueo (Real - Teórico)", _d4(diff_u_dec), diff_ves, safe_period])
             ws_kardex.clear()
             ws_kardex.append_rows(kardex_rows, value_input_option="USER_ENTERED")
 
@@ -1224,10 +1281,10 @@ class SheetsExporter:
                     _to_vet_str(getattr(m, "timestamp", None)),
                     _safe_cell_text(getattr(m, "movement_type", ""), default=""),
                     _safe_cell_text(getattr(m, "asset", "USDT"), default="USDT"),
-                    round(float(getattr(m, "amount", 0.0) or 0.0), 4),
-                    round(float(getattr(m, "fee", 0.0) or 0.0), 4),
+                    _d4(getattr(m, "amount", 0.0)),
+                    _d4(getattr(m, "fee", 0.0)),
                     _safe_cell_text(getattr(m, "network", None)),
-                    _safe_cell_text(getattr(m, "txid", None)),
+                    _safe_id_cell_text(getattr(m, "txid", None)),
                     _safe_cell_text(getattr(m, "address", None)),
                     _safe_cell_text(getattr(m, "status", "COMPLETED"), default="COMPLETED"),
                 ])
@@ -1243,13 +1300,13 @@ class SheetsExporter:
                 voucher_rows.append([
                     _to_vet_str(getattr(v, "voucher_date", None) or getattr(v, "created_at", None)),
                     _safe_cell_text(getattr(v, "bank_name", "")),
-                    _safe_cell_text(getattr(v, "reference_number", None)),
+                    _safe_id_cell_text(getattr(v, "reference_number", None)),
                     _safe_cell_text(getattr(v, "movement_type", "")),
-                    round(float(getattr(v, "amount_ves", 0.0) or 0.0), 2),
-                    round(float(getattr(v, "bank_fee_ves", 0.0) or 0.0), 2),
-                    round(float(getattr(v, "total_debited_ves", 0.0) or getattr(v, "amount_ves", 0.0) or 0.0), 2),
+                    _d2(getattr(v, "amount_ves", 0.0)),
+                    _d2(getattr(v, "bank_fee_ves", 0.0)),
+                    _d2(getattr(v, "total_debited_ves", 0.0) or getattr(v, "amount_ves", 0.0)),
                     _safe_cell_text(getattr(v, "payment_method", "")),
-                    _safe_cell_text(getattr(v, "associated_order_number", None)),
+                    _safe_id_cell_text(getattr(v, "associated_order_number", None)),
                     _safe_cell_text(getattr(v, "verification_status", "")),
                     _safe_cell_text(getattr(v, "concept", None)),
                 ])
@@ -1328,7 +1385,7 @@ class SheetsExporter:
             )
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             action = "exportando detalle del período a Google Sheets"
             self.last_error = self._format_gspread_error(e, sheet_id, action=action)
             self._log_gspread_failure(action, e)
@@ -1404,7 +1461,7 @@ class SheetsExporter:
             ws.append_row(row)
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
             action = "al agregar registro en Google Sheets"
             self.last_error = self._format_gspread_error(e, sheet_id, action=action)
             self._log_gspread_failure(action, e)

@@ -11,7 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from config.settings import Settings
-from src.api.deps import get_current_user, get_db, require_trader
+from src.api.deps import get_current_user, get_db, get_settings, require_trader
 from src.api.main import create_app
 from src.data.database import Base
 from src.data.models import AccountingPeriodBalance, BankVoucher, Order, User, WalletMovement
@@ -266,15 +266,21 @@ def test_sync_user_sheets_now_scopes_period_and_auto_detects_active_month(db):
         captured["supplements_orders"] = len(kwargs.get("orders") or [])
         return True
 
-    fake_settings = Settings()
+    fake_settings = Settings(
+        MASTER_ENCRYPTION_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        JWT_SECRET_KEY="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    app.dependency_overrides[get_settings] = lambda: fake_settings
 
-    with (
-        patch("src.reporting.sheets_exporter.SheetsExporter.export", return_value=True),
-        patch("src.reporting.sheets_exporter.SheetsExporter.export_accounting", autospec=True, side_effect=_fake_export_acc),
-        patch("src.reporting.sheets_exporter.SheetsExporter.export_period_supplements", autospec=True, side_effect=_fake_supplements),
-        patch("src.api.routes.settings.get_settings", return_value=fake_settings),
-    ):
-        res = _request(app, "POST", "/api/settings/sheets/sync")
+    try:
+        with (
+            patch("src.reporting.sheets_exporter.SheetsExporter.export", return_value=True),
+            patch("src.reporting.sheets_exporter.SheetsExporter.export_accounting", autospec=True, side_effect=_fake_export_acc),
+            patch("src.reporting.sheets_exporter.SheetsExporter.export_period_supplements", autospec=True, side_effect=_fake_supplements),
+        ):
+            res = _request(app, "POST", "/api/settings/sheets/sync")
+    finally:
+        app.dependency_overrides.clear()
 
     assert res.status_code == 200
     body = res.json()
@@ -286,6 +292,57 @@ def test_sync_user_sheets_now_scopes_period_and_auto_detects_active_month(db):
     assert captured["journal_count"] > 0
     assert captured["ledgers"]["1.1.01"].initial_balance == pytest.approx(15000.0)
     assert captured["ledgers"]["1.1.05"].initial_balance == pytest.approx(9000.0)
+
+
+def test_sheets_exporter_supplements_supports_avg_and_safe_id_text(db):
+    from src.reporting.sheets_exporter import _safe_id_cell_text
+
+    assert _safe_id_cell_text("2026-10") == "'2026-10"
+    assert _safe_id_cell_text("00123456") == "'00123456"
+    assert _safe_id_cell_text("22935857909910634496") == "'22935857909910634496"
+
+    ws_map: dict[str, MagicMock] = {}
+
+    def _get_ws(title, rows=100, cols=20):
+        if title not in ws_map:
+            ws_map[title] = _make_real_id_worksheet(300 + len(ws_map) + 1, title)
+        return ws_map[title]
+
+    mock_sh = MagicMock()
+    mock_sh.worksheets.side_effect = lambda: list(ws_map.values())
+    mock_sh.add_worksheet.side_effect = lambda title, rows=100, cols=20: _get_ws(title, rows, cols)
+    mock_client = MagicMock()
+    mock_client.open_by_key.return_value = mock_sh
+    exporter = SheetsExporter(credentials_json={"type": "service_account"})
+    exporter._get_client = MagicMock(return_value=mock_client)  # type: ignore[method-assign]
+
+    o_buy = Order(
+        order_number="22935857909910634496",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=100000.0,
+        crypto_amount=100.0,
+        unit_price=1000.0,
+        fee_crypto=0.0,
+        fee_fiat=0.0,
+        bcv_rate=900.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 10, 5, 16, 0),
+    )
+    ok = exporter.export_period_supplements(
+        sheet_id="fake-sheet-id",
+        period="2026-10",
+        orders=[o_buy],
+        wallet_movements=[],
+        vouchers=[],
+        tax_results=[],
+        bcv_rate=900.0,
+        cost_method="AVG",
+    )
+    assert ok is True
+    p2p_rows = ws_map["Detalle P2P"].append_rows.call_args[0][0]
+    assert p2p_rows[1][1] == "'22935857909910634496"
 
 
 def test_sheets_exporter_neutralizes_formula_injection_cwe1236(db):

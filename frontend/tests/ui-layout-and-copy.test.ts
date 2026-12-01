@@ -515,8 +515,11 @@ test("/orders syncs filters with fiscal summary and server avg price; /accountin
   const apiSrc = readSource("src/lib/api.ts");
 
   assert.ok(ordersSrc.includes("filteredAvgUnitPrice"));
+  assert.ok(ordersSrc.includes("const sharedFilters = {"));
+  assert.ok(ordersSrc.includes("...sharedFilters,"));
   assert.ok(ordersSrc.includes("all_time: isAllTime"));
   assert.ok(ordersSrc.includes("date_from: dateFrom || undefined"));
+  assert.ok(ordersSrc.includes("latestLoadRef"));
   assert.ok(apiSrc.includes("filtered_avg_unit_price"));
 
   assert.ok(accountingSrc.includes("wmTransferScope"));

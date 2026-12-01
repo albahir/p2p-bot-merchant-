@@ -22,17 +22,12 @@ def _normalize_utc_dt(raw_dt: Any) -> datetime:
     return cast(datetime, raw_dt).astimezone(UTC)
 
 
-def _lookup_movement_bcv_rate(
+def _lookup_movement_official_bcv_rate(
     movement: Any,
     bcv_rate_by_date: dict[date, float] | None,
     fallback_rate: float,
 ) -> float:
-    explicit_cost = float(getattr(movement, "unit_cost_ves", 0.0) or 0.0)
-    if explicit_cost > 0.0:
-        return explicit_cost
-    note_cost = extract_wallet_unit_cost_ves(getattr(movement, "note", None))
-    if note_cost is not None and note_cost > 0.0:
-        return note_cost
+    """Devuelve únicamente tasa oficial BCV de un movimiento (nunca costo propio arrastrado)."""
     direct = float(getattr(movement, "bcv_rate", 0.0) or 0.0)
     if direct > 0.0:
         return direct
@@ -45,16 +40,38 @@ def _lookup_movement_bcv_rate(
     return float(fallback_rate or 0.0)
 
 
+def _lookup_movement_bcv_rate(
+    movement: Any,
+    bcv_rate_by_date: dict[date, float] | None,
+    fallback_rate: float,
+) -> tuple[float, bool]:
+    """Devuelve (costo_unitario_ves, es_costo_propio_documentado) para depósitos en inventario."""
+    explicit_cost = float(getattr(movement, "unit_cost_ves", 0.0) or 0.0)
+    if explicit_cost > 0.0:
+        return explicit_cost, True
+    note_cost = extract_wallet_unit_cost_ves(getattr(movement, "note", None))
+    if note_cost is not None and note_cost > 0.0:
+        return note_cost, True
+    return _lookup_movement_official_bcv_rate(movement, bcv_rate_by_date, fallback_rate), False
+
+
 def _build_unified_timeline(
     orders: list[Order],
     wallet_movements: Sequence[Any] | None = None,
+    *,
+    asset_filter: str | None = None,
 ) -> list[tuple[datetime, int, int, str, Any]]:
     """Ordena cronológicamente órdenes P2P y movimientos de billetera no-P2P (depósitos/retiros)."""
     events: list[tuple[datetime, int, int, str, Any]] = []
+    norm_asset = asset_filter.strip().upper() if asset_filter else None
     for idx, order in enumerate(orders):
         status_val = str(getattr(order, "order_status", "COMPLETED") or "COMPLETED").upper()
         if status_val != "COMPLETED":
             continue
+        if norm_asset is not None:
+            o_asset = str(getattr(order, "asset", "USDT") or "USDT").upper()
+            if o_asset != norm_asset:
+                continue
         t_type = str(getattr(order, "trade_type", "") or "").upper()
         prio = 0 if t_type == "BUY" else 1
         events.append((_normalize_utc_dt(getattr(order, "created_at", None)), prio, idx, "ORDER", order))
@@ -64,7 +81,7 @@ def _build_unified_timeline(
         if m_status not in ("COMPLETED", "SUCCESS"):
             continue
         m_asset = str(getattr(mov, "asset", "USDT") or "USDT").upper()
-        if m_asset != "USDT":
+        if m_asset != (norm_asset or "USDT"):
             continue
         m_type = str(getattr(mov, "movement_type", "") or "").upper()
         if m_type not in ("DEPOSIT", "WITHDRAWAL"):
@@ -140,6 +157,7 @@ class FIFOCostMethod(CostMethod):
         self.open_cost_total_ves: float = 0.0
         self.deposit_cost_total_ves: float = 0.0
         self.withdrawal_cost_total_ves: float = 0.0
+        self.withdrawal_cost_by_item_id: dict[int, float] = {}
 
     @staticmethod
     def _consume_fifo_lots(inventory: list[TaxLot], amount: float) -> tuple[float, float]:
@@ -172,6 +190,7 @@ class FIFOCostMethod(CostMethod):
         self.bcv_warnings = []
         self.deposit_cost_total_ves = 0.0
         self.withdrawal_cost_total_ves = 0.0
+        self.withdrawal_cost_by_item_id = {}
         starting_lots = initial_inventory if initial_inventory is not None else self.initial_inventory
         inventory: list[TaxLot] = [
             TaxLot(
@@ -184,11 +203,7 @@ class FIFOCostMethod(CostMethod):
         results: list[TradeResult] = []
         last_valid_bcv = self.fallback_bcv_rate or 0.0
 
-        timeline = (
-            _build_unified_timeline(orders, wallet_movements)
-            if wallet_movements
-            else [(_normalize_utc_dt(getattr(o, "created_at", None)), 0, idx, "ORDER", o) for idx, o in enumerate(orders)]
-        )
+        timeline = _build_unified_timeline(orders, wallet_movements, asset_filter="USDT")
 
         for _, _, _, kind, item in timeline:
             if kind == "MOVEMENT":
@@ -196,10 +211,11 @@ class FIFOCostMethod(CostMethod):
                 amt = float(getattr(item, "amount", 0.0) or 0.0)
                 fee = max(0.0, float(getattr(item, "fee", 0.0) or 0.0))
                 if m_type == "DEPOSIT" and amt > 0.0:
-                    eff_rate = _lookup_movement_bcv_rate(item, bcv_rate_by_date, last_valid_bcv)
-                    if eff_rate > 0.0:
-                        last_valid_bcv = eff_rate
-                    else:
+                    eff_rate, _ = _lookup_movement_bcv_rate(item, bcv_rate_by_date, last_valid_bcv)
+                    official_r = _lookup_movement_official_bcv_rate(item, bcv_rate_by_date, last_valid_bcv)
+                    if official_r > 0.0:
+                        last_valid_bcv = official_r
+                    if eff_rate <= 0.0:
                         self.bcv_warnings.append(
                             f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
                         )
@@ -217,6 +233,7 @@ class FIFOCostMethod(CostMethod):
                     if out_qty > 0.0:
                         wdr_cost, missing = self._consume_fifo_lots(inventory, out_qty)
                         self.withdrawal_cost_total_ves += wdr_cost
+                        self.withdrawal_cost_by_item_id[id(item)] = wdr_cost
                         if missing > 1e-6:
                             self.inventory_warnings.append(
                                 f"Retiro/Pago {getattr(item, 'txid', '') or 'WALLET'}: excede inventario PEPS "
@@ -256,6 +273,7 @@ class FIFOCostMethod(CostMethod):
             elif order.trade_type == "SELL":
                 sell_amount = float(order.crypto_amount or 0.0)
                 matched_cost_fiat, remaining_sell = self._consume_fifo_lots(inventory, sell_amount)
+                rem_fee = 0.0
                 if fee_crypto > 0.0:
                     fee_matched_cost, rem_fee = self._consume_fifo_lots(inventory, fee_crypto)
                     uncovered_fee_fiat = raw_fee_fiat * (rem_fee / fee_crypto) if rem_fee > 1e-9 else 0.0
@@ -263,7 +281,8 @@ class FIFOCostMethod(CostMethod):
                 else:
                     fee_cost_fiat = raw_fee_fiat
 
-                shortfall = round(max(0.0, remaining_sell), 6) if remaining_sell > 1e-6 else 0.0
+                total_shortfall = max(0.0, remaining_sell) + (max(0.0, rem_fee) if rem_fee > 1e-6 else 0.0)
+                shortfall = round(total_shortfall, 6) if total_shortfall > 1e-6 else 0.0
                 if shortfall > 0.0:
                     self.inventory_warnings.append(
                         f"Orden {order.order_number}: inventario insuficiente en PEPS "
@@ -337,6 +356,7 @@ class WeightedAverageCostMethod(CostMethod):
         self.open_cost_total_ves: float = 0.0
         self.deposit_cost_total_ves: float = 0.0
         self.withdrawal_cost_total_ves: float = 0.0
+        self.withdrawal_cost_by_item_id: dict[int, float] = {}
 
     def process_orders(
         self,
@@ -355,11 +375,7 @@ class WeightedAverageCostMethod(CostMethod):
         results: list[TradeResult] = []
         last_valid_bcv = self.fallback_bcv_rate or 0.0
 
-        timeline = (
-            _build_unified_timeline(orders, wallet_movements)
-            if wallet_movements
-            else [(_normalize_utc_dt(getattr(o, "created_at", None)), 0, idx, "ORDER", o) for idx, o in enumerate(orders)]
-        )
+        timeline = _build_unified_timeline(orders, wallet_movements, asset_filter="USDT")
 
         for _, _, _, kind, item in timeline:
             if kind == "MOVEMENT":
@@ -367,10 +383,11 @@ class WeightedAverageCostMethod(CostMethod):
                 amt = float(getattr(item, "amount", 0.0) or 0.0)
                 fee = max(0.0, float(getattr(item, "fee", 0.0) or 0.0))
                 if m_type == "DEPOSIT" and amt > 0.0:
-                    eff_rate = _lookup_movement_bcv_rate(item, bcv_rate_by_date, last_valid_bcv)
-                    if eff_rate > 0.0:
-                        last_valid_bcv = eff_rate
-                    else:
+                    eff_rate, _ = _lookup_movement_bcv_rate(item, bcv_rate_by_date, last_valid_bcv)
+                    official_r = _lookup_movement_official_bcv_rate(item, bcv_rate_by_date, last_valid_bcv)
+                    if official_r > 0.0:
+                        last_valid_bcv = official_r
+                    if eff_rate <= 0.0:
                         self.bcv_warnings.append(
                             f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
                         )
@@ -414,19 +431,15 @@ class WeightedAverageCostMethod(CostMethod):
                     total_crypto += crypto_amount
                     total_cost_fiat += (fiat_amount + raw_fee_fiat)
             elif order.trade_type == "SELL":
-                shortfall = round(max(0.0, crypto_amount - total_crypto), 6) if crypto_amount > total_crypto + 1e-6 else 0.0
-                if shortfall > 0.0:
-                    self.inventory_warnings.append(
-                        f"Orden {order.order_number}: inventario insuficiente en Costo Promedio "
-                        f"(faltante de {shortfall:.4f} USDT sin lote previo)."
-                    )
                 avg_unit_cost = (total_cost_fiat / total_crypto) if total_crypto > 0 else 0.0
                 covered_qty = min(crypto_amount, total_crypto) if total_crypto > 0 else 0.0
                 matched_cost_fiat = avg_unit_cost * covered_qty
+                remaining_sell = max(0.0, crypto_amount - covered_qty)
 
                 total_crypto = max(0.0, total_crypto - covered_qty)
                 total_cost_fiat = max(0.0, total_cost_fiat - matched_cost_fiat)
 
+                rem_fee = 0.0
                 if fee_crypto > 0.0:
                     covered_fee = min(fee_crypto, total_crypto) if total_crypto > 0 else 0.0
                     fee_matched_cost = avg_unit_cost * covered_fee
@@ -437,6 +450,14 @@ class WeightedAverageCostMethod(CostMethod):
                     total_cost_fiat = max(0.0, total_cost_fiat - fee_matched_cost)
                 else:
                     fee_cost_fiat = raw_fee_fiat
+
+                total_shortfall = remaining_sell + (rem_fee if rem_fee > 1e-6 else 0.0)
+                shortfall = round(total_shortfall, 6) if total_shortfall > 1e-6 else 0.0
+                if shortfall > 0.0:
+                    self.inventory_warnings.append(
+                        f"Orden {order.order_number}: inventario insuficiente en Costo Promedio "
+                        f"(faltante de {shortfall:.4f} USDT sin lote previo)."
+                    )
 
                 revenue = fiat_amount
                 net_profit = revenue - matched_cost_fiat - fee_cost_fiat

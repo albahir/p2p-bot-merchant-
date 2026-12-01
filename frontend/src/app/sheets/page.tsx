@@ -41,6 +41,15 @@ export default function SheetsSyncPage() {
   const [user, setUser] = useState<User | null>(initialUser);
   const [syncMonth, setSyncMonth] = useState<number>(0);
   const [syncYear, setSyncYear] = useState<number>(() => new Date().getFullYear());
+  const currentYear = new Date().getFullYear();
+  const yearOptions = Array.from(
+    new Set([
+      ...Array.from({ length: 5 }, (_, idx) => currentYear - 2 + idx),
+      syncYear,
+    ])
+  )
+    .filter((y) => y >= 2020 && y <= 2100)
+    .sort((a, b) => a - b);
   const [syncCostMethod, setSyncCostMethod] = useState<"FIFO" | "AVG">("FIFO");
   const [config, setConfig] = useState<GoogleSheetsConfigResponse | null>(initialConfig);
   const [sheetInput, setSheetInput] = useState<string>(initialConfig?.google_sheet_id || initialUser?.google_sheet_id || "");
@@ -317,7 +326,7 @@ export default function SheetsSyncPage() {
                 onChange={(e) => setSyncYear(Number(e.target.value))}
                 className="bg-transparent text-primary font-bold focus:outline-hidden"
               >
-                {[2025, 2026, 2027].map((y) => (
+                {yearOptions.map((y) => (
                   <option key={y} value={y} className="bg-[#141920]">
                     {y}
                   </option>
