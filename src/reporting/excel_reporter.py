@@ -18,6 +18,7 @@ from src.reporting.islr_calculator import (
     SENIAT_WORKPAPER_DISCLAIMER,
     build_seniat_casillas,
     compute_islr_estimation,
+    compute_spe_biweekly_metrics,
     evaluate_seniat_thresholds,
     is_third_party_counterparty_mismatch,
 )
@@ -401,14 +402,31 @@ class ExcelReporter:
             )
         df_mayor = pd.DataFrame(mayor_rows)
 
+        completed_orders = [o for o in order_list if str(getattr(o, "order_status", "COMPLETED")) == "COMPLETED"]
+        usdt_orders = [
+            o for o in completed_orders if str(getattr(o, "asset", "USDT") or "USDT").upper() == "USDT"
+        ]
+
         # 3. Estado de Resultados Real (PEPS + Gastos Deducibles, nunca flujo 1.1.01)
         ingresos_ventas = round(sum(float(r.total_revenue_fiat) for r in results), 2)
         costo_ventas_peps = round(sum(float(r.acquisition_cost_fiat) for r in results), 2)
         utilidad_bruta = round(ingresos_ventas - costo_ventas_peps, 2)
         comisiones_binance = round(sum(float(r.fee_fiat) for r in results), 2)
-        if comisiones_binance == 0.0:
+        if comisiones_binance == 0.0 and not results:
+            # Si hubo ventas sin TaxResult precalculado o asientos 5.1.02 de ventas/manuales,
+            # evitar deducir nuevamente comisiones de BUY ya capitalizadas en TaxLot.
+            buy_order_nums = {
+                str(getattr(o, "order_number", "") or "")
+                for o in completed_orders
+                if str(getattr(o, "trade_type", "")).upper() == "BUY"
+            }
             comisiones_binance = round(
-                sum(float(e.debit) for e in journal_entries if e.account_code == "5.1.02"), 2
+                sum(
+                    float(e.debit)
+                    for e in journal_entries
+                    if e.account_code == "5.1.02" and str(getattr(e, "order_number", "") or "") not in buy_order_nums
+                ),
+                2,
             )
         comisiones_banco = round(
             sum(float(e.debit) for e in journal_entries if e.account_code == "5.2.01"), 2
@@ -435,12 +453,32 @@ class ExcelReporter:
         df_resultados = pd.DataFrame(estado_resultados_rows)
 
         # 4. Kardex Inventario USDT (Reglamento LISLR Art. 177)
-        completed_orders = [o for o in order_list if str(getattr(o, "order_status", "COMPLETED")) == "COMPLETED"]
-        compras_usdt = round(sum(float(o.crypto_amount) for o in completed_orders if o.trade_type == "BUY"), 4)
-        compras_ves = round(sum(float(o.fiat_amount) for o in completed_orders if o.trade_type == "BUY"), 2)
+        compras_usdt = round(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "BUY"), 4)
+        compras_ves = round(
+            sum(
+                float(o.fiat_amount)
+                if float(getattr(o, "fee_crypto", 0.0) or 0.0) > 0.0
+                else float(o.fiat_amount) + float(getattr(o, "fee_fiat", 0.0) or 0.0)
+                for o in usdt_orders
+                if o.trade_type == "BUY"
+            ),
+            2,
+        )
+        p2p_crypto_fees = round(
+            sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in usdt_orders),
+            4,
+        )
+        sell_crypto_fees_ves = round(
+            sum(
+                float(r.fee_fiat or 0.0)
+                for r in results
+                if getattr(r, "sell_fee_from_crypto", False)
+            ),
+            2,
+        )
         ventas_usdt = round(
-            sum(float(o.crypto_amount) for o in completed_orders if o.trade_type == "SELL")
-            if completed_orders
+            sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "SELL")
+            if usdt_orders
             else sum(float(r.crypto_amount) for r in results),
             4,
         )
@@ -471,11 +509,11 @@ class ExcelReporter:
         otros_egresos_ves = round(otros_egresos_usdt * ref_bcv, 2) if ref_bcv > 0 else 0.0
 
         inventario_final_usdt = round(
-            init_usdt_val + compras_usdt + otros_ingresos_usdt - ventas_usdt - otros_egresos_usdt,
+            init_usdt_val + compras_usdt + otros_ingresos_usdt - ventas_usdt - otros_egresos_usdt - p2p_crypto_fees,
             4,
         )
         inventario_final_ves = round(
-            max(0.0, init_usdt_cost + compras_ves + otros_ingresos_ves - costo_ventas_peps - otros_egresos_ves),
+            max(0.0, init_usdt_cost + compras_ves + otros_ingresos_ves - costo_ventas_peps - sell_crypto_fees_ves - otros_egresos_ves),
             2,
         )
 
@@ -494,6 +532,14 @@ class ExcelReporter:
         kardex_rows.append(
             {"Concepto": "(-) Ventas P2P USDT", "Cantidad (USDT)": ventas_usdt, "Valor Referencial (VES)": costo_ventas_peps}
         )
+        if p2p_crypto_fees > 0:
+            kardex_rows.append(
+                {
+                    "Concepto": "(-) Comisiones P2P Binance (USDT)",
+                    "Cantidad (USDT)": p2p_crypto_fees,
+                    "Valor Referencial (VES)": sell_crypto_fees_ves,
+                }
+            )
         if otros_egresos_usdt > 0:
             kardex_rows.append(
                 {
@@ -656,6 +702,8 @@ class ExcelReporter:
             final_inventory_ves=inventario_final_ves,
             exchange_fees_ves=comisiones_binance,
             bank_fees_ves=comisiones_banco,
+            net_wallet_transfers_ves=round(otros_ingresos_ves - otros_egresos_ves, 2),
+            sell_crypto_fees_ves=sell_crypto_fees_ves,
         )
         bank_rotated_ves = round(
             sum(float(e.debit) + float(e.credit) for e in journal_entries if str(e.account_code) == "1.1.01"),
@@ -669,6 +717,27 @@ class ExcelReporter:
             tcmv_rate_ves=eff_tcmv,
             tax_id=rif,
         )
+        spe_yr: int | None = None
+        spe_mo: int | None = None
+        if period and len(period) >= 7 and "-" in period:
+            try:
+                spe_yr, spe_mo = int(period[:4]), int(period[5:7])
+            except ValueError:
+                spe_yr, spe_mo = None, None
+        biweekly = compute_spe_biweekly_metrics(
+            orders=usdt_orders,
+            wallet_movements=wallet_movements,
+            year=spe_yr,
+            month=spe_mo,
+            bcv_rate=ref_bcv,
+            tax_id=rif,
+            net_profit_ves=enriquecimiento_neto,
+        )
+        ledger_6101 = round(
+            sum(float(e.debit) - float(e.credit) for e in journal_entries if str(e.account_code) == "6.1.01"),
+            2,
+        )
+        cogs_drift_ves = round(costo_ventas_peps - ledger_6101, 2) if ledger_6101 > 0.0 else 0.0
         contrapartes_unicas = len(
             {
                 str(o.counterparty_name).strip()
@@ -708,8 +777,23 @@ class ExcelReporter:
             {"Sección": "Semáforo SENIAT", "Casilla": "-", "Ítem": "LISLR", "Concepto / Campo SENIAT": "Umbral Declaración PN (>1.000 UT Neto o >1.500 UT Bruto)", "Monto / Valor": "OBLIGATORIA EN EL PERÍODO" if spe_status.islr_pn_mandatory else "Por debajo de umbral anual", "Nota Técnica": f"Límites: Bs. {spe_status.islr_pn_net_limit_ves:,.2f} neto / Bs. {spe_status.islr_pn_gross_limit_ves:,.2f} bruto"},
             {"Sección": "Semáforo SENIAT", "Casilla": "-", "Ítem": "SPE-INT", "Concepto / Campo SENIAT": "Umbral SPE Interior (50.000 TCMV mes / 600.000 TCMV año)", "Monto / Valor": spe_status.spe_interior_monthly_limit_ves, "Nota Técnica": f"Uso mensual real: {spe_status.spe_interior_monthly_pct:.2f}% ({'SUPERADO' if spe_status.spe_interior_exceeded else 'En rango'})"},
             {"Sección": "Semáforo SENIAT", "Casilla": "-", "Ítem": "SPE-CAP", "Concepto / Campo SENIAT": "Umbral SPE Región Capital (250.000 TCMV mes / 3.000.000 TCMV año)", "Monto / Valor": spe_status.spe_capital_monthly_limit_ves, "Nota Técnica": f"Uso mensual real: {spe_status.spe_capital_monthly_pct:.2f}% ({'SUPERADO' if spe_status.spe_capital_exceeded else 'En rango'})"},
+            {"Sección": "SPE Quincenal", "Casilla": "-", "Ítem": "ANT-Q1", "Concepto / Campo SENIAT": "Anticipo ISLR 1% 1ra Quincena (Días 1-15 VET)", "Monto / Valor": biweekly.q1_advance_1pct_ves, "Nota Técnica": f"Base ingreso bruto Q1: Bs. {biweekly.q1_gross_revenue_ves:,.2f} ({biweekly.q1_sell_orders_count} ventas) | {biweekly.spe_regime_warning}"},
+            {"Sección": "SPE Quincenal", "Casilla": "-", "Ítem": "ANT-Q2", "Concepto / Campo SENIAT": "Anticipo ISLR 1% 2da Quincena (Días 16-Fin VET)", "Monto / Valor": biweekly.q2_advance_1pct_ves, "Nota Técnica": f"Base ingreso bruto Q2: Bs. {biweekly.q2_gross_revenue_ves:,.2f} ({biweekly.q2_sell_orders_count} ventas)"},
+            {"Sección": "IGTF Decreto 4.972", "Casilla": "-", "Ítem": "IGTF-3%", "Concepto / Campo SENIAT": "Pagos a Terceros en Divisas/USDT (Billetera No-P2P)", "Monto / Valor": biweekly.igtf_3pct_estimated_ves, "Nota Técnica": f"Monto USDT terceros: {biweekly.igtf_taxable_usdt:,.4f} USDT | Banca VES: 0% IGTF"},
+            {"Sección": "Criterio Valuación", "Casilla": "-", "Ítem": "BCV/FIFO", "Concepto / Campo SENIAT": "Criterio Homologado de Gastos en Criptoactivos", "Monto / Valor": ref_bcv, "Nota Técnica": "Comisiones P2P venta: costo histórico lote FIFO/Prom. | Retiros red: BCV día VET"},
             {"Sección": "Defensa SUDEBAN", "Casilla": "-", "Ítem": "1.1.01", "Concepto / Campo SENIAT": "Volumen Bancario Rotado (Capital de Trabajo)", "Monto / Valor": bank_rotated_ves, "Nota Técnica": spe_status.bank_volume_distinction_note},
         ])
+        if abs(cogs_drift_ves) > 0.05:
+            exec_rows.append(
+                {
+                    "Sección": "Auditoría Libro Diario",
+                    "Casilla": "-",
+                    "Ítem": "6.1.01",
+                    "Concepto / Campo SENIAT": "Diferencia Costo Reporte vs Libro Diario Inmutable",
+                    "Monto / Valor": cogs_drift_ves,
+                    "Nota Técnica": f"Libro Diario 6.1.01 (Bs. {ledger_6101:,.2f}) vs {cost_method_label} (Bs. {costo_ventas_peps:,.2f}).",
+                }
+            )
         df_exec = pd.DataFrame(exec_rows)
 
         seniat_rows = [

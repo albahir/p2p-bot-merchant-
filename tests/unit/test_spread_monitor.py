@@ -24,9 +24,9 @@ def test_net_profit_calculation_with_hidden_bank_fees():
     assert calc.gross_buy_ves == 840000.0
     assert calc.gross_sell_ves == 855000.0
 
-    # Comisiones bancarias (0.3% en compra y venta)
+    # Comisión bancaria (0.3% en compra/egreso; 0% en recepción VES en Venezuela)
     assert calc.bank_fee_buy_ves == 840000.0 * 0.003
-    assert calc.bank_fee_sell_ves == 855000.0 * 0.003
+    assert calc.bank_fee_sell_ves == 0.0
 
     # Margen neto positivo tras descontar comisiones
     assert calc.net_profit_ves > 0

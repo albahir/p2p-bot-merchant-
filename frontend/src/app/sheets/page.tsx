@@ -18,11 +18,30 @@ import {
   syncSheetsNow,
 } from "@/lib/api";
 
+const SHEETS_MONTHS = [
+  { value: 0, label: "Auto (último mes activo)" },
+  { value: 1, label: "Enero" },
+  { value: 2, label: "Febrero" },
+  { value: 3, label: "Marzo" },
+  { value: 4, label: "Abril" },
+  { value: 5, label: "Mayo" },
+  { value: 6, label: "Junio" },
+  { value: 7, label: "Julio" },
+  { value: 8, label: "Agosto" },
+  { value: 9, label: "Septiembre" },
+  { value: 10, label: "Octubre" },
+  { value: 11, label: "Noviembre" },
+  { value: 12, label: "Diciembre" },
+];
+
 export default function SheetsSyncPage() {
   const initialUser = typeof window !== "undefined" ? getCurrentUser() : null;
   const initialConfig = typeof window !== "undefined" ? getCachedSheetsSettings() : null;
 
   const [user, setUser] = useState<User | null>(initialUser);
+  const [syncMonth, setSyncMonth] = useState<number>(0);
+  const [syncYear, setSyncYear] = useState<number>(() => new Date().getFullYear());
+  const [syncCostMethod, setSyncCostMethod] = useState<"FIFO" | "AVG">("FIFO");
   const [config, setConfig] = useState<GoogleSheetsConfigResponse | null>(initialConfig);
   const [sheetInput, setSheetInput] = useState<string>(initialConfig?.google_sheet_id || initialUser?.google_sheet_id || "");
   const [authMode, setAuthMode] = useState<"OAUTH2" | "SERVICE_ACCOUNT">(
@@ -217,7 +236,11 @@ export default function SheetsSyncPage() {
     setFeedback(null);
     setSyncing(true);
     try {
-      const res = await syncSheetsNow();
+      const payload =
+        syncMonth > 0
+          ? { year: syncYear, month: syncMonth, cost_method: syncCostMethod }
+          : { cost_method: syncCostMethod };
+      const res = await syncSheetsNow(payload);
       setLastSync(res);
       setFeedback({
         type: res.success ? "success" : "error",
@@ -273,7 +296,44 @@ export default function SheetsSyncPage() {
       badge={canSync ? "CONECTADO" : "SIN CONECTAR"}
       subtitle="Sincroniza órdenes y contabilidad con tu hoja de cálculo."
       actions={
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="flex items-center gap-1.5 bg-surface-container px-2 py-1 rounded-lg border border-[#1e2430] text-[11px] font-mono">
+            <select
+              aria-label="Mes a sincronizar en Sheets"
+              value={syncMonth}
+              onChange={(e) => setSyncMonth(Number(e.target.value))}
+              className="bg-transparent text-white focus:outline-hidden"
+            >
+              {SHEETS_MONTHS.map((m) => (
+                <option key={m.value} value={m.value} className="bg-[#141920]">
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            {syncMonth > 0 && (
+              <select
+                aria-label="Año a sincronizar en Sheets"
+                value={syncYear}
+                onChange={(e) => setSyncYear(Number(e.target.value))}
+                className="bg-transparent text-primary font-bold focus:outline-hidden"
+              >
+                {[2025, 2026, 2027].map((y) => (
+                  <option key={y} value={y} className="bg-[#141920]">
+                    {y}
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              aria-label="Método de valuación"
+              value={syncCostMethod}
+              onChange={(e) => setSyncCostMethod(e.target.value === "AVG" ? "AVG" : "FIFO")}
+              className="bg-transparent text-slate-300 focus:outline-hidden"
+            >
+              <option value="FIFO" className="bg-[#141920]">PEPS</option>
+              <option value="AVG" className="bg-[#141920]">Prom.</option>
+            </select>
+          </div>
           {config?.google_sheet_url && (
             <a
               href={config.google_sheet_url}
@@ -373,7 +433,7 @@ export default function SheetsSyncPage() {
                 : "Sin ejecutar"}
             </div>
             <div className="mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 truncate">
-              4 pestañas automáticas
+              {lastSync?.period ? `Período ${lastSync.period} · 8 pestañas VE` : "8 pestañas automáticas · Formato es_VE"}
             </div>
           </div>
         </section>
@@ -599,17 +659,21 @@ export default function SheetsSyncPage() {
 
           {/* Pestañas exportadas */}
           <section className="lg:col-span-5 p-5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-2">
-            <h2 className="text-sm font-bold text-white pb-1">Pestañas sincronizadas</h2>
+            <h2 className="text-sm font-bold text-white pb-1">Pestañas sincronizadas (es_VE · VET)</h2>
             <div className="divide-y divide-[#1e2430]">
               {[
-                { tab: "Detalle Fiscal", desc: "Órdenes cerradas, comisiones y ganancia neta." },
-                { tab: "Resumen Ejecutivo", desc: "Totales y margen consolidado." },
-                { tab: "Libro Diario", desc: "Asientos en partida doble (Debe y Haber)." },
-                { tab: "Libro Mayor", desc: "Saldos consolidados por cuenta." },
+                { tab: "Detalle Fiscal", desc: "Ventas liquidadas, costo PEPS/Prom., BCV y ganancia ISLR." },
+                { tab: "Resumen Ejecutivo", desc: "Totales del período, margen operativo y papel de trabajo SENIAT." },
+                { tab: "Detalle P2P", desc: "Todas las compras y ventas P2P completadas del período." },
+                { tab: "Kardex USDT", desc: "Saldo inicial, compras, ventas, Pay/retiros y comisiones Binance." },
+                { tab: "Depósitos y Retiros", desc: "Entradas/salidas Binance Pay y transferencias on-chain." },
+                { tab: "Conciliación Bancaria", desc: "Comprobantes, comisiones 5.2.01 y órdenes asociadas." },
+                { tab: "Libro Diario", desc: "Partida doble con filas totales =SUM(...) y texto exacto en IDs." },
+                { tab: "Libro Mayor", desc: "Saldos iniciales reales, Debe, Haber y totales del período." },
               ].map((item) => (
                 <div
                   key={item.tab}
-                  className="py-2.5 first:pt-1 last:pb-0"
+                  className="py-2 first:pt-1 last:pb-0"
                 >
                   <div className="text-xs font-mono font-bold text-tertiary">{item.tab}</div>
                   <div className="text-[11px] text-slate-400 mt-0.5">{item.desc}</div>

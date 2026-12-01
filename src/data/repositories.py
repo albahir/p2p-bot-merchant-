@@ -1,10 +1,41 @@
 """Repositorios de datos siguiendo el patrón Repository para acceso seguro y desacoplado."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any, cast
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
+
+
+def parse_vet_date_bounds(
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    """Convierte fechas ISO YYYY-MM-DD (Hora VET UTC-4) en tupla (start_utc, end_utc) naive UTC."""
+    vet_tz = timezone(timedelta(hours=-4))
+    start_dt: datetime | None = None
+    end_dt: datetime | None = None
+    if date_from and date_from.strip():
+        try:
+            d_from = date.fromisoformat(date_from.strip())
+            start_dt = (
+                datetime(d_from.year, d_from.month, d_from.day, 0, 0, 0, tzinfo=vet_tz)
+                .astimezone(UTC)
+                .replace(tzinfo=None)
+            )
+        except ValueError as err:
+            raise ValueError("Formato inválido para date_from (use YYYY-MM-DD).") from err
+    if date_to and date_to.strip():
+        try:
+            d_to = date.fromisoformat(date_to.strip())
+            end_dt = (
+                datetime(d_to.year, d_to.month, d_to.day, 23, 59, 59, 999999, tzinfo=vet_tz)
+                .astimezone(UTC)
+                .replace(tzinfo=None)
+            )
+        except ValueError as err:
+            raise ValueError("Formato inválido para date_to (use YYYY-MM-DD).") from err
+    return start_dt, end_dt
 
 from src.data.models import (
     BankVoucher,
@@ -68,10 +99,9 @@ class OrderRepository:
             query = query.filter(Order.created_at <= end_date)  # type: ignore[arg-type]
         return query.order_by(Order.created_at.asc()).all()
 
-    def list_paginated(
+    def _build_filtered_query(
         self,
-        skip: int = 0,
-        limit: int = 50,
+        *,
         trade_type: str | None = None,
         order_status: str | None = None,
         start_date: datetime | None = None,
@@ -81,8 +111,7 @@ class OrderRepository:
         payment_method: str | None = None,
         min_amount: float | None = None,
         max_amount: float | None = None,
-        sort_by: str = "date_desc",
-    ) -> tuple[int, list[Order]]:
+    ) -> Any:
         uid = user_id if user_id is not None else self.user_id
         query = _apply_user_scope(self.db, self.db.query(Order), Order, uid)
         if trade_type:
@@ -111,6 +140,70 @@ class OrderRepository:
                 | (Order.counterparty_name.ilike(s))
                 | (Order.payment_method.ilike(s))
             )
+        return query
+
+    def get_completed_aggregates(
+        self,
+        *,
+        trade_type: str | None = None,
+        order_status: str | None = None,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        search: str | None = None,
+        user_id: int | None = None,
+        payment_method: str | None = None,
+        min_amount: float | None = None,
+        max_amount: float | None = None,
+    ) -> tuple[int, float, float, float]:
+        """Calcula conteo, volumen USDT/VES y precio promedio sobre todo el filtro (sin paginar)."""
+        query = self._build_filtered_query(
+            trade_type=trade_type,
+            order_status=order_status,
+            start_date=start_date,
+            end_date=end_date,
+            search=search,
+            user_id=user_id,
+            payment_method=payment_method,
+            min_amount=min_amount,
+            max_amount=max_amount,
+        ).filter(Order.order_status == "COMPLETED")
+        row = query.with_entities(
+            func.count(Order.id),
+            func.coalesce(func.sum(Order.crypto_amount), 0.0),
+            func.coalesce(func.sum(Order.fiat_amount), 0.0),
+        ).first()
+        completed_count = int(row[0] or 0) if row else 0
+        volume_usdt = float(row[1] or 0.0) if row else 0.0
+        volume_ves = float(row[2] or 0.0) if row else 0.0
+        avg_unit_price = round(volume_ves / volume_usdt, 4) if volume_usdt > 0 else 0.0
+        return completed_count, round(volume_usdt, 4), round(volume_ves, 2), avg_unit_price
+
+    def list_paginated(
+        self,
+        skip: int = 0,
+        limit: int = 50,
+        trade_type: str | None = None,
+        order_status: str | None = None,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        search: str | None = None,
+        user_id: int | None = None,
+        payment_method: str | None = None,
+        min_amount: float | None = None,
+        max_amount: float | None = None,
+        sort_by: str = "date_desc",
+    ) -> tuple[int, list[Order]]:
+        query = self._build_filtered_query(
+            trade_type=trade_type,
+            order_status=order_status,
+            start_date=start_date,
+            end_date=end_date,
+            search=search,
+            user_id=user_id,
+            payment_method=payment_method,
+            min_amount=min_amount,
+            max_amount=max_amount,
+        )
         total = query.count()
         sort_map = {
             "date_desc": Order.created_at.desc(),
@@ -212,7 +305,9 @@ class WalletMovementRepository:
         user_id: int | None = None,
     ) -> list[WalletMovement]:
         uid = user_id if user_id is not None else self.user_id
-        query = self.db.query(WalletMovement).filter(WalletMovement.status == "COMPLETED")
+        query = self.db.query(WalletMovement).filter(
+            WalletMovement.status.in_(["COMPLETED", "SUCCESS"])
+        )
         query = _apply_user_scope(self.db, query, WalletMovement, uid)
         if start_date:
             query = query.filter(WalletMovement.timestamp >= start_date)  # type: ignore[arg-type]

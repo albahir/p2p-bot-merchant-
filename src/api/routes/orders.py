@@ -15,7 +15,7 @@ from src.api.schemas.orders import (
 )
 from src.core.binance_history_syncer import BinanceHistorySyncer
 from src.data.models import User
-from src.data.repositories import OrderRepository
+from src.data.repositories import OrderRepository, parse_vet_date_bounds
 from src.security.file_guards import MAX_ORDERS_UPLOAD_BYTES, read_upload_bounded
 
 router = APIRouter(prefix="/api/orders", tags=["Órdenes P2P"])
@@ -42,32 +42,13 @@ def list_orders(
     search: Annotated[str | None, Query(description="Búsqueda por número de orden, contraparte o banco")] = None,
 ) -> OrderListResponse:
     """Retorna el listado paginado y filtrado de órdenes registradas por el operador autenticado."""
-    from datetime import UTC, datetime, timedelta, timezone
-    from datetime import date as date_cls
-
-    vet_tz = timezone(timedelta(hours=-4))
-    start_dt: datetime | None = None
-    end_dt: datetime | None = None
-
-    if date_from and date_from.strip():
-        try:
-            d_from = date_cls.fromisoformat(date_from.strip())
-            start_dt = datetime(d_from.year, d_from.month, d_from.day, 0, 0, 0, tzinfo=vet_tz).astimezone(UTC).replace(tzinfo=None)
-        except ValueError as err:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Formato inválido para date_from (use YYYY-MM-DD).",
-            ) from err
-
-    if date_to and date_to.strip():
-        try:
-            d_to = date_cls.fromisoformat(date_to.strip())
-            end_dt = datetime(d_to.year, d_to.month, d_to.day, 23, 59, 59, 999999, tzinfo=vet_tz).astimezone(UTC).replace(tzinfo=None)
-        except ValueError as err:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Formato inválido para date_to (use YYYY-MM-DD).",
-            ) from err
+    try:
+        start_dt, end_dt = parse_vet_date_bounds(date_from, date_to)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(err),
+        ) from err
 
     uid = int(current_user.id) if current_user and current_user.id is not None else None
     repo = OrderRepository(db, user_id=uid)
@@ -86,11 +67,26 @@ def list_orders(
         max_amount=max_amount,
         sort_by=sort_by,
     )
+    comp_count, vol_usdt, vol_ves, avg_px = repo.get_completed_aggregates(
+        trade_type=trade_type,
+        order_status=order_status,
+        start_date=start_dt,
+        end_date=end_dt,
+        search=search,
+        user_id=uid,
+        payment_method=payment_method,
+        min_amount=min_amount,
+        max_amount=max_amount,
+    )
 
     return OrderListResponse(
         total=total,
         page=page,
         page_size=page_size,
+        filtered_completed_count=comp_count,
+        filtered_volume_usdt=vol_usdt,
+        filtered_volume_ves=vol_ves,
+        filtered_avg_unit_price=avg_px,
         items=[OrderItemResponse.model_validate(o) for o in items],
     )
 

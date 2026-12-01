@@ -60,11 +60,19 @@ class UpdateGoogleSheetsConfigRequest(BaseModel):
     google_auth_type: Literal["SERVICE_ACCOUNT", "OAUTH2"] = "SERVICE_ACCOUNT"
 
 
+class GoogleSheetsSyncRequest(BaseModel):
+    """Solicitud opcional para acotar la sincronización de Google Sheets a un período VET específico."""
+    year: int | None = Field(default=None, ge=2020, le=2100)
+    month: int | None = Field(default=None, ge=1, le=12)
+    cost_method: str = Field(default="FIFO")
+
+
 class GoogleSheetsSyncResponse(BaseModel):
     """Resultado de sincronización manual hacia Google Sheets."""
     success: bool
     google_sheet_id: str | None = None
     google_sheet_url: str | None = None
+    period: str | None = None
     rows_exported: int = 0
     journal_entries_exported: int = 0
     service_account_email: str | None = None

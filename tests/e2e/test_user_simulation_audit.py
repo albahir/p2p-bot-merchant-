@@ -536,7 +536,7 @@ def test_accounting_ocr_hash_chain_multi_bank_and_close_month_persistence(sim_en
     )
     assert j_res.status_code == 200
     entries_db = db.query(JournalEntry).order_by(JournalEntry.id.asc()).all()
-    assert len(entries_db) == 5  # 3 líneas compra + 2 líneas venta
+    assert len(entries_db) == 7  # Compra (3 líneas: 1.1.05, 5.2.01, 1.1.01) + Venta (4 líneas: 1.1.01, 4.1.01, 6.1.01, 1.1.05)
     assert sum(float(e.debit) for e in entries_db) == pytest.approx(sum(float(e.credit) for e in entries_db), abs=0.01)
     assert entries_db[0].prev_hash == "0" * 64
     for idx in range(1, len(entries_db)):

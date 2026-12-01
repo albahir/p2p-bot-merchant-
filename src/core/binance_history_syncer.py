@@ -497,6 +497,13 @@ class BinanceHistorySyncer:
                         if float(existing.bcv_rate or 0.0) <= 0.0 and float(order_entity.bcv_rate or 0.0) > 0.0:
                             existing.bcv_rate = order_entity.bcv_rate  # type: ignore[assignment]
                             changed = True
+                        if (
+                            abs(float(existing.fee_crypto or 0.0) - float(order_entity.fee_crypto or 0.0)) > 1e-8
+                            or abs(float(existing.fee_fiat or 0.0) - float(order_entity.fee_fiat or 0.0)) > 0.01
+                        ):
+                            existing.fee_crypto = order_entity.fee_crypto  # type: ignore[assignment]
+                            existing.fee_fiat = order_entity.fee_fiat  # type: ignore[assignment]
+                            changed = True
                         if changed:
                             updated_count += 1
                         else:
@@ -707,7 +714,14 @@ class BinanceHistorySyncer:
                     _get_val(row, "comisión cripto", "comision cripto", "commission", "fee"),
                     0.0,
                 )
-                fee_crypto = round(maker_fee + taker_fee, 8) if (maker_fee > 0.0 or taker_fee > 0.0) else round(generic_fee, 8)
+                raw_role = _get_val(row, "advertisementrole", "rol", "role", "tu rol", "your role")
+                role_str = "" if (raw_role is None or pd.isna(raw_role)) else str(raw_role).strip().upper()
+                if "MAKER" in role_str or "CREADOR" in role_str:
+                    fee_crypto = round(maker_fee if maker_fee > 0.0 else generic_fee, 8)
+                elif "TAKER" in role_str or "TOMADOR" in role_str:
+                    fee_crypto = round(max(0.0, taker_fee), 8)
+                else:
+                    fee_crypto = round(maker_fee + taker_fee, 8) if (maker_fee > 0.0 or taker_fee > 0.0) else round(generic_fee, 8)
                 fee_fiat = round(fee_crypto * unit_price, 2) if fee_crypto > 0.0 else 0.0
 
                 raw_cp = _get_val(row, "counterparty", "contraparte", "counterpart", "usuario")
@@ -777,6 +791,16 @@ class BinanceHistorySyncer:
                         changed = True
                     if not existing.payment_method and order_entity.payment_method:
                         existing.payment_method = order_entity.payment_method  # type: ignore[assignment]
+                        changed = True
+                    if float(existing.bcv_rate or 0.0) <= 0.0 and float(order_entity.bcv_rate or 0.0) > 0.0:
+                        existing.bcv_rate = order_entity.bcv_rate  # type: ignore[assignment]
+                        changed = True
+                    if (
+                        abs(float(existing.fee_crypto or 0.0) - float(order_entity.fee_crypto or 0.0)) > 1e-8
+                        or abs(float(existing.fee_fiat or 0.0) - float(order_entity.fee_fiat or 0.0)) > 0.01
+                    ):
+                        existing.fee_crypto = order_entity.fee_crypto  # type: ignore[assignment]
+                        existing.fee_fiat = order_entity.fee_fiat  # type: ignore[assignment]
                         changed = True
                     if changed:
                         updated_count += 1

@@ -65,7 +65,7 @@ class MockBinanceP2PClient:
                 "orderStatus": "COMPLETED",
                 "createTime": now_ms - (3 * day_ms),
                 "advertisementRole": "MAKER",
-                "commission": "3.65",  # 0.1% comisión maker en VES
+                "commission": "0.10000000",  # 0.1% comisión maker en USDT (0.10 * 36.50 = 3.65 VES)
                 "takerCommission": "0.00",
                 "counterPartNickName": "Vendedor_Seguro_01"
             },
@@ -83,7 +83,7 @@ class MockBinanceP2PClient:
                 "orderStatus": "COMPLETED",
                 "createTime": now_ms - (2 * day_ms),
                 "advertisementRole": "MAKER",
-                "commission": "5.49",  # 0.1% comisión
+                "commission": "0.15000000",  # 0.1% comisión en USDT (0.15 * 36.60 = 5.49 VES)
                 "takerCommission": "0.00",
                 "counterPartNickName": "P2P_Trader_Vzla"
             },
@@ -119,7 +119,7 @@ class MockBinanceP2PClient:
                 "orderStatus": "COMPLETED",
                 "createTime": now_ms - (18 * 3600 * 1000),
                 "advertisementRole": "MAKER",
-                "commission": "4.54",  # 0.1% comisión
+                "commission": "0.12000000",  # 0.1% comisión en USDT (0.12 * 37.80 = 4.54 VES)
                 "takerCommission": "0.00",
                 "counterPartNickName": "Comprador_PagoMovil"
             },
@@ -137,7 +137,7 @@ class MockBinanceP2PClient:
                 "orderStatus": "COMPLETED",
                 "createTime": now_ms - (6 * 3600 * 1000),
                 "advertisementRole": "MAKER",
-                "commission": "4.94",  # 0.1% comisión
+                "commission": "0.13000000",  # 0.1% comisión en USDT (0.13 * 38.00 = 4.94 VES)
                 "takerCommission": "0.00",
                 "counterPartNickName": "Inversor_Caracas"
             }
@@ -157,6 +157,7 @@ class MockBinanceP2PClient:
     ) -> dict[str, Any]:
         """Permite a tests y simulaciones agregar operaciones en tiempo de ejecución."""
         total_price = round(amount * unit_price, 2)
+        fee_crypto = round(fee_fiat / unit_price, 8) if unit_price > 0 else fee_fiat
         order = {
             "orderNumber": order_number,
             "advNo": f"ADV_SIM_{order_number}",
@@ -170,7 +171,7 @@ class MockBinanceP2PClient:
             "orderStatus": status.upper(),
             "createTime": int(time.time() * 1000),
             "advertisementRole": "MAKER",
-            "commission": f"{fee_fiat:.2f}",
+            "commission": f"{fee_crypto:.8f}",
             "takerCommission": "0.00",
             "counterPartNickName": counterpart
         }

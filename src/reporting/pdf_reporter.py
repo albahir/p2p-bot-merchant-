@@ -238,12 +238,28 @@ class PDFReporter:
         # =====================================================================
         # SECCION 1: ESTADO DE RESULTADOS FISCAL (BASE ISLR PEPS)
         # =====================================================================
+        completed_orders = [o for o in order_list if str(getattr(o, "order_status", "COMPLETED")) == "COMPLETED"]
+        usdt_orders = [
+            o for o in completed_orders if str(getattr(o, "asset", "USDT") or "USDT").upper() == "USDT"
+        ]
         ingresos = round(sum(float(r.total_revenue_fiat) for r in results), 2)
         costo_peps = round(sum(float(r.acquisition_cost_fiat) for r in results), 2)
         utilidad_bruta = round(ingresos - costo_peps, 2)
         comisiones_bin = round(sum(float(r.fee_fiat) for r in results), 2)
-        if comisiones_bin == 0.0:
-            comisiones_bin = round(sum(float(e.debit) for e in journal_entries if e.account_code == "5.1.02"), 2)
+        if comisiones_bin == 0.0 and not results:
+            buy_order_nums = {
+                str(getattr(o, "order_number", "") or "")
+                for o in completed_orders
+                if str(getattr(o, "trade_type", "")).upper() == "BUY"
+            }
+            comisiones_bin = round(
+                sum(
+                    float(e.debit)
+                    for e in journal_entries
+                    if e.account_code == "5.1.02" and str(getattr(e, "order_number", "") or "") not in buy_order_nums
+                ),
+                2,
+            )
         comisiones_bco = round(sum(float(e.debit) for e in journal_entries if e.account_code == "5.2.01"), 2)
         neto_islr = round(utilidad_bruta - comisiones_bin - comisiones_bco, 2)
 
@@ -290,13 +306,52 @@ class PDFReporter:
             "0.35 0.40 0.48",
         )
         y -= 10.0
-        comp_orders = [o for o in order_list if str(getattr(o, "order_status", "COMPLETED")) == "COMPLETED"]
-        compras_bs_tmp = round(sum(float(o.fiat_amount) for o in comp_orders if o.trade_type == "BUY"), 2)
+        compras_bs_tmp = round(
+            sum(
+                float(o.fiat_amount)
+                if float(getattr(o, "fee_crypto", 0.0) or 0.0) > 0.0
+                else float(o.fiat_amount) + float(getattr(o, "fee_fiat", 0.0) or 0.0)
+                for o in usdt_orders
+                if o.trade_type == "BUY"
+            ),
+            2,
+        )
+        sell_crypto_fees_ves_tmp = round(
+            sum(
+                float(r.fee_fiat or 0.0)
+                for r in results
+                if getattr(r, "sell_fee_from_crypto", False)
+            ),
+            2,
+        )
         init_usdt_tmp = round(float(initial_usdt or 0.0), 4)
         init_cost_tmp = round(float(initial_usdt_cost_ves or 0.0), 2)
         if init_cost_tmp <= 0.0 and init_usdt_tmp > 0.0 and ref_bcv > 0.0:
             init_cost_tmp = round(init_usdt_tmp * ref_bcv, 2)
-        fin_inv_tmp = round(max(0.0, init_cost_tmp + compras_bs_tmp - costo_peps), 2)
+        wm_usdt_tmp = [
+            m
+            for m in (wallet_movements or [])
+            if str(getattr(m, "asset", "") or "").upper() == "USDT"
+            and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+        ]
+        otros_ing_usdt_tmp = round(
+            sum(float(m.amount or 0.0) for m in wm_usdt_tmp if str(m.movement_type or "").upper() == "DEPOSIT"),
+            4,
+        )
+        otros_egr_usdt_tmp = round(
+            sum(
+                float(m.amount or 0.0) + float(m.fee or 0.0)
+                for m in wm_usdt_tmp
+                if str(m.movement_type or "").upper() == "WITHDRAWAL"
+            ),
+            4,
+        )
+        otros_ing_ves_tmp = round(otros_ing_usdt_tmp * ref_bcv, 2) if ref_bcv > 0 else 0.0
+        otros_egr_ves_tmp = round(otros_egr_usdt_tmp * ref_bcv, 2) if ref_bcv > 0 else 0.0
+        fin_inv_tmp = round(
+            max(0.0, init_cost_tmp + compras_bs_tmp + otros_ing_ves_tmp - costo_peps - sell_crypto_fees_ves_tmp - otros_egr_ves_tmp),
+            2,
+        )
         casillas = build_seniat_casillas(
             islr=islr_est,
             initial_inventory_ves=init_cost_tmp,
@@ -304,6 +359,8 @@ class PDFReporter:
             final_inventory_ves=fin_inv_tmp,
             exchange_fees_ves=comisiones_bin,
             bank_fees_ves=comisiones_bco,
+            net_wallet_transfers_ves=round(otros_ing_ves_tmp - otros_egr_ves_tmp, 2),
+            sell_crypto_fees_ves=sell_crypto_fees_ves_tmp,
         )
         draw_table_header([
             ("ITEM", left_x + 6, "left"),
@@ -328,46 +385,27 @@ class PDFReporter:
         # =====================================================================
         # SECCION 2: ESTADO DE SITUACION FINANCIERA (BALANCE GENERAL BA VEN-NIF 12)
         # =====================================================================
-        completed_orders = [o for o in order_list if str(getattr(o, "order_status", "COMPLETED")) == "COMPLETED"]
-        compras_usdt = round(sum(float(o.crypto_amount) for o in completed_orders if o.trade_type == "BUY"), 4)
-        compras_ves = round(sum(float(o.fiat_amount) for o in completed_orders if o.trade_type == "BUY"), 2)
+        compras_usdt = round(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "BUY"), 4)
+        compras_ves = compras_bs_tmp
+        p2p_crypto_fees = round(sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in usdt_orders), 4)
         ventas_usdt = round(
-            sum(float(o.crypto_amount) for o in completed_orders if o.trade_type == "SELL")
-            if completed_orders
+            sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "SELL")
+            if usdt_orders
             else sum(float(r.crypto_amount) for r in results),
             4,
         )
-        init_usdt_val = round(float(initial_usdt or 0.0), 4)
-        init_usdt_cost = round(float(initial_usdt_cost_ves or 0.0), 2)
-        if init_usdt_cost <= 0.0 and init_usdt_val > 0.0 and ref_bcv > 0.0:
-            init_usdt_cost = round(init_usdt_val * ref_bcv, 2)
+        init_usdt_val = init_usdt_tmp
+        init_usdt_cost = init_cost_tmp
+        otros_ing_usdt = otros_ing_usdt_tmp
+        otros_egr_usdt = otros_egr_usdt_tmp
+        otros_ing_ves = otros_ing_ves_tmp
+        otros_egr_ves = otros_egr_ves_tmp
 
-        wm_usdt = [
-            m
-            for m in (wallet_movements or [])
-            if str(getattr(m, "asset", "") or "").upper() == "USDT"
-            and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
-        ]
-        otros_ing_usdt = round(
-            sum(float(m.amount or 0.0) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"),
+        inv_final_usdt = round(
+            init_usdt_val + compras_usdt + otros_ing_usdt - ventas_usdt - otros_egr_usdt - p2p_crypto_fees,
             4,
         )
-        otros_egr_usdt = round(
-            sum(
-                float(m.amount or 0.0) + float(m.fee or 0.0)
-                for m in wm_usdt
-                if str(m.movement_type or "").upper() == "WITHDRAWAL"
-            ),
-            4,
-        )
-        otros_ing_ves = round(otros_ing_usdt * ref_bcv, 2) if ref_bcv > 0 else 0.0
-        otros_egr_ves = round(otros_egr_usdt * ref_bcv, 2) if ref_bcv > 0 else 0.0
-
-        inv_final_usdt = round(init_usdt_val + compras_usdt + otros_ing_usdt - ventas_usdt - otros_egr_usdt, 4)
-        inv_final_ves = round(
-            max(0.0, init_usdt_cost + compras_ves + otros_ing_ves - costo_peps - otros_egr_ves),
-            2,
-        )
+        inv_final_ves = fin_inv_tmp
 
         banco_ledger = next((s for s in ledger_summaries if str(s.account_code) == "1.1.01"), None)
         banco_teorico = (
@@ -434,6 +472,10 @@ class PDFReporter:
         kx_rows.append(
             ("(-) Ventas P2P Completadas (Costo PEPS)", f"{ventas_usdt:,.4f} USDT", f"Bs. {costo_peps:,.2f}", False, False)
         )
+        if p2p_crypto_fees > 0:
+            kx_rows.append(
+                ("(-) Comisiones P2P Binance (USDT)", f"{p2p_crypto_fees:,.4f} USDT", f"Bs. {sell_crypto_fees_ves_tmp:,.2f}", False, False)
+            )
         if otros_egr_usdt > 0:
             kx_rows.append(
                 ("(-) Salidas Binance Pay / Retiros USDT", f"{otros_egr_usdt:,.4f} USDT", f"Bs. {otros_egr_ves:,.2f}", False, False)

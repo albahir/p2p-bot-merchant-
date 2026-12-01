@@ -43,6 +43,7 @@ import {
   saveUserBanksSettings,
   syncBinancePayMovements,
   syncOrders,
+  syncSheetsNow,
   uploadVoucherFile,
 } from "@/lib/api";
 
@@ -142,6 +143,7 @@ export default function AccountingPage() {
   const [cutoffStartDate, setCutoffStartDate] = useState<string>("");
   const [syncingPeriodOrders, setSyncingPeriodOrders] = useState<boolean>(false);
   const [syncingBinancePay, setSyncingBinancePay] = useState<boolean>(false);
+  const [syncingSheets, setSyncingSheets] = useState<boolean>(false);
   const [walletMovements, setWalletMovements] = useState<WalletMovementItem[]>([]);
   const [showWalletModal, setShowWalletModal] = useState<boolean>(false);
   const [savingWallet, setSavingWallet] = useState<boolean>(false);
@@ -153,6 +155,9 @@ export default function AccountingPage() {
   const [wmFee, setWmFee] = useState<number>(0);
   const [wmCounterparty, setWmCounterparty] = useState<string>("");
   const [wmNote, setWmNote] = useState<string>("");
+  const [wmTransferScope, setWmTransferScope] = useState<
+    "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT"
+  >("SELF_TRANSFER");
   const [wmDateVet, setWmDateVet] = useState<string>(() => {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
@@ -217,7 +222,7 @@ export default function AccountingPage() {
   const [manualFeeVes, setManualFeeVes] = useState<string>("");
 
   const [feedback, setFeedback] = useState<{
-    type: "success" | "error";
+    type: "success" | "warning" | "error";
     text: string;
   } | null>(null);
 
@@ -415,7 +420,7 @@ export default function AccountingPage() {
     try {
       const res = await syncBinancePayMovements(year, month);
       setFeedback({
-        type: "success",
+        type: res.warnings && res.warnings.length > 0 ? "warning" : "success",
         text: res.message,
       });
       await loadAccountingData();
@@ -450,12 +455,14 @@ export default function AccountingPage() {
         counterparty: wmCounterparty.trim() || undefined,
         note: wmNote.trim() || undefined,
         date_vet: wmDateVet || undefined,
+        transfer_scope: wmTransferScope,
       });
       setShowWalletModal(false);
       setWmAmount(0);
       setWmFee(0);
       setWmCounterparty("");
       setWmNote("");
+      setWmTransferScope("SELF_TRANSFER");
       setFeedback({
         type: "success",
         text: `Movimiento USDT (${wmType === "DEPOSIT" ? "Entrada" : "Salida"} · ${wmAmount.toFixed(
@@ -823,6 +830,10 @@ export default function AccountingPage() {
       : 0;
   const discreetAlerts: string[] = [
     ...(fiscalSummary?.inventory_warnings || []),
+    ...(fiscalSummary?.ledger_drift_warning ? [fiscalSummary.ledger_drift_warning] : []),
+    ...(fiscalSummary?.spe_advance_exceeds_margin && fiscalSummary?.spe_regime_warning
+      ? [fiscalSummary.spe_regime_warning]
+      : []),
     ...(speInteriorPct >= 75
       ? [
           `Ingreso real en ${speInteriorPct.toFixed(1)}% del límite mensual SPE Interior (SNAT/2026/00099). Recuerda distinguir el capital rotado en bancos.`,
@@ -839,22 +850,39 @@ export default function AccountingPage() {
       ? cutoffStartDate
       : minCutoffDate;
 
-  // Subcajas dinámicas por cada banco registrado del usuario con su saldo inicial + entradas - salidas
-  const bankBoxes: BankBreakdownItem[] = userBanks.map((bName) => {
-    const matched = (liveBalance?.bank_breakdown || []).find((item) =>
-      bankMatchesProfile(item.bank_name, [bName])
-    );
-    const initVal = Number(bankInitialMap[bName]) || 0;
-    const inflows = matched?.inflows_ves ?? 0;
-    const outflows = matched?.outflows_ves ?? 0;
-    return {
-      bank_name: bName,
-      initial_ves: initVal,
-      inflows_ves: inflows,
-      outflows_ves: outflows,
-      theoretical_ves: initVal + inflows - outflows,
-    };
-  });
+  // Subcajas dinámicas por cada banco del usuario + bancos con movimientos no asignados todavía
+  const bankBoxes: BankBreakdownItem[] = [
+    ...userBanks.map((bName) => {
+      const matched = (liveBalance?.bank_breakdown || []).find((item) =>
+        bankMatchesProfile(item.bank_name, [bName])
+      );
+      const initVal = Number(bankInitialMap[bName]) || 0;
+      const inflows = matched?.inflows_ves ?? 0;
+      const outflows = matched?.outflows_ves ?? 0;
+      return {
+        bank_name: bName,
+        initial_ves: initVal,
+        inflows_ves: inflows,
+        outflows_ves: outflows,
+        theoretical_ves: initVal + inflows - outflows,
+      };
+    }),
+    ...(liveBalance?.bank_breakdown || []).filter((item) => {
+      if (bankMatchesProfile(item.bank_name, userBanks)) return false;
+      if (userBanks.length > 0 && item.bank_name === "Banco Principal") {
+        return (
+          Math.abs(item.inflows_ves) > 0.01 ||
+          Math.abs(item.outflows_ves) > 0.01
+        );
+      }
+      return (
+        Math.abs(item.initial_ves) > 0.01 ||
+        Math.abs(item.inflows_ves) > 0.01 ||
+        Math.abs(item.outflows_ves) > 0.01 ||
+        Math.abs(item.theoretical_ves) > 0.01
+      );
+    }),
+  ];
 
   return (
     <AppShell
@@ -891,7 +919,7 @@ export default function AccountingPage() {
             </select>
           </div>
 
-          <div className="grid grid-cols-3 sm:flex items-center gap-2 w-full sm:w-auto">
+          <div className="grid grid-cols-2 sm:flex items-center gap-2 w-full sm:w-auto">
             <button
               type="button"
               onClick={async () => {
@@ -932,6 +960,39 @@ export default function AccountingPage() {
 
             <button
               type="button"
+              disabled={syncingSheets}
+              onClick={async () => {
+                setSyncingSheets(true);
+                try {
+                  const res = await syncSheetsNow({
+                    year,
+                    month,
+                    cost_method: costMethod,
+                  });
+                  setFeedback({
+                    type: res.success ? "success" : "error",
+                    text: res.message,
+                  });
+                } catch (err: any) {
+                  setFeedback({
+                    type: "error",
+                    text: err.message || "Error al sincronizar el período con Google Sheets.",
+                  });
+                } finally {
+                  setSyncingSheets(false);
+                }
+              }}
+              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-tertiary/60 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
+              title="Sincronizar este período contable con formato Venezuela (es_VE) a tu hoja vinculada"
+            >
+              <span className={`material-symbols-outlined text-[15px] text-emerald-400 ${syncingSheets ? "animate-spin" : ""}`}>
+                cloud_upload
+              </span>
+              <span>{syncingSheets ? "Sheets..." : "Sheets"}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 const initActualBanks: Record<string, number> = {};
                 for (const b of bankBoxes) {
@@ -968,12 +1029,18 @@ export default function AccountingPage() {
             className={`p-3.5 rounded-xl border flex items-center justify-between gap-3 text-xs ${
               feedback.type === "success"
                 ? "bg-tertiary/10 border-tertiary/30 text-emerald-200"
-                : "bg-error/10 border-error/30 text-red-200"
+                : feedback.type === "warning"
+                  ? "bg-amber-500/10 border-amber-500/30 text-amber-200"
+                  : "bg-error/10 border-error/30 text-red-200"
             }`}
           >
             <div className="flex items-center gap-2">
               <span className="material-symbols-outlined text-[18px]">
-                {feedback.type === "success" ? "task_alt" : "error"}
+                {feedback.type === "success"
+                  ? "task_alt"
+                  : feedback.type === "warning"
+                    ? "warning"
+                    : "error"}
               </span>
               <span>{feedback.text}</span>
             </div>
@@ -1334,19 +1401,19 @@ export default function AccountingPage() {
                     setShowWalletModal(true);
                   }}
                   className="px-2 py-1.5 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-200 font-medium flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
-                  title="Registrar entrada o salida USDT (Binance Pay, Binance ID, TRC20, BSC)"
+                  title="Registro manual excepcional si una entrada/salida Binance Pay o retiro no aparece tras sincronizar"
                 >
                   <span className="material-symbols-outlined text-[13px] text-slate-400">
                     add_circle
                   </span>
-                  <span>+ Pay / Salida</span>
+                  <span>+ Manual Pay</span>
                 </button>
                 <button
                   type="button"
                   disabled={syncingBinancePay || periodClosed}
                   onClick={handleSyncBinancePay}
                   className="px-2 py-1.5 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-200 font-medium flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
-                  title="Sincronizar Binance Pay, depósitos y retiros de Binance (solo lectura)"
+                  title="Sincronizar automáticamente entradas y salidas de Binance Pay, depósitos y retiros cripto USDT (solo lectura)"
                 >
                   <span
                     className={`material-symbols-outlined text-[13px] text-slate-400 ${
@@ -1356,7 +1423,7 @@ export default function AccountingPage() {
                     sync
                   </span>
                   <span className="truncate">
-                    {syncingBinancePay ? "Sincronizando..." : "Pay / Retiros"}
+                    {syncingBinancePay ? "Sincronizando..." : "Sync Pay / Retiros"}
                   </span>
                 </button>
               </div>
@@ -1943,6 +2010,30 @@ export default function AccountingPage() {
                     {speInteriorLim > 0 ? `${speInteriorPct.toFixed(1)}% límite mes` : "Ordinario"}
                   </div>
                 </div>
+                <div className="col-span-2 sm:col-span-5 pt-2 mt-1 border-t border-[#1e2430]/80 flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                  <span className="text-slate-400">
+                    {detectedFormCode === "DPJ-99026"
+                      ? "Anticipo 1% SPE (PJ DPJ-99026 · ventas P2P VET): "
+                      : "Referencial 1% SPE (PN DPN-99025 tributa anual): "}
+                    <strong className="text-slate-200">
+                      Q1 (1-15): Bs. {(fiscalSummary.q1_advance_1pct_ves ?? 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>{" "}
+                    ·{" "}
+                    <strong className="text-slate-200">
+                      Q2 (16-fin): Bs. {(fiscalSummary.q2_advance_1pct_ves ?? 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>
+                    {fiscalSummary.spe_advance_exceeds_margin ? (
+                      <span className="ml-1.5 text-amber-300">(Supera margen neto)</span>
+                    ) : null}
+                  </span>
+                  <span className="text-amber-300/90">
+                    IGTF 3% Terceros:{" "}
+                    <strong>
+                      Bs. {(fiscalSummary.igtf_3pct_estimated_ves ?? 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                    </strong>{" "}
+                    ({(fiscalSummary.igtf_taxable_usdt ?? 0).toFixed(2)} USDT)
+                  </span>
+                </div>
               </div>
             )}
           </div>
@@ -1952,40 +2043,49 @@ export default function AccountingPage() {
             aria-hidden={activeTab !== "WALLET"}
             className={`spa-tab-panel ${activeTab === "WALLET" ? "" : "inactive"}`}
           >
-            {walletMovements.length > 0 && (
-              <div className="px-4 py-2.5 border-b border-[#1e2430] bg-surface-container/50 flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums">
-                <span className="text-tertiary">
-                  Entradas Pay / Depósitos:{" "}
-                  <strong>
-                    +
-                    {walletMovements
-                      .filter((m) => m.movement_type === "DEPOSIT")
-                      .reduce((acc, m) => acc + Number(m.amount || 0), 0)
-                      .toFixed(2)}{" "}
-                    USDT
-                  </strong>
-                </span>
-                <span className="text-amber-300">
-                  Salidas en Binance:{" "}
-                  <strong>
-                    -
-                    {walletMovements
-                      .filter((m) => m.movement_type === "WITHDRAWAL")
-                      .reduce((acc, m) => acc + Number(m.amount || 0) + Number(m.fee || 0), 0)
-                      .toFixed(2)}{" "}
-                    USDT
-                  </strong>
-                </span>
-                <span className="text-slate-400">
-                  Comisiones red:{" "}
-                  {walletMovements
-                    .filter((m) => m.movement_type === "WITHDRAWAL")
-                    .reduce((acc, m) => acc + Number(m.fee || 0), 0)
-                    .toFixed(4)}{" "}
-                  USDT
-                </span>
-              </div>
-            )}
+            {(() => {
+              const validUsdtMovs = walletMovements.filter(
+                (m) =>
+                  String(m.asset || "USDT").toUpperCase() === "USDT" &&
+                  (!m.status || ["COMPLETED", "SUCCESS"].includes(String(m.status).toUpperCase()))
+              );
+              return (
+                walletMovements.length > 0 && (
+                  <div className="px-4 py-2.5 border-b border-[#1e2430] bg-surface-container/50 flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums">
+                    <span className="text-tertiary">
+                      Entradas Pay / Depósitos:{" "}
+                      <strong>
+                        +
+                        {validUsdtMovs
+                          .filter((m) => m.movement_type === "DEPOSIT")
+                          .reduce((acc, m) => acc + Number(m.amount || 0), 0)
+                          .toFixed(2)}{" "}
+                        USDT
+                      </strong>
+                    </span>
+                    <span className="text-amber-300">
+                      Salidas en Binance:{" "}
+                      <strong>
+                        -
+                        {validUsdtMovs
+                          .filter((m) => m.movement_type === "WITHDRAWAL")
+                          .reduce((acc, m) => acc + Number(m.amount || 0) + Number(m.fee || 0), 0)
+                          .toFixed(2)}{" "}
+                        USDT
+                      </strong>
+                    </span>
+                    <span className="text-slate-400">
+                      Comisiones red:{" "}
+                      {validUsdtMovs
+                        .filter((m) => m.movement_type === "WITHDRAWAL")
+                        .reduce((acc, m) => acc + Number(m.fee || 0), 0)
+                        .toFixed(4)}{" "}
+                      USDT
+                    </span>
+                  </div>
+                )
+              );
+            })()}
 
             {/* Tarjetas compactas móvil (< md) */}
             <div className="md:hidden divide-y divide-[#1e2430]/70 text-xs">
@@ -2014,6 +2114,11 @@ export default function AccountingPage() {
                             <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-[10px] font-mono text-slate-300">
                               {channelLabel}
                             </span>
+                            {wm.transfer_scope === "THIRD_PARTY_PAYMENT" && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                                IGTF 3%
+                              </span>
+                            )}
                           </div>
                           <div className="text-[10px] font-mono text-slate-400 mt-1 tabular-nums">
                             {wm.date_vet}
@@ -2102,6 +2207,11 @@ export default function AccountingPage() {
                               <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-[10px] font-mono text-slate-300">
                                 {channelLabel}
                               </span>
+                              {wm.transfer_scope === "THIRD_PARTY_PAYMENT" && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                                  IGTF 3%
+                                </span>
+                              )}
                             </div>
                           </td>
                           <td className="py-3 px-4 text-slate-300 max-w-xs truncate">
@@ -2286,6 +2396,36 @@ export default function AccountingPage() {
                   )}
                 </div>
               )}
+
+              <div>
+                <span className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
+                  Clasificación fiscal (IGTF Decreto 4.972)
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setWmTransferScope("SELF_TRANSFER")}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
+                      wmTransferScope === "SELF_TRANSFER"
+                        ? "bg-tertiary/15 border-tertiary/50 text-tertiary font-semibold"
+                        : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Traspaso propio (0% IGTF)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWmTransferScope("THIRD_PARTY_PAYMENT")}
+                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
+                      wmTransferScope === "THIRD_PARTY_PAYMENT"
+                        ? "bg-amber-500/15 border-amber-500/50 text-amber-300 font-semibold"
+                        : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Pago a tercero (3% IGTF)
+                  </button>
+                </div>
+              </div>
 
               <div>
                 <label htmlFor="wm-party" className="block text-[10px] font-mono uppercase text-slate-400 mb-1">
@@ -2758,9 +2898,27 @@ export default function AccountingPage() {
           onCommitted={async (res: StatementCommitResponse) => {
             setStatementPreview(null);
             setStatementSourceFile(null);
+            const firstPeriod = res.periods_affected?.[res.periods_affected.length - 1] || res.periods_affected?.[0];
+            const periodMatch = firstPeriod?.match(/^(\d{4})-(\d{2})$/);
+            const targetYear = periodMatch ? Number(periodMatch[1]) : year;
+            const targetMonth = periodMatch ? Number(periodMatch[2]) : month;
+            const switchedPeriod = targetYear !== year || targetMonth !== month;
+            const targetMonthName = MONTHS[targetMonth - 1]?.label || String(targetMonth);
+            const baseMsg = `Estado de cuenta (${res.bank_name}) importado: ${res.created_vouchers} comprobante(s), ${res.matched_orders} conciliado(s) con Binance, ${res.bank_fees_recorded} comisión(es) y ${res.journal_entries_created} asiento(s) en Libro Diario.`;
+
+            if (switchedPeriod) {
+              setYear(targetYear);
+              setMonth(targetMonth);
+              setFeedback({
+                type: "success",
+                text: `${baseMsg} Vista cambiada automáticamente a ${targetMonthName} ${targetYear} para mostrar tus asientos importados.`,
+              });
+              return;
+            }
+
             setFeedback({
               type: "success",
-              text: `Estado de cuenta (${res.bank_name}) importado: ${res.created_vouchers} comprobante(s), ${res.matched_orders} conciliado(s) con Binance, ${res.bank_fees_recorded} comisión(es) y ${res.journal_entries_created} asiento(s) en Libro Diario.`,
+              text: baseMsg,
             });
             await loadAccountingData();
           }}

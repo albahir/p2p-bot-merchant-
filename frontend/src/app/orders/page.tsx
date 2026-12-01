@@ -91,12 +91,15 @@ export default function OrdersPage() {
       : null;
   const initialSummary =
     typeof window !== "undefined"
-      ? getCachedApiResponse<FiscalSummary>("/api/fiscal/summary?cost_method=FIFO")
+      ? getCachedApiResponse<FiscalSummary>("/api/fiscal/summary?cost_method=FIFO&all_time=true")
       : null;
 
   const [user, setUser] = useState<User | null>(initialUser);
   const [orders, setOrders] = useState<OrderItem[]>(initialOrdersRes?.items || []);
   const [totalOrders, setTotalOrders] = useState<number>(initialOrdersRes?.total || 0);
+  const [filteredAvgUnitPrice, setFilteredAvgUnitPrice] = useState<number | null>(
+    initialOrdersRes?.filtered_avg_unit_price ?? null
+  );
   const [page, setPage] = useState<number>(1);
   const pageSize = 20;
 
@@ -186,31 +189,51 @@ export default function OrdersPage() {
         const apiMethod = costMethod === "AVERAGE" ? "AVG" : "FIFO";
         const parsedMin = minAmount.trim() !== "" ? Number(minAmount) : undefined;
         const parsedMax = maxAmount.trim() !== "" ? Number(maxAmount) : undefined;
+        const cleanMin =
+          parsedMin !== undefined && Number.isFinite(parsedMin) && parsedMin >= 0
+            ? parsedMin
+            : undefined;
+        const cleanMax =
+          parsedMax !== undefined && Number.isFinite(parsedMax) && parsedMax >= 0
+            ? parsedMax
+            : undefined;
+        const cleanSearch = searchQuery.trim() || undefined;
+        const cleanStatus = statusFilter === "ALL" ? undefined : statusFilter;
+        const isAllTime = !dateFrom && !dateTo && datePreset === "ALL";
         const [ordersRes, summaryRes] = await Promise.all([
           getOrders({
             page,
             page_size: pageSize,
             trade_type: tradeFilter === "ALL" ? undefined : tradeFilter,
-            order_status: statusFilter === "ALL" ? undefined : statusFilter,
+            order_status: cleanStatus,
             payment_method: bankFilter || undefined,
             date_from: dateFrom || undefined,
             date_to: dateTo || undefined,
-            min_amount:
-              parsedMin !== undefined && Number.isFinite(parsedMin) && parsedMin >= 0
-                ? parsedMin
-                : undefined,
-            max_amount:
-              parsedMax !== undefined && Number.isFinite(parsedMax) && parsedMax >= 0
-                ? parsedMax
-                : undefined,
+            min_amount: cleanMin,
+            max_amount: cleanMax,
             sort_by: sortBy,
-            search: searchQuery.trim() || undefined,
+            search: cleanSearch,
             fresh: opts?.fresh,
           }),
-          getFiscalSummary(undefined, undefined, undefined, apiMethod).catch(() => null),
+          getFiscalSummary(undefined, undefined, undefined, apiMethod, {
+            date_from: dateFrom || undefined,
+            date_to: dateTo || undefined,
+            payment_method: bankFilter || undefined,
+            trade_type: tradeFilter === "ALL" ? undefined : tradeFilter,
+            all_time: isAllTime,
+            min_amount: cleanMin,
+            max_amount: cleanMax,
+            search: cleanSearch,
+            order_status: cleanStatus,
+          }).catch(() => null),
         ]);
         setOrders(ordersRes.items || []);
         setTotalOrders(ordersRes.total || 0);
+        setFilteredAvgUnitPrice(
+          ordersRes.filtered_avg_unit_price !== undefined
+            ? ordersRes.filtered_avg_unit_price
+            : null
+        );
         if (summaryRes) setFiscalSummary(summaryRes);
       } catch (err: any) {
         setFeedback({
@@ -226,6 +249,7 @@ export default function OrdersPage() {
       tradeFilter,
       statusFilter,
       bankFilter,
+      datePreset,
       dateFrom,
       dateTo,
       minAmount,
@@ -368,12 +392,9 @@ export default function OrdersPage() {
   }
 
   const avgUnitPrice = useMemo(() => {
-    const completed = orders.filter((o) => o.order_status === "COMPLETED");
-    if (!completed.length) return 0;
-    const totalCrypto = completed.reduce((acc, o) => acc + (o.crypto_amount || 0), 0);
-    const totalFiat = completed.reduce((acc, o) => acc + (o.fiat_amount || 0), 0);
-    return totalCrypto > 0 ? totalFiat / totalCrypto : 0;
-  }, [orders]);
+    if (filteredAvgUnitPrice !== null) return filteredAvgUnitPrice;
+    return fiscalSummary?.avg_unit_price ?? 0;
+  }, [filteredAvgUnitPrice, fiscalSummary?.avg_unit_price]);
 
   const totalPages = Math.max(1, Math.ceil(totalOrders / pageSize));
 

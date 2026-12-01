@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -84,6 +84,18 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [togglingBot, setTogglingBot] = useState(false);
+
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      user?.needs_profile_completion &&
+      pathname !== "/complete-profile" &&
+      pathname !== "/login" &&
+      pathname !== "/register"
+    ) {
+      window.location.replace("/complete-profile");
+    }
+  }, [user, pathname]);
 
   async function handleToggleBot() {
     if (!user || user.role !== "ADMIN" || togglingBot) return;

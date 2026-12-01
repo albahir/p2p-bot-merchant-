@@ -42,6 +42,7 @@ from src.integrations.statement_importer import (
 from src.reporting.accounting_engine import AccountingEngine
 from src.reporting.bcv_history_service import BCVHistoryService
 from src.reporting.excel_reporter import ExcelReporter
+from src.reporting.islr_calculator import extract_wallet_transfer_scope
 from src.reporting.pdf_reporter import PDFReporter
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
 from src.security.file_guards import (
@@ -510,8 +511,8 @@ def get_live_balance(
     current_user: Annotated[User, Depends(require_trader)],
     year: Annotated[int, Query()] = 2026,
     month: Annotated[int, Query()] = 11,
-    initial_usdt: Annotated[float, Query()] = 0.0,
-    initial_ves: Annotated[float, Query()] = 0.0,
+    initial_usdt: Annotated[float | None, Query()] = None,
+    initial_ves: Annotated[float | None, Query()] = None,
     bank_balances_json: Annotated[str | None, Query()] = None,
 ) -> LiveBalanceResponse:
     """Calcula el saldo teórico en tiempo real (Inflow - Outflow) aislado por usuario y desglosado por sus bancos."""
@@ -519,6 +520,16 @@ def get_live_balance(
 
     uid = int(current_user.id) if current_user and current_user.id is not None else None
     engine = AccountingEngine(db=db, user_id=uid)
+    period_cfg = get_period_config(year=year, month=month, db=db, current_user=current_user)
+    cutoff_date = _parse_cutoff_date(period_cfg.cutoff_start_date, year, month)
+
+    eff_usdt = (
+        float(initial_usdt)
+        if isinstance(initial_usdt, (int, float)) and float(initial_usdt) > 0.0
+        else float(period_cfg.initial_usdt or 0.0)
+    )
+    if isinstance(initial_usdt, (int, float)) and float(initial_usdt) == 0.0 and period_cfg.source != "saved":
+        eff_usdt = 0.0
 
     explicit_banks: dict[str, float] = {}
     if isinstance(bank_balances_json, str) and bank_balances_json.strip():
@@ -535,6 +546,21 @@ def get_live_balance(
         except (ValueError, TypeError):
             explicit_banks = {}
 
+    if not explicit_banks and period_cfg.initial_banks:
+        for b_name, b_val in period_cfg.initial_banks.items():
+            canon = SpreadMonitor.canonical_user_bank_name(b_name)
+            if canon:
+                explicit_banks[canon] = round(
+                    explicit_banks.get(canon, 0.0) + max(0.0, float(b_val or 0.0)),
+                    2,
+                )
+
+    eff_ves = (
+        float(initial_ves)
+        if isinstance(initial_ves, (int, float)) and float(initial_ves) > 0.0
+        else round(sum(explicit_banks.values()), 2)
+    )
+
     if not explicit_banks and current_user is not None:
         user_prefs = getattr(current_user, "preferred_banks", []) or []
         user_bals = getattr(current_user, "bank_initial_balances", {}) or {}
@@ -546,19 +572,16 @@ def get_live_balance(
             canon = SpreadMonitor.canonical_user_bank_name(b_name)
             if canon:
                 explicit_banks[canon] = round(float(b_val or 0.0), 2)
-        if explicit_banks and initial_ves > 0.0 and sum(explicit_banks.values()) == 0.0:
+        if explicit_banks and eff_ves > 0.0 and sum(explicit_banks.values()) == 0.0:
             first_bank = next(iter(explicit_banks.keys()))
-            explicit_banks[first_bank] = round(float(initial_ves), 2)
+            explicit_banks[first_bank] = round(float(eff_ves), 2)
 
     init_cfg: dict[str, Any] = {
-        "crypto_usdt": initial_usdt,
-        "total_ves": initial_ves,
+        "crypto_usdt": eff_usdt,
+        "total_ves": eff_ves,
     }
     if explicit_banks:
         init_cfg["banks"] = explicit_banks
-
-    period_row = _get_period_balance_row(db, uid, f"{year}-{month:02d}")
-    cutoff_date = cast(date | None, period_row.cutoff_start_date) if period_row is not None else None
 
     summary = engine.get_live_theoretical_balance(
         year=year,
@@ -636,13 +659,19 @@ def get_journal_entries(
     if start_date and isinstance(start_date, str):
         try:
             dt_start = _parse_vet_bound_to_utc(start_date, is_end=False)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Parámetro 'start_date' inválido: '{start_date}'. Formato esperado YYYY-MM-DD.",
+            ) from exc
     if end_date and isinstance(end_date, str):
         try:
             dt_end = _parse_vet_bound_to_utc(end_date, is_end=True)
-        except ValueError:
-            pass
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Parámetro 'end_date' inválido: '{end_date}'. Formato esperado YYYY-MM-DD.",
+            ) from exc
 
     clean_code = account_code if isinstance(account_code, str) else None
     entries = repo.list_entries(start_date=dt_start, end_date=dt_end, account_code=clean_code, user_id=uid)
@@ -712,7 +741,23 @@ def get_ledger_summaries(
             )
         ]
 
-    summaries = engine.get_monthly_ledger_report(year=y, month=m, cutoff_start_date=cutoff_date)
+    period_cfg = get_period_config(year=y, month=m, db=db, current_user=current_user)
+    saved_banks_total = round(sum(float(v or 0.0) for v in period_cfg.initial_banks.values()), 2)
+    eff_bank_init = saved_banks_total if saved_banks_total > 0.0 else init_b
+    eff_usdt_init = float(period_cfg.initial_usdt or 0.0)
+    eff_usdt_cost = round(float(period_cfg.initial_usdt_cost_ves or 0.0), 2)
+    if eff_usdt_cost <= 0.0 and eff_usdt_init > 0.0 and float(period_cfg.bcv_day1_rate or 0.0) > 0.0:
+        eff_usdt_cost = round(eff_usdt_init * float(period_cfg.bcv_day1_rate), 2)
+
+    summaries = engine.get_monthly_ledger_report(
+        year=y,
+        month=m,
+        initial_balances={
+            engine.ACCOUNT_BANCO_VES: eff_bank_init,
+            engine.ACCOUNT_USDT_ASSET: eff_usdt_cost,
+        },
+        cutoff_start_date=cutoff_date,
+    )
     return [
         LedgerSummaryResponse(
             account_code=s.account_code,
@@ -1580,6 +1625,7 @@ class WalletMovementItemResponse(BaseModel):
     txid: str | None = None
     status: str
     date_vet: str
+    transfer_scope: Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"] = "UNCLASSIFIED"
 
 
 class CreateWalletMovementRequest(BaseModel):
@@ -1591,6 +1637,7 @@ class CreateWalletMovementRequest(BaseModel):
     counterparty: str | None = Field(default=None, max_length=120)
     note: str | None = Field(default=None, max_length=255)
     date_vet: str | None = Field(default=None, description="Fecha VET YYYY-MM-DD (por defecto hoy VET)")
+    transfer_scope: Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"] = "UNCLASSIFIED"
 
 
 class SyncBinancePayRequest(BaseModel):
@@ -1606,6 +1653,8 @@ class SyncBinancePayResponse(BaseModel):
     existing: int
     message: str
     pay_count: int = 0
+    pay_in_count: int = 0
+    pay_out_count: int = 0
     deposits_count: int = 0
     withdrawals_count: int = 0
     warnings: list[str] = Field(default_factory=list)
@@ -1618,6 +1667,11 @@ def _serialize_wallet_movement(m: WalletMovement) -> WalletMovementItemResponse:
     vet_str = aware.astimezone(vet_tz).strftime("%Y-%m-%d %H:%M")
     m_type_raw = str(m.movement_type or "DEPOSIT").upper()
     m_type: Literal["DEPOSIT", "WITHDRAWAL"] = "WITHDRAWAL" if m_type_raw == "WITHDRAWAL" else "DEPOSIT"
+    raw_note = str(m.note) if m.note else None
+    scope = cast(
+        Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"],
+        extract_wallet_transfer_scope(raw_note),
+    )
     return WalletMovementItemResponse(
         id=int(cast(int, m.id)),
         movement_type=m_type,
@@ -1626,10 +1680,11 @@ def _serialize_wallet_movement(m: WalletMovement) -> WalletMovementItemResponse:
         fee=round(float(m.fee or 0.0), 4),
         channel=str(m.network or "MANUAL"),
         counterparty=str(m.address) if m.address else None,
-        note=str(m.note) if m.note else None,
+        note=raw_note,
         txid=str(m.txid) if m.txid else None,
         status=str(m.status or "COMPLETED"),
         date_vet=vet_str,
+        transfer_scope=scope,
     )
 
 
@@ -1672,6 +1727,17 @@ def create_wallet_movement(
     else:
         ts_utc = datetime.now(UTC).replace(tzinfo=None)
 
+    raw_note = (payload.note or "").strip()
+    detected_scope = extract_wallet_transfer_scope(raw_note)
+    if payload.transfer_scope == "THIRD_PARTY_PAYMENT" and detected_scope != "THIRD_PARTY_PAYMENT":
+        prefix = "[Tercero · IGTF 3%]"
+        combined_note = f"{prefix} {raw_note}".strip() if raw_note else prefix
+    elif payload.transfer_scope == "SELF_TRANSFER" and detected_scope != "SELF_TRANSFER":
+        prefix = "[Propio · Exento IGTF]"
+        combined_note = f"{prefix} {raw_note}".strip() if raw_note else prefix
+    else:
+        combined_note = raw_note
+
     txid = f"u{uid or 0}:MAN:{uuid.uuid4().hex[:16]}"
     mov = WalletMovement(
         user_id=uid,
@@ -1682,7 +1748,7 @@ def create_wallet_movement(
         network=payload.channel[:30],
         txid=txid,
         address=(payload.counterparty or "").strip()[:128] or None,
-        note=(payload.note or "").strip()[:255] or None,
+        note=combined_note[:255] or None,
         status="COMPLETED",
         timestamp=ts_utc,
     )
@@ -1770,6 +1836,13 @@ def sync_binance_pay_movements(
     client = BinanceP2PClient(api_key=api_key, private_key_pem=private_key)
     sync_warnings: list[str] = []
 
+    sync_time_fn = getattr(client, "sync_time", None)
+    if callable(sync_time_fn):
+        try:
+            sync_time_fn()
+        except (BinanceTransientError, httpx.HTTPError, RuntimeError, ValueError, OSError):
+            pass
+
     raw_items: list[dict[str, Any]] = []
     try:
         raw_items = client.get_pay_transactions(start_timestamp=start_ms, end_timestamp=end_ms, limit=100)
@@ -1827,20 +1900,53 @@ def sync_binance_pay_movements(
     repo = WalletMovementRepository(db, user_id=uid or None)
     inserted = 0
     existing = 0
-    pay_count = 0
+    pay_in_count = 0
+    pay_out_count = 0
     deposits_count = 0
     withdrawals_count = 0
 
-    for item in raw_items:
-        currency = str(item.get("currency") or "").strip().upper()
-        if not currency:
-            continue
+    def _extract_pay_currency_and_amount(pay_item: dict[str, Any]) -> tuple[str, float] | None:
+        raw_cur = str(pay_item.get("currency") or "").strip().upper()
         try:
-            signed_amt = float(item.get("amount") or 0.0)
+            top_amt = float(pay_item.get("amount") or 0.0)
         except (ValueError, TypeError):
+            top_amt = 0.0
+        if raw_cur == "USDT" and abs(top_amt) > 0.0:
+            return raw_cur, top_amt
+
+        funds = pay_item.get("fundsDetail")
+        if isinstance(funds, list):
+            usdt_legs = [
+                leg
+                for leg in funds
+                if isinstance(leg, dict) and str(leg.get("currency") or "").strip().upper() == "USDT"
+            ]
+            if usdt_legs:
+                leg_sum = 0.0
+                for leg in usdt_legs:
+                    try:
+                        leg_amt = float(leg.get("amount") or 0.0)
+                    except (ValueError, TypeError):
+                        leg_amt = 0.0
+                    leg_sum += leg_amt
+                if top_amt < 0.0 and leg_sum > 0.0:
+                    leg_sum = -leg_sum
+                elif top_amt > 0.0 and leg_sum < 0.0:
+                    leg_sum = abs(leg_sum)
+                elif abs(leg_sum) <= 0.0 and abs(top_amt) > 0.0:
+                    leg_sum = top_amt
+                if abs(leg_sum) > 0.0:
+                    return "USDT", leg_sum
+
+        if raw_cur and abs(top_amt) > 0.0:
+            return raw_cur, top_amt
+        return None
+
+    for item in raw_items:
+        extracted_pay = _extract_pay_currency_and_amount(item)
+        if extracted_pay is None:
             continue
-        if abs(signed_amt) <= 0.0:
-            continue
+        currency, signed_amt = extracted_pay
 
         raw_txid = str(item.get("transactionId") or item.get("orderId") or "").strip()
         if not raw_txid:
@@ -1887,7 +1993,10 @@ def sync_binance_pay_movements(
         )
         repo.create(mov)
         inserted += 1
-        pay_count += 1
+        if mov_type == "DEPOSIT":
+            pay_in_count += 1
+        else:
+            pay_out_count += 1
 
     # Depósitos Cripto (Entradas Red Binance)
     for dep in raw_deposits:
@@ -1983,13 +2092,17 @@ def sync_binance_pay_movements(
         inserted += 1
         withdrawals_count += 1
 
+    pay_count = pay_in_count + pay_out_count
     total_fetched = len(raw_items) + len(raw_deposits) + len(raw_withdrawals)
     if total_fetched > 0:
         msg_str = (
             f"Binance sincronizado: {inserted} nuevo(s) "
-            f"(Pay: {pay_count}, Depósitos: {deposits_count}, Salidas/Retiros: {withdrawals_count}), "
+            f"(Pay entrada: {pay_in_count}, Pay salida: {pay_out_count}, "
+            f"Depósitos: {deposits_count}, Salidas/Retiros: {withdrawals_count}), "
             f"{existing} ya registrado(s)."
         )
+        if sync_warnings:
+            msg_str += f" · Advertencias: {' · '.join(sync_warnings)}"
     elif sync_warnings:
         msg_str = " · ".join(sync_warnings)
     else:
@@ -2002,6 +2115,8 @@ def sync_binance_pay_movements(
         existing=existing,
         message=msg_str,
         pay_count=pay_count,
+        pay_in_count=pay_in_count,
+        pay_out_count=pay_out_count,
         deposits_count=deposits_count,
         withdrawals_count=withdrawals_count,
         warnings=sync_warnings,

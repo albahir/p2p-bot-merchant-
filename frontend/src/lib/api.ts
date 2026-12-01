@@ -35,6 +35,7 @@ export interface User {
   telegram_linked?: boolean;
   has_security_question?: boolean;
   has_recovery_key?: boolean;
+  needs_profile_completion?: boolean;
   binance_api_configured?: boolean;
   binance_key_type?: "HMAC" | "Ed25519" | string | null;
   google_sheet_configured?: boolean;
@@ -173,6 +174,10 @@ export interface OrderListResponse {
   total: number;
   page: number;
   page_size: number;
+  filtered_completed_count?: number;
+  filtered_volume_usdt?: number;
+  filtered_volume_ves?: number;
+  filtered_avg_unit_price?: number;
   items: OrderItem[];
 }
 
@@ -472,6 +477,25 @@ export async function loginTelegramWebApp(initData: string): Promise<AuthRespons
   const res = await apiRequest<AuthResponse>("/api/auth/telegram-webapp", {
     method: "POST",
     body: JSON.stringify({ init_data: initData }),
+  });
+  persistAuthenticatedSession(res, true);
+  return res;
+}
+
+export async function startGoogleLogin(redirectUri: string): Promise<{ authorization_url: string }> {
+  return apiRequest<{ authorization_url: string }>(
+    `/api/auth/google/start?redirect_uri=${encodeURIComponent(redirectUri)}`
+  );
+}
+
+export async function loginGoogle(
+  code: string,
+  state: string,
+  redirectUri: string
+): Promise<AuthResponse> {
+  const res = await apiRequest<AuthResponse>("/api/auth/google", {
+    method: "POST",
+    body: JSON.stringify({ code, state, redirect_uri: redirectUri }),
   });
   persistAuthenticatedSession(res, true);
   return res;
@@ -817,6 +841,8 @@ export interface RecoveryProfileUpdateData {
   telegram_id?: string;
   email?: string;
   email_verification_token?: string;
+  preferred_banks?: string[];
+  password?: string;
   security_question?: string;
   security_answer?: string;
   regenerate_recovery_key?: boolean;
@@ -1060,6 +1086,7 @@ export interface GoogleSheetsSyncResponse {
   success: boolean;
   google_sheet_id?: string | null;
   google_sheet_url?: string | null;
+  period?: string | null;
   rows_exported: number;
   journal_entries_exported: number;
   service_account_email?: string | null;
@@ -1190,9 +1217,16 @@ export async function disconnectGoogleOAuth(): Promise<GoogleSheetsConfigRespons
   return persistSheetsConfigCache(res);
 }
 
-export async function syncSheetsNow(): Promise<GoogleSheetsSyncResponse> {
+export async function syncSheetsNow(params?: {
+  year?: number;
+  month?: number;
+  cost_method?: string;
+}): Promise<GoogleSheetsSyncResponse> {
+  const hasParams =
+    params && (params.year !== undefined || params.month !== undefined || params.cost_method !== undefined);
   return apiRequest<GoogleSheetsSyncResponse>("/api/settings/sheets/sync", {
     method: "POST",
+    ...(hasParams ? { body: JSON.stringify(params) } : {}),
   });
 }
 
@@ -1357,19 +1391,55 @@ export interface FiscalSummary {
   form_code?: string;
   estimated_islr_ves?: number;
   tcmv_rate_ves?: number;
+  avg_unit_price?: number;
+  q1_gross_revenue_ves?: number;
+  q1_advance_1pct_ves?: number;
+  q2_gross_revenue_ves?: number;
+  q2_advance_1pct_ves?: number;
+  igtf_taxable_usdt?: number;
+  igtf_3pct_estimated_ves?: number;
+  fee_valuation_policy?: string;
+  ledger_cost_drift_ves?: number;
+  ledger_drift_warning?: string | null;
+  spe_advance_applicable?: boolean;
+  effective_q1_advance_1pct_ves?: number;
+  effective_q2_advance_1pct_ves?: number;
+  net_margin_pct?: number;
+  spe_advance_exceeds_margin?: boolean;
+  spe_regime_warning?: string;
 }
 
 export async function getFiscalSummary(
   period?: string,
   initial_balance?: number,
   actual_final_balance?: number,
-  cost_method: "FIFO" | "AVG" = "FIFO"
+  cost_method: "FIFO" | "AVG" = "FIFO",
+  filters?: {
+    date_from?: string;
+    date_to?: string;
+    payment_method?: string;
+    trade_type?: string;
+    all_time?: boolean;
+    min_amount?: number;
+    max_amount?: number;
+    search?: string;
+    order_status?: string;
+  }
 ): Promise<FiscalSummary> {
   const query = new URLSearchParams();
   if (period) query.set("period", period);
   if (initial_balance !== undefined) query.set("initial_balance", initial_balance.toString());
   if (actual_final_balance !== undefined) query.set("actual_final_balance", actual_final_balance.toString());
   query.set("cost_method", cost_method);
+  if (filters?.date_from) query.set("date_from", filters.date_from);
+  if (filters?.date_to) query.set("date_to", filters.date_to);
+  if (filters?.payment_method) query.set("payment_method", filters.payment_method);
+  if (filters?.trade_type) query.set("trade_type", filters.trade_type);
+  if (filters?.all_time) query.set("all_time", "true");
+  if (filters?.min_amount !== undefined) query.set("min_amount", filters.min_amount.toString());
+  if (filters?.max_amount !== undefined) query.set("max_amount", filters.max_amount.toString());
+  if (filters?.search) query.set("search", filters.search);
+  if (filters?.order_status) query.set("order_status", filters.order_status);
   return apiRequest<FiscalSummary>(`/api/fiscal/summary?${query.toString()}`);
 }
 
@@ -1555,6 +1625,7 @@ export interface WalletMovementItem {
   txid?: string | null;
   status: string;
   date_vet: string;
+  transfer_scope?: "UNCLASSIFIED" | "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT";
 }
 
 export interface CreateWalletMovementPayload {
@@ -1566,6 +1637,7 @@ export interface CreateWalletMovementPayload {
   counterparty?: string;
   note?: string;
   date_vet?: string;
+  transfer_scope?: "UNCLASSIFIED" | "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT";
 }
 
 export interface SyncBinancePayResponse {
@@ -1575,6 +1647,8 @@ export interface SyncBinancePayResponse {
   existing: number;
   message: string;
   pay_count?: number;
+  pay_in_count?: number;
+  pay_out_count?: number;
   deposits_count?: number;
   withdrawals_count?: number;
   warnings?: string[];

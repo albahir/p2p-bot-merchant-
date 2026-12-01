@@ -6,14 +6,16 @@ import time
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
 from config.settings import Settings
 from src.api.deps import get_current_user, get_db, get_settings
+from src.api.routes.settings import _resolve_oauth_settings, _validate_oauth_redirect_uri
 from src.api.schemas.auth import (
     EmailSendCodeRequest,
     EmailVerifyCodeRequest,
+    GoogleAuthCallbackRequest,
     LoginRequest,
     PasswordRecoveryRequest,
     PasswordResetRequest,
@@ -25,6 +27,7 @@ from src.api.schemas.auth import (
     TokenResponse,
     UserPublicResponse,
 )
+from src.api.schemas.settings import GoogleOAuthStartResponse
 from src.api.security import (
     create_access_token,
     decode_access_token,
@@ -33,6 +36,14 @@ from src.api.security import (
 )
 from src.data.models import User
 from src.data.repositories import UserRepository
+from src.integrations.google_oauth import (
+    GoogleOAuthError,
+    build_login_authorization_url,
+    create_state,
+    exchange_login_code,
+    is_oauth_configured,
+    verify_state,
+)
 from src.security.auth_service import AuthService
 
 router = APIRouter(prefix="/api/auth", tags=["Autenticación"])
@@ -1174,6 +1185,120 @@ def login_telegram_webapp(
     )
 
 
+def _build_unique_google_username(user_repo: UserRepository, email: str) -> str:
+    """Genera un alias único derivado del correo verificado por Google."""
+    local = re.sub(r"[^a-zA-Z0-9_]", "_", email.split("@", 1)[0]).strip("_").lower()
+    base = (local or "google_user")[:36]
+    if len(base) < 3:
+        base = f"{base}_p2p"
+    candidate = base
+    for _ in range(8):
+        if user_repo.get_by_username(candidate) is None:
+            return candidate
+        candidate = f"{base[:28]}_{secrets.token_hex(3)}"
+    return f"g_{secrets.token_hex(6)}"
+
+
+@router.get("/google/start", response_model=GoogleOAuthStartResponse)
+def start_google_login(
+    settings: Annotated[Settings, Depends(get_settings)],
+    redirect_uri: Annotated[str | None, Query()] = None,
+    db: Annotated[Session | None, Depends(get_db)] = None,
+) -> GoogleOAuthStartResponse:
+    """Genera la URL de Google Sign-In usando únicamente scopes básicos no sensibles (openid, email, profile)."""
+    effective_settings, _ = _resolve_oauth_settings(settings, db, None)
+    if not is_oauth_configured(effective_settings):
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google Sign-In no está configurado en el servidor.",
+        )
+
+    default_login_uri = effective_settings.GOOGLE_OAUTH_REDIRECT_URI.strip().replace("/sheets", "/login")
+    target_redirect = (redirect_uri or default_login_uri).strip()
+    safe_redirect = _validate_oauth_redirect_uri(target_redirect, effective_settings, allowed_paths={"/login"})
+    state = create_state(user_id=0, secret=settings.jwt_secret)
+    auth_url = build_login_authorization_url(effective_settings, state=state, redirect_uri=safe_redirect)
+    return GoogleOAuthStartResponse(authorization_url=auth_url)
+
+
+@router.post("/google", response_model=TokenResponse)
+def complete_google_login(
+    payload: GoogleAuthCallbackRequest,
+    db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> TokenResponse:
+    """Autentica o registra un usuario mediante Google Sign-In verificado."""
+    try:
+        state_uid = verify_state(payload.state, secret=settings.jwt_secret)
+    except GoogleOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if state_uid != 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Estado de Google Sign-In inválido.")
+
+    effective_settings, _ = _resolve_oauth_settings(settings, db, None)
+    default_login_uri = effective_settings.GOOGLE_OAUTH_REDIRECT_URI.strip().replace("/sheets", "/login")
+    target_redirect = (payload.redirect_uri or default_login_uri).strip()
+    safe_redirect = _validate_oauth_redirect_uri(target_redirect, effective_settings, allowed_paths={"/login"})
+
+    try:
+        profile = exchange_login_code(effective_settings, payload.code, redirect_uri=safe_redirect)
+    except GoogleOAuthError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    clean_email = str(profile.get("email") or "").strip().lower()
+    google_name = str(profile.get("name") or "").strip() or None
+
+    user_repo = UserRepository(db)
+    user = user_repo.get_by_email(clean_email)
+
+    if not user:
+        username = _build_unique_google_username(user_repo, clean_email)
+        random_pass = AuthService.hash_password(secrets.token_urlsafe(32))
+        user = user_repo.create_user(
+            username=username,
+            password_hash=random_pass,
+            role="INVITADO",
+            full_name=google_name,
+            email=clean_email,
+            is_active=True,
+        )
+        user.email_verified = True  # type: ignore[assignment]
+        db.commit()
+        db.refresh(user)
+    else:
+        changed = False
+        if not bool(user.email_verified):
+            user.email_verified = True  # type: ignore[assignment]
+            changed = True
+        if google_name and not str(user.full_name or "").strip():
+            user.full_name = google_name  # type: ignore[assignment]
+            changed = True
+        if changed:
+            db.commit()
+            db.refresh(user)
+
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="La cuenta se encuentra inactiva o suspendida.",
+        )
+
+    expires_delta = timedelta(minutes=settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES)
+    token = create_access_token(
+        data={"sub": str(user.id), "username": user.username, "role": user.role},
+        secret_key=settings.jwt_secret,
+        expires_delta=expires_delta,
+        algorithm=settings.JWT_ALGORITHM,
+    )
+
+    return TokenResponse(
+        access_token=token,
+        expires_in_seconds=int(expires_delta.total_seconds()),
+        user=UserPublicResponse.model_validate(user),
+    )
+
+
 @router.get("/me", response_model=UserPublicResponse)
 def get_my_profile(
     current_user: Annotated[User, Depends(get_current_user)],
@@ -1247,30 +1372,32 @@ def update_recovery_profile(
         current_tg = str(current_user.telegram_id or "").strip()
         if clean_tg != current_tg:
             owner_email = str(current_user.email or "").strip().lower()
-            if not owner_email or not bool(current_user.email_verified):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Para cambiar tu ID de Telegram debes tener un correo electrónico verificado.",
+            is_initial_google_verified_link = (not current_tg) and bool(owner_email) and bool(current_user.email_verified)
+            if not is_initial_google_verified_link:
+                if not owner_email or not bool(current_user.email_verified):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Para cambiar tu ID de Telegram debes tener un correo electrónico verificado.",
+                    )
+                if not req.email_verification_token:
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="Se requiere código OTP verificado en tu correo para cambiar el ID de Telegram.",
+                    )
+                tg_ver_payload = decode_access_token(
+                    token=req.email_verification_token,
+                    secret_key=effective_settings.jwt_secret,
+                    algorithm=effective_settings.JWT_ALGORITHM,
                 )
-            if not req.email_verification_token:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Se requiere código OTP verificado en tu correo para cambiar el ID de Telegram.",
-                )
-            tg_ver_payload = decode_access_token(
-                token=req.email_verification_token,
-                secret_key=effective_settings.jwt_secret,
-                algorithm=effective_settings.JWT_ALGORITHM,
-            )
-            if (
-                not tg_ver_payload
-                or tg_ver_payload.get("purpose") != "email_verified"
-                or str(tg_ver_payload.get("sub") or "").strip().lower() != owner_email
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="El código OTP de verificación de correo es inválido o expiró.",
-                )
+                if (
+                    not tg_ver_payload
+                    or tg_ver_payload.get("purpose") != "email_verified"
+                    or str(tg_ver_payload.get("sub") or "").strip().lower() != owner_email
+                ):
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail="El código OTP de verificación de correo es inválido o expiró.",
+                    )
             existing_tg = user_repo.get_by_telegram_id(clean_tg)
             if existing_tg is not None and int(existing_tg.id) != int(current_user.id):
                 raise HTTPException(
@@ -1278,6 +1405,15 @@ def update_recovery_profile(
                     detail="Este ID de Telegram ya está vinculado a otra cuenta.",
                 )
             current_user.telegram_id = clean_tg  # type: ignore[assignment]
+
+    if req.preferred_banks is not None:
+        import json as _json
+
+        cleaned_banks = [str(b).strip() for b in req.preferred_banks if str(b).strip()]
+        current_user.preferred_banks_json = _json.dumps(cleaned_banks, ensure_ascii=False)  # type: ignore[assignment]
+
+    if req.password is not None and req.password.strip():
+        current_user.password_hash = AuthService.hash_password(req.password.strip())  # type: ignore[assignment]
 
     clean_q = req.security_question.strip() if req.security_question and req.security_question.strip() else None
     clean_a = req.security_answer.strip() if req.security_answer and req.security_answer.strip() else None

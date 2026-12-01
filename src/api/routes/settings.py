@@ -3,12 +3,12 @@
 import json
 import logging
 import time
-from datetime import UTC, datetime
-from typing import Annotated
+from datetime import UTC, datetime, timedelta, timezone
+from typing import Annotated, Any
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import Settings
@@ -25,6 +25,7 @@ from src.api.schemas.settings import (
     GoogleOAuthClientConfigRequest,
     GoogleOAuthStartResponse,
     GoogleSheetsConfigResponse,
+    GoogleSheetsSyncRequest,
     GoogleSheetsSyncResponse,
     SaveBinanceKeysRequest,
     TelegramStatusResponse,
@@ -389,8 +390,13 @@ def _parse_oauth_vault_marker(user: User) -> tuple[bool, str | None]:
     return (True, None)
 
 
-def _validate_oauth_redirect_uri(redirect_uri: str | None, settings: Settings) -> str:
-    """Valida que el redirect_uri pertenezca a los orígenes permitidos para evitar open redirect."""
+def _validate_oauth_redirect_uri(
+    redirect_uri: str | None,
+    settings: Settings,
+    allowed_paths: set[str] | None = None,
+) -> str:
+    """Valida que el redirect_uri pertenezca a los orígenes y rutas permitidas para evitar open redirect."""
+    valid_paths = allowed_paths or {"/sheets"}
     default_uri = settings.GOOGLE_OAUTH_REDIRECT_URI.strip()
     if not redirect_uri or not isinstance(redirect_uri, str):
         return default_uri
@@ -406,7 +412,7 @@ def _validate_oauth_redirect_uri(redirect_uri: str | None, settings: Settings) -
             if origin_netloc:
                 allowed_hosts.add(origin_netloc)
 
-    if parsed.netloc not in allowed_hosts or parsed.path != "/sheets":
+    if parsed.netloc not in allowed_hosts or parsed.path not in valid_paths:
         raise HTTPException(status_code=400, detail="redirect_uri OAuth no autorizado.")
     return candidate
 
@@ -709,11 +715,11 @@ def sync_user_sheets_now(
     current_user: Annotated[User, Depends(require_trader)],
     settings: Annotated[Settings, Depends(get_settings)],
     db: Annotated[Session, Depends(get_db)],
+    payload: Annotated[GoogleSheetsSyncRequest | None, Body()] = None,
 ) -> GoogleSheetsSyncResponse:
-    """Dispara en vivo la exportación del historial fiscal y contable hacia Google Sheets."""
-    from src.data.repositories import JournalEntryRepository, OrderRepository
-    from src.reporting.accounting_engine import AccountingEngine
-    from src.reporting.tax_engine import FIFOCostMethod
+    """Dispara en vivo la exportación del período contable hacia Google Sheets con formato y apertura reales."""
+    from src.api.routes.accounting import _build_accounting_export_context
+    from src.data.models import JournalEntry, Order, WalletMovement
 
     exporter = build_user_sheets_exporter(current_user, settings, db)
     sheet_id = str(current_user.google_sheet_id or "").strip()
@@ -737,18 +743,63 @@ def sync_user_sheets_now(
         )
 
     uid = int(current_user.id) if current_user and current_user.id is not None else None
-    order_repo = OrderRepository(db, user_id=uid)
-    completed_orders = order_repo.list_completed(user_id=uid)
-    trade_results = FIFOCostMethod().process_orders(completed_orders)
+    vet_tz = timezone(timedelta(hours=-4))
+    req_payload = payload if isinstance(payload, GoogleSheetsSyncRequest) else None
+    eff_method = req_payload.cost_method if (req_payload and req_payload.cost_method) else "FIFO"
+
+    if req_payload and req_payload.year is not None and req_payload.month is not None:
+        eff_year = int(req_payload.year)
+        eff_month = int(req_payload.month)
+    else:
+        latest_dt: datetime | None = None
+        for model_cls, dt_col in (
+            (Order, Order.created_at),
+            (JournalEntry, JournalEntry.date_time),
+            (WalletMovement, WalletMovement.timestamp),
+        ):
+            q: Any = db.query(dt_col)
+            if uid is not None and hasattr(model_cls, "user_id"):
+                q = q.filter(model_cls.user_id == uid)
+            if model_cls is Order:
+                q = q.filter(Order.order_status == "COMPLETED")
+            row_val = q.order_by(dt_col.desc()).first()
+            if row_val and row_val[0] is not None:
+                cand = row_val[0]
+                aware = cand.replace(tzinfo=UTC) if cand.tzinfo is None else cand.astimezone(UTC)
+                if latest_dt is None or aware > latest_dt:
+                    latest_dt = aware
+        ref_vet = (latest_dt or datetime.now(UTC)).astimezone(vet_tz)
+        eff_year = ref_vet.year
+        eff_month = ref_vet.month
+
+    ctx = _build_accounting_export_context(
+        db=db,
+        current_user=current_user,
+        year=eff_year,
+        month=eff_month,
+        cost_method=eff_method,
+    )
+    trade_results = ctx["tax_results"]
+    period_orders = ctx["orders"]
+    journal_entries = ctx["entries"]
+    ledger_summaries = ctx["ledgers"]
+    period_str = ctx["period"]
 
     ok_fiscal = exporter.export(sheet_id, trade_results)
-
-    now = datetime.now(UTC)
-    journal_repo = JournalEntryRepository(db, user_id=uid)
-    journal_entries = journal_repo.list_entries(user_id=uid)
-    acc_engine = AccountingEngine(db=db, user_id=uid)
-    ledger_summaries = acc_engine.get_monthly_ledger_report(year=now.year, month=now.month)
     ok_acc = exporter.export_accounting(sheet_id, journal_entries, ledger_summaries) if ok_fiscal else False
+    if ok_fiscal and hasattr(exporter, "export_period_supplements"):
+        exporter.export_period_supplements(
+            sheet_id,
+            period=period_str,
+            orders=period_orders,
+            wallet_movements=ctx["wallet_movements"],
+            vouchers=ctx["vouchers"],
+            tax_results=trade_results,
+            initial_usdt=ctx["initial_usdt"],
+            initial_usdt_cost_ves=ctx["initial_usdt_cost_ves"],
+            bcv_rate=ctx["bcv_rate"],
+            actual_final_usdt=ctx["actual_final_usdt"],
+        )
 
     sheet_url = SheetsExporter.get_sheet_url(sheet_id)
     if not ok_fiscal:
@@ -756,22 +807,26 @@ def sync_user_sheets_now(
             success=False,
             google_sheet_id=sheet_id,
             google_sheet_url=sheet_url,
+            period=period_str,
             service_account_email=exporter.client_email,
             oauth_connected=exporter.uses_oauth,
             message=exporter.last_error or "No se pudo sincronizar con Google Sheets.",
         )
 
+    orders_count = len(period_orders) if period_orders else len(trade_results)
+    entries_count = len(journal_entries) if ok_acc else 0
     return GoogleSheetsSyncResponse(
         success=True,
         google_sheet_id=sheet_id,
         google_sheet_url=sheet_url,
-        rows_exported=len(trade_results),
-        journal_entries_exported=len(journal_entries) if ok_acc else 0,
+        period=period_str,
+        rows_exported=orders_count,
+        journal_entries_exported=entries_count,
         service_account_email=exporter.client_email,
         oauth_connected=exporter.uses_oauth,
         message=(
-            f"Sincronizado: {len(trade_results)} órdenes y "
-            f"{len(journal_entries) if ok_acc else 0} asientos."
+            f"Período {period_str} sincronizado: {orders_count} órdenes y "
+            f"{entries_count} asientos."
         ),
     )
 

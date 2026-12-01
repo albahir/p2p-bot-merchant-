@@ -95,13 +95,28 @@ def render_overview_tab() -> None:
                 mat_v = sum(1 for v in vouchers if v.verification_status == "MATCHED")
                 ratio_str = f"{mat_v}/{tot_v}" if tot_v > 0 else "0/0"
 
+                bcv_vals = [float(getattr(o, "bcv_rate", 0.0) or 0.0) for o in completed_orders if float(getattr(o, "bcv_rate", 0.0) or 0.0) > 0]
+                sell_orders = [o for o in completed_orders if str(getattr(o, "trade_type", "")).upper() == "SELL" and float(o.crypto_amount or 0.0) > 0]
+                avg_sell_rate = (
+                    sum(float(o.fiat_amount or 0.0) for o in sell_orders)
+                    / sum(float(o.crypto_amount or 0.0) for o in sell_orders)
+                    if sell_orders
+                    else 0.0
+                )
+                ref_bcv_dash = bcv_vals[-1] if bcv_vals else 0.0
+                bcv_spread_str = (
+                    f"{((avg_sell_rate - ref_bcv_dash) / ref_bcv_dash) * 100:+.1f}%"
+                    if ref_bcv_dash > 0.0 and avg_sell_rate > 0.0
+                    else "N/D"
+                )
+
                 render_fintech_kpis(
                     orders_count=len(completed_orders),
                     volume_ves=total_vol,
                     net_profit_ves=profit_ves,
                     net_profit_usd=profit_usd,
                     vouchers_ratio=ratio_str,
-                    bcv_spread="+4.5%",
+                    bcv_spread=bcv_spread_str,
                     st_module=st,
                 )
             else:
@@ -175,7 +190,7 @@ def render_spread_tab() -> None:
             market_quotes = monitor.get_market_quotes(use_sandbox=True)
 
 
-        bcv_rate = 820.0
+        bcv_rate = 0.0
         db = SessionLocal()
         try:
             latest_order = db.query(Order).filter(cast(Any, Order.bcv_rate > 0)).order_by(Order.id.desc()).first()

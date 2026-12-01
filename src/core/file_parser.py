@@ -99,7 +99,8 @@ class BinanceFileParser:
         col_price = cols.get("precio") or cols.get("unit price") or cols.get("price")
         col_qty = cols.get("cantidad") or cols.get("quantity") or cols.get("amount")
         col_fee_maker = cols.get("tarifa de creador") or cols.get("maker fee")
-        col_fee_taker = cols.get("comisión de tomador") or cols.get("taker fee")
+        col_fee_taker = cols.get("comisión de tomador") or cols.get("comision de tomador") or cols.get("taker fee")
+        col_role = cols.get("advertisementrole") or cols.get("rol") or cols.get("role") or cols.get("tu rol") or cols.get("your role")
         col_status = cols.get("estado") or cols.get("status")
         col_date = cols.get("hora de creación") or cols.get("created time")
         col_counterparty = cols.get("contraparte") or cols.get("counterparty") or cols.get("counterpart")
@@ -133,7 +134,15 @@ class BinanceFileParser:
 
             fee_m = self._parse_float(row[col_fee_maker]) if col_fee_maker else 0.0
             fee_t = self._parse_float(row[col_fee_taker]) if col_fee_taker else 0.0
-            total_fee = fee_m + fee_t
+            role_val = str(row[col_role]).strip().upper() if col_role and not pd.isna(row[col_role]) else ""
+            if "MAKER" in role_val or "CREADOR" in role_val:
+                total_fee = fee_m
+            elif "TAKER" in role_val or "TOMADOR" in role_val:
+                total_fee = fee_t
+            else:
+                total_fee = fee_m + fee_t
+            fee_crypto = round(total_fee, 8)
+            fee_fiat = round(fee_crypto * unit_price, 2) if unit_price > 0.0 else round(fee_crypto, 2)
 
             created_at = self._parse_datetime(row[col_date]) if col_date else datetime.now(UTC)
             counterparty = (
@@ -151,8 +160,8 @@ class BinanceFileParser:
                     fiat_amount=fiat_amount,
                     crypto_amount=crypto_amount,
                     unit_price=unit_price,
-                    fee_fiat=total_fee,
-                    fee_crypto=0.0,
+                    fee_fiat=fee_fiat,
+                    fee_crypto=fee_crypto,
                     bcv_rate=0.0,
                     order_status=order_status,
                     counterparty_name=counterparty,

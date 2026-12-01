@@ -7,8 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class LoginRequest(BaseModel):
-    """Credenciales para inicio de sesión clásico con usuario y contraseña."""
-    username: str = Field(..., min_length=3, max_length=50)
+    """Credenciales para inicio de sesión clásico con usuario, correo o Telegram ID."""
+    username: str = Field(..., min_length=3, max_length=150)
     password: str = Field(..., min_length=6)
 
 
@@ -77,9 +77,18 @@ class RecoveryProfileUpdateRequest(BaseModel):
     telegram_id: str | None = Field(default=None, max_length=30)
     email: str | None = Field(default=None, max_length=150)
     email_verification_token: str | None = Field(default=None)
+    preferred_banks: list[str] | None = Field(default=None)
+    password: str | None = Field(default=None, min_length=8)
     security_question: str | None = Field(default=None, max_length=200)
     security_answer: str | None = Field(default=None, max_length=120)
     regenerate_recovery_key: bool = Field(default=False)
+
+
+class GoogleAuthCallbackRequest(BaseModel):
+    """Payload enviado por /login tras completar la autorización Google Sign-In."""
+    code: str = Field(..., min_length=4, max_length=2048)
+    state: str = Field(..., min_length=8, max_length=512)
+    redirect_uri: str | None = Field(default=None, max_length=512)
 
 
 class TelegramAuthData(BaseModel):
@@ -118,6 +127,7 @@ class UserPublicResponse(BaseModel):
     telegram_linked: bool = False
     has_security_question: bool = False
     has_recovery_key: bool = False
+    needs_profile_completion: bool = False
     binance_api_configured: bool = False
     binance_key_type: str | None = None
     google_sheet_configured: bool = False
@@ -144,13 +154,22 @@ class UserPublicResponse(BaseModel):
 
         pref_banks = list(getattr(data, "preferred_banks", []) or [])
         bank_bals = dict(getattr(data, "bank_initial_balances", {}) or {})
+        full_name_val = getattr(data, "full_name", None)
+        email_val = getattr(data, "email", None)
+        sec_q_val = getattr(data, "security_question", None)
+        needs_profile = not (
+            bool(full_name_val and str(full_name_val).strip())
+            and bool(email_val and str(email_val).strip())
+            and bool(tg_id and str(tg_id).strip())
+            and bool(sec_q_val and str(sec_q_val).strip())
+        )
 
         return {
             "id": getattr(data, "id", 0),
             "username": getattr(data, "username", ""),
-            "full_name": getattr(data, "full_name", None),
+            "full_name": full_name_val,
             "tax_id": getattr(data, "tax_id", None),
-            "email": getattr(data, "email", None),
+            "email": email_val,
             "email_verified": bool(getattr(data, "email_verified", False)),
             "role": getattr(data, "role", "INVITADO"),
             "telegram_id": tg_id,
@@ -160,8 +179,9 @@ class UserPublicResponse(BaseModel):
             "google_account_email": account_email,
             "permission_source": getattr(data, "permission_source", "Base de Datos"),
             "telegram_linked": bool(tg_id and str(tg_id).strip()),
-            "has_security_question": bool(getattr(data, "security_question", None)),
+            "has_security_question": bool(sec_q_val),
             "has_recovery_key": bool(getattr(data, "recovery_key_hash", None)),
+            "needs_profile_completion": needs_profile,
             "binance_api_configured": bool(getattr(data, "binance_api_configured", False)),
             "binance_key_type": getattr(data, "binance_key_type", None),
             "google_sheet_configured": bool(sheet_id or oauth_connected),
