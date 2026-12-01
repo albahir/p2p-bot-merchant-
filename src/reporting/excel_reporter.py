@@ -22,7 +22,7 @@ from src.reporting.islr_calculator import (
     evaluate_seniat_thresholds,
     is_third_party_counterparty_mismatch,
 )
-from src.reporting.tax_engine import TradeResult
+from src.reporting.tax_engine import TradeResult, compute_kardex_wallet_and_inventory_costs
 
 if TYPE_CHECKING:
     from src.reporting.fiscal_reconciler import FiscalReconciliationResult
@@ -505,16 +505,23 @@ class ExcelReporter:
             ),
             4,
         )
-        otros_ingresos_ves = round(otros_ingresos_usdt * ref_bcv, 2) if ref_bcv > 0 else 0.0
-        otros_egresos_ves = round(otros_egresos_usdt * ref_bcv, 2) if ref_bcv > 0 else 0.0
+        if usdt_orders or wm_usdt:
+            otros_ingresos_ves, otros_egresos_ves, inventario_final_ves = compute_kardex_wallet_and_inventory_costs(
+                orders=usdt_orders,
+                wallet_movements=wm_usdt,
+                initial_usdt=init_usdt_val,
+                initial_usdt_cost_ves=init_usdt_cost,
+                bcv_rate=ref_bcv,
+                cost_method=cost_method,
+            )
+        else:
+            otros_ingresos_ves = 0.0
+            otros_egresos_ves = 0.0
+            inventario_final_ves = round(max(0.0, init_usdt_cost - costo_ventas_peps - sell_crypto_fees_ves), 2)
 
         inventario_final_usdt = round(
             init_usdt_val + compras_usdt + otros_ingresos_usdt - ventas_usdt - otros_egresos_usdt - p2p_crypto_fees,
             4,
-        )
-        inventario_final_ves = round(
-            max(0.0, init_usdt_cost + compras_ves + otros_ingresos_ves - costo_ventas_peps - sell_crypto_fees_ves - otros_egresos_ves),
-            2,
         )
 
         kardex_rows: list[dict[str, object]] = [
@@ -781,6 +788,7 @@ class ExcelReporter:
             {"Sección": "SPE Quincenal", "Casilla": "-", "Ítem": "ANT-Q2", "Concepto / Campo SENIAT": "Anticipo ISLR 1% 2da Quincena (Días 16-Fin VET)", "Monto / Valor": biweekly.q2_advance_1pct_ves, "Nota Técnica": f"Base ingreso bruto Q2: Bs. {biweekly.q2_gross_revenue_ves:,.2f} ({biweekly.q2_sell_orders_count} ventas)"},
             {"Sección": "IGTF Decreto 4.972", "Casilla": "-", "Ítem": "IGTF-3%", "Concepto / Campo SENIAT": "Pagos a Terceros en Divisas/USDT (Billetera No-P2P)", "Monto / Valor": biweekly.igtf_3pct_estimated_ves, "Nota Técnica": f"Monto USDT terceros: {biweekly.igtf_taxable_usdt:,.4f} USDT | Banca VES: 0% IGTF"},
             {"Sección": "Criterio Valuación", "Casilla": "-", "Ítem": "BCV/FIFO", "Concepto / Campo SENIAT": "Criterio Homologado de Gastos en Criptoactivos", "Monto / Valor": ref_bcv, "Nota Técnica": "Comisiones P2P venta: costo histórico lote FIFO/Prom. | Retiros red: BCV día VET"},
+            {"Sección": "Desglose Comisiones", "Casilla": "-", "Ítem": "FEE-POL", "Concepto / Campo SENIAT": "Comisiones Deducidas en Resultados (5.1.02 + 5.2.01)", "Monto / Valor": total_gastos_deducibles, "Nota Técnica": f"Exchange 5.1.02 (Bs. {comisiones_binance:,.2f}) + Banco 5.2.01 (Bs. {comisiones_banco:,.2f}). Compras BUY/Red ya incluidas en costo inventario (no se deducen 2 veces)."},
             {"Sección": "Defensa SUDEBAN", "Casilla": "-", "Ítem": "1.1.01", "Concepto / Campo SENIAT": "Volumen Bancario Rotado (Capital de Trabajo)", "Monto / Valor": bank_rotated_ves, "Nota Técnica": spe_status.bank_volume_distinction_note},
         ])
         if abs(cogs_drift_ves) > 0.05:

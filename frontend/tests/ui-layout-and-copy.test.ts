@@ -524,4 +524,9 @@ test("/orders syncs filters with fiscal summary and server avg price; /accountin
   assert.ok(accountingSrc.includes("q1_advance_1pct_ves"));
   assert.ok(accountingSrc.includes("q2_advance_1pct_ves"));
   assert.ok(accountingSrc.includes("igtf_3pct_estimated_ves"));
+  assert.ok(accountingSrc.includes("hasSealedJournal"));
+  assert.ok(accountingSrc.includes("wmUnitCostVes"));
+  assert.ok(accountingSrc.includes("adjustRetroactiveSellCosts"));
+  assert.ok(ordersSrc.includes("deductible_fees_ves"));
+  assert.ok(apiSrc.includes("adjustRetroactiveSellCosts"));
 });

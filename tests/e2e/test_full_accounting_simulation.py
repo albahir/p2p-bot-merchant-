@@ -338,6 +338,7 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
     with (
         patch("src.security.api_key_manager.ApiKeyManager", return_value=fake_km),
         patch("src.core.binance_client.BinanceP2PClient", return_value=pay_client),
+        patch("src.reporting.bcv_history_service.BCVHistoryService.get_rate_for_date", return_value=900.0),
     ):
         pay_res = _request(
             app,
@@ -358,13 +359,13 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
     EXPECTED_BDV_VES = 10047.00
     EXPECTED_TOTAL_BANKS_VES = 301732.00
     EXPECTED_GROSS_REVENUE_VES = 143200.00
-    EXPECTED_COGS_FIFO_VES = 128455.00
-    EXPECTED_COGS_AVG_VES = 129425.63
+    EXPECTED_COGS_FIFO_VES = 129655.00
+    EXPECTED_COGS_AVG_VES = 127559.45
     EXPECTED_SELL_EXCHANGE_FEES_VES = 357.00
     EXPECTED_ALL_5102_VES = 357.00
     EXPECTED_BANK_FEES_VES = 468.00
-    EXPECTED_NET_PROFIT_FIFO_VES = 13920.00
-    EXPECTED_NET_PROFIT_AVG_VES = round(143200.00 - 129425.63 - 348.45 - 468.00, 2)
+    EXPECTED_NET_PROFIT_FIFO_VES = 12720.00
+    EXPECTED_NET_PROFIT_AVG_VES = round(143200.00 - 127559.45 - 343.43 - 468.00, 2)
 
     # 6A. Live Balance (/api/accounting/balances/live)
     live_res = _request(app, "GET", "/api/accounting/balances/live?year=2026&month=10")
@@ -390,9 +391,10 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
     assert l_map["1.1.01"]["initial_balance"] == pytest.approx(300000.00, abs=0.01)
     assert l_map["1.1.01"]["final_balance"] == pytest.approx(EXPECTED_TOTAL_BANKS_VES, abs=0.01)
     assert l_map["1.1.05"]["initial_balance"] == pytest.approx(18000.00, abs=0.01)
+    assert l_map["1.1.05"]["final_balance"] == pytest.approx(40668.00, abs=0.01)
     assert l_map["5.2.01"]["final_balance"] == pytest.approx(EXPECTED_BANK_FEES_VES, abs=0.01)
     assert l_map["5.1.02"]["final_balance"] == pytest.approx(EXPECTED_ALL_5102_VES, abs=0.01)
-    assert l_map["3.1.01"]["final_balance"] == pytest.approx(10000.00, abs=0.01)
+    assert l_map["3.1.01"]["final_balance"] == pytest.approx(11680.00, abs=0.01)
     assert l_map["2.1.09"]["final_balance"] == pytest.approx(0.00, abs=0.01)
 
     # 6D. Fiscal Summary FIFO & AVG (/api/fiscal/summary)
@@ -458,15 +460,17 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
     df_seniat = pd.read_excel(xl_io, sheet_name="Resumen Ejecutivo SENIAT")
     seniat_map = dict(zip(df_seniat["Ítem"].astype(str), df_seniat["Monto / Valor"]))
     assert float(seniat_map["712"]) + float(seniat_map["713 / 715"]) - float(seniat_map["717"]) == pytest.approx(float(seniat_map["718 / 734"]), abs=0.01)
+    assert float(seniat_map["718 / 734"]) == pytest.approx(EXPECTED_COGS_FIFO_VES, abs=0.01)
+    assert float(seniat_map["717"]) == pytest.approx(40668.00, abs=0.01)
 
-    # PDF debe contener el bloque legible y el inventario final 43.4000 USDT + neto 13,920.00 (extrayendo stream con pypdfium2 si está comprimido)
+    # PDF debe contener el bloque legible y el inventario final 43.4000 USDT + neto 12,720.00 (extrayendo stream con pypdfium2 si está comprimido)
     assert pdf_res.content.startswith(b"%PDF")
     import pypdfium2 as pdfium  # type: ignore[import-not-found]
     pdf_doc = pdfium.PdfDocument(pdf_res.content)
     pdf_text = "\n".join(pdf_doc[i].get_textpage().get_text_bounded() for i in range(len(pdf_doc)))
     pdf_doc.close()
     assert "43.4000" in pdf_text
-    assert "13,920.00" in pdf_text or "13920.00" in pdf_text or "13.920,00" in pdf_text
+    assert "12,720.00" in pdf_text or "12720.00" in pdf_text or "12.720,00" in pdf_text
 
     # 6F. Google Sheets Sync automático (auto-detectando 2026-10 + todas las pestañas formateadas en es_VE)
     ws_map = {}

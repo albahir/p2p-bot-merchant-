@@ -42,7 +42,11 @@ from src.integrations.statement_importer import (
 from src.reporting.accounting_engine import AccountingEngine
 from src.reporting.bcv_history_service import BCVHistoryService
 from src.reporting.excel_reporter import ExcelReporter
-from src.reporting.islr_calculator import extract_wallet_transfer_scope
+from src.reporting.islr_calculator import (
+    build_wallet_movement_note,
+    extract_wallet_transfer_scope,
+    extract_wallet_unit_cost_ves,
+)
 from src.reporting.pdf_reporter import PDFReporter
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
 from src.security.file_guards import (
@@ -866,10 +870,34 @@ def _build_accounting_export_context(
         else FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
     )
 
+    bcv_map: dict[date, float] = {}
+    for m in wallet_movements:
+        if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT" or not getattr(m, "timestamp", None):
+            continue
+        if extract_wallet_unit_cost_ves(cast(str | None, m.note)) is not None:
+            continue
+        try:
+            vet_d = bcv_hist.to_venezuela_time(cast(datetime, m.timestamp)).date()
+            if vet_d not in bcv_map:
+                day_r = bcv_hist.get_rate_for_date(vet_d)
+                if day_r and float(day_r) > 0.0:
+                    bcv_map[vet_d] = float(day_r)
+        except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+            pass
+
     if initial_usdt > 0.0 or cutoff_date is not None or period_cfg.source == "saved":
-        period_tax_results = calc.process_orders(period_orders)
+        period_tax_results = calc.process_orders(
+            period_orders,
+            wallet_movements=wallet_movements or None,
+            bcv_rate_by_date=bcv_map or None,
+        )
     else:
-        all_tax_results = calc.process_orders(all_orders)
+        all_wm = wallet_repo.list_by_period(start_date=datetime(2020, 1, 1), end_date=end_dt, user_id=uid)
+        all_tax_results = calc.process_orders(
+            all_orders,
+            wallet_movements=all_wm or None,
+            bcv_rate_by_date=bcv_map or None,
+        )
         period_tax_results = [r for r in all_tax_results if _in_period_bounds(r.created_at)]
 
     holder = str(getattr(current_user, "full_name", None) or current_user.username)
@@ -1626,6 +1654,7 @@ class WalletMovementItemResponse(BaseModel):
     status: str
     date_vet: str
     transfer_scope: Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"] = "UNCLASSIFIED"
+    unit_cost_ves: float | None = None
 
 
 class CreateWalletMovementRequest(BaseModel):
@@ -1638,6 +1667,7 @@ class CreateWalletMovementRequest(BaseModel):
     note: str | None = Field(default=None, max_length=255)
     date_vet: str | None = Field(default=None, description="Fecha VET YYYY-MM-DD (por defecto hoy VET)")
     transfer_scope: Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"] = "UNCLASSIFIED"
+    unit_cost_ves: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0)
 
 
 class SyncBinancePayRequest(BaseModel):
@@ -1685,6 +1715,7 @@ def _serialize_wallet_movement(m: WalletMovement) -> WalletMovementItemResponse:
         status=str(m.status or "COMPLETED"),
         date_vet=vet_str,
         transfer_scope=scope,
+        unit_cost_ves=extract_wallet_unit_cost_ves(raw_note),
     )
 
 
@@ -1727,16 +1758,11 @@ def create_wallet_movement(
     else:
         ts_utc = datetime.now(UTC).replace(tzinfo=None)
 
-    raw_note = (payload.note or "").strip()
-    detected_scope = extract_wallet_transfer_scope(raw_note)
-    if payload.transfer_scope == "THIRD_PARTY_PAYMENT" and detected_scope != "THIRD_PARTY_PAYMENT":
-        prefix = "[Tercero · IGTF 3%]"
-        combined_note = f"{prefix} {raw_note}".strip() if raw_note else prefix
-    elif payload.transfer_scope == "SELF_TRANSFER" and detected_scope != "SELF_TRANSFER":
-        prefix = "[Propio · Exento IGTF]"
-        combined_note = f"{prefix} {raw_note}".strip() if raw_note else prefix
-    else:
-        combined_note = raw_note
+    combined_note = build_wallet_movement_note(
+        payload.note,
+        transfer_scope=payload.transfer_scope,
+        unit_cost_ves=payload.unit_cost_ves,
+    )
 
     txid = f"u{uid or 0}:MAN:{uuid.uuid4().hex[:16]}"
     mov = WalletMovement(
@@ -1748,13 +1774,31 @@ def create_wallet_movement(
         network=payload.channel[:30],
         txid=txid,
         address=(payload.counterparty or "").strip()[:128] or None,
-        note=combined_note[:255] or None,
+        note=combined_note,
         status="COMPLETED",
         timestamp=ts_utc,
     )
     repo = WalletMovementRepository(db, user_id=uid)
     saved = repo.create(mov)
+    eng = AccountingEngine(db=db, user_id=uid)
+    eng.record_wallet_movement(saved, unit_cost_ves=payload.unit_cost_ves)
+    dt_vet_saved = ts_utc.replace(tzinfo=UTC).astimezone(vet_tz)
+    eng.reconcile_retroactive_sell_adjustments(dt_vet_saved.year, dt_vet_saved.month)
     return _serialize_wallet_movement(saved)
+
+
+@router.post("/adjust-retroactive-costs")
+def adjust_retroactive_sell_costs(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    year: Annotated[int, Query(ge=2020, le=2100)] = 2026,
+    month: Annotated[int, Query(ge=1, le=12)] = 11,
+) -> dict[str, Any]:
+    """Emite asientos append-only de ajuste (6.1.01/5.1.02 <-> 1.1.05) ante cargas retroactivas."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    eng = AccountingEngine(db=db, user_id=uid)
+    created = eng.reconcile_retroactive_sell_adjustments(year, month)
+    return {"adjusted_entries": len(created), "year": year, "month": month}
 
 
 @router.delete("/wallet-movements/{movement_id}")
@@ -1774,8 +1818,15 @@ def delete_wallet_movement(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Movimiento de billetera no encontrado.",
         )
+    eng = AccountingEngine(db=db, user_id=uid)
+    eng.reverse_wallet_movement_entries(row, auto_commit=False)
+    vet_tz = timezone(timedelta(hours=-4))
+    row_ts = cast(datetime | None, row.timestamp)
     db.delete(row)
     db.commit()
+    if row_ts is not None:
+        dt_vet_del = (row_ts.replace(tzinfo=UTC) if row_ts.tzinfo is None else row_ts).astimezone(vet_tz)
+        eng.reconcile_retroactive_sell_adjustments(dt_vet_del.year, dt_vet_del.month)
     return {"deleted": True, "id": movement_id}
 
 
@@ -1899,6 +1950,7 @@ def sync_binance_pay_movements(
 
     repo = WalletMovementRepository(db, user_id=uid or None)
     inserted = 0
+    inserted_movs: list[WalletMovement] = []
     existing = 0
     pay_in_count = 0
     pay_out_count = 0
@@ -1991,7 +2043,8 @@ def sync_binance_pay_movements(
             status="COMPLETED",
             timestamp=ts_utc,
         )
-        repo.create(mov)
+        saved_pay = repo.create(mov)
+        inserted_movs.append(saved_pay)
         inserted += 1
         if mov_type == "DEPOSIT":
             pay_in_count += 1
@@ -2041,7 +2094,8 @@ def sync_binance_pay_movements(
             status="COMPLETED",
             timestamp=ts_utc,
         )
-        repo.create(mov)
+        saved_pay = repo.create(mov)
+        inserted_movs.append(saved_pay)
         inserted += 1
         deposits_count += 1
 
@@ -2088,9 +2142,19 @@ def sync_binance_pay_movements(
             status="COMPLETED",
             timestamp=ts_utc,
         )
-        repo.create(mov)
+        saved_pay = repo.create(mov)
+        inserted_movs.append(saved_pay)
         inserted += 1
         withdrawals_count += 1
+
+    if inserted_movs:
+        eng = AccountingEngine(db=db, user_id=uid or None)
+        for m_ins in sorted(
+            inserted_movs, key=lambda x: cast(datetime, x.timestamp or datetime.now(UTC))
+        ):
+            eng.record_wallet_movement(m_ins, auto_commit=False)
+        db.commit()
+        eng.reconcile_retroactive_sell_adjustments(payload.year, payload.month)
 
     pay_count = pay_in_count + pay_out_count
     total_fetched = len(raw_items) + len(raw_deposits) + len(raw_withdrawals)

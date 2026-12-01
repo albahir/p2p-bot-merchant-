@@ -81,6 +81,10 @@ class FiscalReconciliationResult:
     net_margin_pct: float = 0.0
     spe_advance_exceeds_margin: bool = False
     spe_regime_warning: str = ""
+    deductible_fees_ves: float = 0.0
+    informative_cost_fees_ves: float = 0.0
+    deposit_cost_ves: float = 0.0
+    withdrawal_cost_ves: float = 0.0
 
 
 class FiscalReconciler:
@@ -386,6 +390,24 @@ class FiscalReconciler:
                 )
             )
 
+        all_hist_movs = [
+            m
+            for m in self.wallet_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
+            if (m.asset or "").upper() == asset.upper()
+        ]
+        bcv_map: dict[date, float] = {}
+        for m in all_hist_movs:
+            if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT" or not getattr(m, "timestamp", None):
+                continue
+            try:
+                vet_d = hist_svc_wd.to_venezuela_time(cast(datetime, m.timestamp)).date()
+                if vet_d not in bcv_map:
+                    day_r = hist_svc_wd.get_rate_for_date(vet_d)
+                    if day_r and float(day_r) > 0.0:
+                        bcv_map[vet_d] = float(day_r)
+            except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                pass
+
         normalized_method = "AVG" if cost_method.strip().upper() in ("AVG", "PROMEDIO", "WEIGHTED_AVG") else "FIFO"
         fallback_bcv = initial_bcv_rate if initial_bcv_rate > 0 else None
         calculator = (
@@ -393,51 +415,16 @@ class FiscalReconciler:
             if normalized_method == "AVG"
             else FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
         )
-        all_trade_results = calculator.process_orders(history_orders)
+        all_trade_results = calculator.process_orders(
+            history_orders,
+            wallet_movements=all_hist_movs or None,
+            bcv_rate_by_date=bcv_map or None,
+        )
         trade_results = (
             [r for r in all_trade_results if r.order_number in scoped_order_numbers]
             if has_custom_slice
             else all_trade_results
         )
-
-        # Riesgo 2: Si alguna venta tuvo faltante de inventario P2P pero existen depósitos no-P2P,
-        # re-evaluar el motor fiscal incorporando cronológicamente depósitos/retiros valorados a tasa BCV.
-        has_sell_shortfall = any(r.inventory_shortfall_crypto > 1e-6 for r in trade_results)
-        if has_sell_shortfall and any(
-            str(getattr(m, "movement_type", "") or "").upper() == "DEPOSIT" for m in asset_movements
-        ):
-            all_hist_movs = [
-                m
-                for m in self.wallet_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
-                if (m.asset or "").upper() == asset.upper()
-            ]
-            bcv_map: dict[date, float] = {}
-            for m in all_hist_movs:
-                if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT" or not getattr(m, "timestamp", None):
-                    continue
-                try:
-                    vet_d = hist_svc_wd.to_venezuela_time(cast(datetime, m.timestamp)).date()
-                    if vet_d not in bcv_map:
-                        day_r = hist_svc_wd.get_rate_for_date(vet_d)
-                        if day_r and float(day_r) > 0.0:
-                            bcv_map[vet_d] = float(day_r)
-                except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
-                    pass
-            calculator = (
-                WeightedAverageCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
-                if normalized_method == "AVG"
-                else FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
-            )
-            all_trade_results = calculator.process_orders(
-                history_orders,
-                wallet_movements=all_hist_movs,
-                bcv_rate_by_date=bcv_map or None,
-            )
-            trade_results = (
-                [r for r in all_trade_results if r.order_number in scoped_order_numbers]
-                if has_custom_slice
-                else all_trade_results
-            )
 
         gross_revenue_ves = sum(r.total_revenue_fiat for r in trade_results)
         acquisition_cost_ves = sum(r.acquisition_cost_fiat for r in trade_results)
@@ -458,7 +445,9 @@ class FiscalReconciler:
                 buy_p2p_bcv_fees_ves += float(getattr(o, "fee_fiat", 0.0) or 0.0)
 
         total_fees = withdrawal_fees + p2p_crypto_fees
-        total_fees_ves = sell_exchange_fees_ves + buy_p2p_bcv_fees_ves + withdrawal_fees_ves + bank_vouchers_fees
+        deductible_fees_ves = sell_exchange_fees_ves + bank_vouchers_fees
+        informative_cost_fees_ves = buy_p2p_bcv_fees_ves + withdrawal_fees_ves
+        total_fees_ves = deductible_fees_ves + informative_cost_fees_ves
 
         # Ecuación de consistencia: Saldo Final Teórico
         calculated_final = round(initial_balance + total_inflows - total_outflows - total_fees, 6)
@@ -598,6 +587,10 @@ class FiscalReconciler:
             net_margin_pct=biweekly.net_margin_pct,
             spe_advance_exceeds_margin=biweekly.spe_advance_exceeds_margin,
             spe_regime_warning=biweekly.spe_regime_warning,
+            deductible_fees_ves=round(deductible_fees_ves, 2),
+            informative_cost_fees_ves=round(informative_cost_fees_ves, 2),
+            deposit_cost_ves=round(calculator.deposit_cost_total_ves, 2),
+            withdrawal_cost_ves=round(calculator.withdrawal_cost_total_ves, 2),
         )
 
     def save_snapshot(self, result: FiscalReconciliationResult) -> FiscalPeriodSnapshot:

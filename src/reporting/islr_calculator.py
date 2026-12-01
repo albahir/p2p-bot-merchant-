@@ -430,6 +430,43 @@ def extract_wallet_transfer_scope(note: str | None) -> str:
     return "UNCLASSIFIED"
 
 
+_COST_VES_TAG_RE = re.compile(r"\[COST_VES:\s*([0-9]+(?:\.[0-9]+)?)\s*\]", re.IGNORECASE)
+
+
+def extract_wallet_unit_cost_ves(note: str | None) -> float | None:
+    """Extrae el costo unitario real en VES/USDT etiquetado en un movimiento no-P2P (`[COST_VES:...]`)."""
+    if not note:
+        return None
+    m = _COST_VES_TAG_RE.search(str(note))
+    if not m:
+        return None
+    try:
+        val = float(m.group(1))
+        return val if val > 0.0 else None
+    except ValueError:
+        return None
+
+
+def build_wallet_movement_note(
+    raw_note: str | None,
+    transfer_scope: str = "UNCLASSIFIED",
+    unit_cost_ves: float | None = None,
+) -> str | None:
+    """Compone la nota persistida preservando prefijo IGTF y costo unitario real para traspasos propios."""
+    cleaned = _COST_VES_TAG_RE.sub("", str(raw_note or "")).strip()
+    tags: list[str] = []
+    detected_scope = extract_wallet_transfer_scope(cleaned)
+    if transfer_scope == "THIRD_PARTY_PAYMENT" and detected_scope != "THIRD_PARTY_PAYMENT":
+        tags.append("[Tercero · IGTF 3%]")
+    elif transfer_scope == "SELF_TRANSFER" and detected_scope != "SELF_TRANSFER":
+        tags.append("[Propio · Exento IGTF]")
+    if unit_cost_ves is not None and float(unit_cost_ves) > 0.0:
+        tags.append(f"[COST_VES:{float(unit_cost_ves):.4f}]")
+    prefix = " ".join(tags)
+    combined = f"{prefix} {cleaned}".strip() if (prefix and cleaned) else (prefix or cleaned)
+    return combined[:255] or None
+
+
 def compute_spe_biweekly_metrics(
     orders: list[Any],
     wallet_movements: list[Any] | None = None,

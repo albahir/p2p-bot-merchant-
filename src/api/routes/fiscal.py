@@ -77,6 +77,8 @@ class FiscalReconciliationResponse(BaseModel):
     net_margin_pct: float = 0.0
     spe_advance_exceeds_margin: bool = False
     spe_regime_warning: str = ""
+    deductible_fees_ves: float = 0.0
+    informative_cost_fees_ves: float = 0.0
 
 
 def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> FiscalReconciliationResponse:
@@ -129,6 +131,8 @@ def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> Fisc
         net_margin_pct=res.net_margin_pct,
         spe_advance_exceeds_margin=res.spe_advance_exceeds_margin,
         spe_regime_warning=res.spe_regime_warning,
+        deductible_fees_ves=res.deductible_fees_ves,
+        informative_cost_fees_ves=res.informative_cost_fees_ves,
     )
 
 

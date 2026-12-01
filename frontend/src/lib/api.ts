@@ -1407,6 +1407,8 @@ export interface FiscalSummary {
   net_margin_pct?: number;
   spe_advance_exceeds_margin?: boolean;
   spe_regime_warning?: string;
+  deductible_fees_ves?: number;
+  informative_cost_fees_ves?: number;
 }
 
 export async function getFiscalSummary(
@@ -1626,6 +1628,7 @@ export interface WalletMovementItem {
   status: string;
   date_vet: string;
   transfer_scope?: "UNCLASSIFIED" | "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT";
+  unit_cost_ves?: number | null;
 }
 
 export interface CreateWalletMovementPayload {
@@ -1638,6 +1641,7 @@ export interface CreateWalletMovementPayload {
   note?: string;
   date_vet?: string;
   transfer_scope?: "UNCLASSIFIED" | "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT";
+  unit_cost_ves?: number;
 }
 
 export interface SyncBinancePayResponse {
@@ -1680,6 +1684,22 @@ export async function deleteWalletMovement(
   return apiRequest<{ deleted: boolean; id: number }>(
     `/api/accounting/wallet-movements/${movementId}`,
     { method: "DELETE" }
+  );
+}
+
+export async function adjustRetroactiveSellCosts(
+  year: number,
+  month: number
+): Promise<{
+  success: boolean;
+  year: number;
+  month: number;
+  adjusted_entries: number;
+  message: string;
+}> {
+  return apiRequest(
+    `/api/accounting/adjust-retroactive-costs?year=${year}&month=${month}`,
+    { method: "POST" }
   );
 }
 

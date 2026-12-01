@@ -17,6 +17,7 @@ import {
   User,
   VENEZUELAN_BANK_CATALOG,
   WalletMovementItem,
+  adjustRetroactiveSellCosts,
   bankMatchesProfile,
   canonicalBankName,
   closeFiscalPeriod,
@@ -158,6 +159,8 @@ export default function AccountingPage() {
   const [wmTransferScope, setWmTransferScope] = useState<
     "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT"
   >("SELF_TRANSFER");
+  const [wmUnitCostVes, setWmUnitCostVes] = useState<number>(0);
+  const [adjustingCosts, setAdjustingCosts] = useState<boolean>(false);
   const [wmDateVet, setWmDateVet] = useState<string>(() => {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
@@ -186,6 +189,13 @@ export default function AccountingPage() {
   const [fiscalSummary, setFiscalSummary] = useState<FiscalSummary | null>(null);
   const [costMethod, setCostMethod] = useState<"FIFO" | "AVG">("FIFO");
   const [showAlertsDetail, setShowAlertsDetail] = useState<boolean>(false);
+  const hasSealedJournal = journalEntries.length > 0;
+
+  useEffect(() => {
+    if (hasSealedJournal && costMethod !== "FIFO") {
+      setCostMethod("FIFO");
+    }
+  }, [hasSealedJournal, costMethod]);
 
   const [lastVoucher, setLastVoucher] = useState<UploadVoucherResponse | null>(null);
   const [manualOrderNumber, setManualOrderNumber] = useState<string>("");
@@ -456,10 +466,15 @@ export default function AccountingPage() {
         note: wmNote.trim() || undefined,
         date_vet: wmDateVet || undefined,
         transfer_scope: wmTransferScope,
+        unit_cost_ves:
+          wmType === "DEPOSIT" && wmTransferScope === "SELF_TRANSFER" && wmUnitCostVes > 0
+            ? wmUnitCostVes
+            : undefined,
       });
       setShowWalletModal(false);
       setWmAmount(0);
       setWmFee(0);
+      setWmUnitCostVes(0);
       setWmCounterparty("");
       setWmNote("");
       setWmTransferScope("SELF_TRANSFER");
@@ -477,6 +492,26 @@ export default function AccountingPage() {
       });
     } finally {
       setSavingWallet(false);
+    }
+  }
+
+  async function handleAdjustRetroactiveCosts() {
+    setFeedback(null);
+    setAdjustingCosts(true);
+    try {
+      const res = await adjustRetroactiveSellCosts(year, month);
+      setFeedback({
+        type: "success",
+        text: res.message || `Ajuste retroactivo completado (${res.adjusted_entries} asiento(s)).`,
+      });
+      await loadAccountingData();
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo ejecutar el ajuste retroactivo PEPS.",
+      });
+    } finally {
+      setAdjustingCosts(false);
     }
   }
 
@@ -1898,16 +1933,32 @@ export default function AccountingPage() {
                   </button>
                   <button
                     type="button"
+                    disabled={hasSealedJournal}
+                    title={
+                      hasSealedJournal
+                        ? "PEPS fijado: el Libro Diario inmutable registra costos bajo PEPS (Art. 177 RLISLR)."
+                        : undefined
+                    }
                     onClick={() => setCostMethod("AVG")}
-                    className={`px-2 py-0.5 rounded cursor-pointer ${
-                      costMethod === "AVG"
-                        ? "bg-surface-container-high text-white font-semibold"
-                        : "text-slate-400 hover:text-white"
+                    className={`px-2 py-0.5 rounded transition-colors ${
+                      hasSealedJournal
+                        ? "opacity-40 cursor-not-allowed text-slate-500"
+                        : costMethod === "AVG"
+                        ? "bg-surface-container-high text-white font-semibold cursor-pointer"
+                        : "text-slate-400 hover:text-white cursor-pointer"
                     }`}
                   >
                     Promedio
                   </button>
                 </div>
+                {hasSealedJournal && (
+                  <span
+                    className="px-2 py-0.5 rounded bg-tertiary/10 border border-tertiary/30 text-tertiary text-[10px]"
+                    title="Libro Diario inmutable sellado en PEPS (FIFO)."
+                  >
+                    PEPS fijado (LISLR)
+                  </span>
+                )}
               </div>
               <span className="text-slate-400">
                 Papel de trabajo: <strong className="text-slate-200">{detectedFormCode}</strong> ·
@@ -2034,6 +2085,26 @@ export default function AccountingPage() {
                     ({(fiscalSummary.igtf_taxable_usdt ?? 0).toFixed(2)} USDT)
                   </span>
                 </div>
+                {fiscalSummary.spe_advance_exceeds_margin && fiscalSummary.spe_regime_warning ? (
+                  <div className="col-span-2 sm:col-span-5 text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                    {fiscalSummary.spe_regime_warning}
+                  </div>
+                ) : null}
+                {fiscalSummary.ledger_drift_warning ? (
+                  <div className="col-span-2 sm:col-span-5 flex flex-wrap items-center justify-between gap-2 text-[10px] text-amber-200 bg-amber-500/10 border border-amber-500/35 rounded-lg px-2.5 py-2">
+                    <span className="flex-1 min-w-[200px]">{fiscalSummary.ledger_drift_warning}</span>
+                    {!periodClosed && (
+                      <button
+                        type="button"
+                        disabled={adjustingCosts}
+                        onClick={handleAdjustRetroactiveCosts}
+                        className="px-2.5 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-200 font-semibold cursor-pointer disabled:opacity-50"
+                      >
+                        {adjustingCosts ? "Ajustando..." : "Ajustar costos retroactivos"}
+                      </button>
+                    )}
+                  </div>
+                ) : null}
               </div>
             )}
           </div>
@@ -2426,6 +2497,26 @@ export default function AccountingPage() {
                   </button>
                 </div>
               </div>
+
+              {wmType === "DEPOSIT" && wmTransferScope === "SELF_TRANSFER" && (
+                <div className="space-y-1.5">
+                  <label htmlFor="wm-unit-cost" className="block text-[10px] font-mono uppercase text-slate-400">
+                    Costo unitario real (Bs./USDT, opcional — vacío = BCV)
+                  </label>
+                  <BankAmountInput
+                    id="wm-unit-cost"
+                    value={wmUnitCostVes}
+                    onChange={setWmUnitCostVes}
+                    ariaLabel="Costo unitario real en Bs. por USDT"
+                    className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white text-right tabular-nums"
+                  />
+                  {wmAmount > 0 && wmUnitCostVes > 0 && (
+                    <div className="text-[10px] font-mono text-tertiary/90 text-right tabular-nums">
+                      Lote FIFO ingresado a costo arrastrado: Bs. {(wmAmount * wmUnitCostVes).toFixed(2)}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div>
                 <label htmlFor="wm-party" className="block text-[10px] font-mono uppercase text-slate-400 mb-1">

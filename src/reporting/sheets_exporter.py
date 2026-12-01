@@ -1044,6 +1044,7 @@ class SheetsExporter:
         initial_usdt_cost_ves: float = 0.0,
         bcv_rate: float | None = None,
         actual_final_usdt: float | None = None,
+        cost_method: str = "FIFO",
     ) -> bool:
         """Sincroniza pestañas complementarias del período: Detalle P2P, Kardex USDT, Depósitos/Retiros y Conciliación Bancaria."""
         if not sheet_id:
@@ -1148,11 +1149,23 @@ class SheetsExporter:
             ]
             ing_otros_u = round(sum(float(m.amount or 0.0) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"), 4)
             egr_otros_u = round(sum(float(m.amount or 0.0) + float(m.fee or 0.0) for m in wm_usdt if str(m.movement_type or "").upper() == "WITHDRAWAL"), 4)
-            ing_otros_ves = round(ing_otros_u * ref_bcv, 2) if ref_bcv > 0 else 0.0
-            egr_otros_ves = round(egr_otros_u * ref_bcv, 2) if ref_bcv > 0 else 0.0
+            from src.reporting.tax_engine import compute_kardex_wallet_and_inventory_costs
+
+            if usdt_orders or wm_usdt:
+                ing_otros_ves, egr_otros_ves, inv_final_ves = compute_kardex_wallet_and_inventory_costs(
+                    orders=usdt_orders,
+                    wallet_movements=wm_usdt,
+                    initial_usdt=init_u,
+                    initial_usdt_cost_ves=init_cost,
+                    bcv_rate=ref_bcv,
+                    cost_method=cost_method,
+                )
+            else:
+                ing_otros_ves = 0.0
+                egr_otros_ves = 0.0
+                inv_final_ves = round(max(0.0, init_cost - costo_ventas - sell_crypto_fees_ves), 2)
 
             inv_final_u = round(init_u + compras_u + ing_otros_u - ventas_u - egr_otros_u - p2p_crypto_fees, 4)
-            inv_final_ves = round(max(0.0, init_cost + compras_ves + ing_otros_ves - costo_ventas - sell_crypto_fees_ves - egr_otros_ves), 2)
 
             kardex_rows: list[list[Any]] = [
                 ["Concepto (Art. 177 Rgto. LISLR)", "Cantidad (USDT)", "Valor / Costo Ref. (VES)", "Período"],

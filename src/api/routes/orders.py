@@ -170,6 +170,16 @@ def sync_binance_orders(
             detail=result.error_message or "Error sincronizando con Binance API.",
         )
 
+    if result.orders_inserted > 0 or result.orders_updated > 0 or result.reconciled_vouchers > 0:
+        from datetime import UTC, datetime, timedelta, timezone
+
+        from src.reporting.accounting_engine import AccountingEngine
+
+        vet_now = datetime.now(UTC).astimezone(timezone(timedelta(hours=-4)))
+        target_y = int(req.year) if req.year is not None else vet_now.year
+        target_m = int(req.month) if req.month is not None else vet_now.month
+        AccountingEngine(db=db, user_id=uid).reconcile_retroactive_sell_adjustments(target_y, target_m)
+
     parts = [f"Sincronización completada ({result.effective_days}d): {result.orders_inserted} nuevas órdenes"]
     if result.orders_updated > 0:
         parts.append(f"{result.orders_updated} actualizadas")

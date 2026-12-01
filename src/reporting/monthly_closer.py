@@ -2,7 +2,7 @@
 
 import logging
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 from src.data.repositories import OrderRepository
@@ -10,6 +10,7 @@ from src.reporting.excel_reporter import ExcelReporter
 from src.reporting.tax_engine import CostMethod, FIFOCostMethod
 
 logger = logging.getLogger("monthly_closer")
+_VET_TZ = timezone(timedelta(hours=-4))
 
 MONTH_NAMES_ES = [
     "Enero", "Febrero", "Marzo", "Abril", "Mayo", "Junio",
@@ -43,11 +44,23 @@ class MonthlyFiscalCloser:
         if month < 1 or month > 12:
             return None, {"error": "Mes inválido (debe ser entre 1 y 12)"}
 
-        start_dt = datetime(year, month, 1, 0, 0, 0, tzinfo=UTC)
+        start_dt = (
+            datetime(year, month, 1, 0, 0, 0, tzinfo=_VET_TZ)
+            .astimezone(UTC)
+            .replace(tzinfo=None)
+        )
         if month == 12:
-            next_month_start = datetime(year + 1, 1, 1, 0, 0, 0, tzinfo=UTC)
+            next_month_start = (
+                datetime(year + 1, 1, 1, 0, 0, 0, tzinfo=_VET_TZ)
+                .astimezone(UTC)
+                .replace(tzinfo=None)
+            )
         else:
-            next_month_start = datetime(year, month + 1, 1, 0, 0, 0, tzinfo=UTC)
+            next_month_start = (
+                datetime(year, month + 1, 1, 0, 0, 0, tzinfo=_VET_TZ)
+                .astimezone(UTC)
+                .replace(tzinfo=None)
+            )
         end_dt = next_month_start - timedelta(microseconds=1)
 
         db = self.session_factory()

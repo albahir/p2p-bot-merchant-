@@ -12,7 +12,7 @@ from typing import Any, cast
 from src.data.models import BankVoucher, JournalEntry, Order
 from src.reporting.accounting_engine import LedgerSummary
 from src.reporting.islr_calculator import build_seniat_casillas, compute_islr_estimation
-from src.reporting.tax_engine import TradeResult
+from src.reporting.tax_engine import TradeResult, compute_kardex_wallet_and_inventory_costs
 
 VET_TZ = timezone(timedelta(hours=-4))
 
@@ -346,12 +346,19 @@ class PDFReporter:
             ),
             4,
         )
-        otros_ing_ves_tmp = round(otros_ing_usdt_tmp * ref_bcv, 2) if ref_bcv > 0 else 0.0
-        otros_egr_ves_tmp = round(otros_egr_usdt_tmp * ref_bcv, 2) if ref_bcv > 0 else 0.0
-        fin_inv_tmp = round(
-            max(0.0, init_cost_tmp + compras_bs_tmp + otros_ing_ves_tmp - costo_peps - sell_crypto_fees_ves_tmp - otros_egr_ves_tmp),
-            2,
-        )
+        if usdt_orders or wm_usdt_tmp:
+            otros_ing_ves_tmp, otros_egr_ves_tmp, fin_inv_tmp = compute_kardex_wallet_and_inventory_costs(
+                orders=usdt_orders,
+                wallet_movements=wm_usdt_tmp,
+                initial_usdt=init_usdt_tmp,
+                initial_usdt_cost_ves=init_cost_tmp,
+                bcv_rate=ref_bcv,
+                cost_method=cost_method,
+            )
+        else:
+            otros_ing_ves_tmp = 0.0
+            otros_egr_ves_tmp = 0.0
+            fin_inv_tmp = round(max(0.0, init_cost_tmp - costo_peps - sell_crypto_fees_ves_tmp), 2)
         casillas = build_seniat_casillas(
             islr=islr_est,
             initial_inventory_ves=init_cost_tmp,

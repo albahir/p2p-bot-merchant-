@@ -607,12 +607,21 @@ export default function OrdersPage() {
               USDT
             </div>
             <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-              Bs.{" "}
-              {(fiscalSummary?.total_fees_ves ?? 0).toLocaleString("es-VE", {
+              Deducibles (5.1.02+5.2.01): Bs.{" "}
+              {(fiscalSummary?.deductible_fees_ves ?? 0).toLocaleString("es-VE", {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               })}
             </div>
+            {(fiscalSummary?.informative_cost_fees_ves ?? 0) > 0 && (
+              <div className="mt-0.5 text-[9px] sm:text-[10px] font-mono text-slate-500 tabular-nums truncate">
+                Costo/Red (inf.): Bs.{" "}
+                {(fiscalSummary?.informative_cost_fees_ves ?? 0).toLocaleString("es-VE", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}
+              </div>
+            )}
           </div>
 
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">

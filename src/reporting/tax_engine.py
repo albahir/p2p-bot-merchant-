@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any, cast
 
 from src.data.models import Order
+from src.reporting.islr_calculator import extract_wallet_unit_cost_ves
 
 _VET_TZ = timezone(timedelta(hours=-4))
 
@@ -26,6 +27,12 @@ def _lookup_movement_bcv_rate(
     bcv_rate_by_date: dict[date, float] | None,
     fallback_rate: float,
 ) -> float:
+    explicit_cost = float(getattr(movement, "unit_cost_ves", 0.0) or 0.0)
+    if explicit_cost > 0.0:
+        return explicit_cost
+    note_cost = extract_wallet_unit_cost_ves(getattr(movement, "note", None))
+    if note_cost is not None and note_cost > 0.0:
+        return note_cost
     direct = float(getattr(movement, "bcv_rate", 0.0) or 0.0)
     if direct > 0.0:
         return direct
@@ -131,6 +138,8 @@ class FIFOCostMethod(CostMethod):
         self.open_lots: list[TaxLot] = []
         self.open_crypto_total: float = 0.0
         self.open_cost_total_ves: float = 0.0
+        self.deposit_cost_total_ves: float = 0.0
+        self.withdrawal_cost_total_ves: float = 0.0
 
     @staticmethod
     def _consume_fifo_lots(inventory: list[TaxLot], amount: float) -> tuple[float, float]:
@@ -161,6 +170,8 @@ class FIFOCostMethod(CostMethod):
     ) -> list[TradeResult]:
         self.inventory_warnings = []
         self.bcv_warnings = []
+        self.deposit_cost_total_ves = 0.0
+        self.withdrawal_cost_total_ves = 0.0
         starting_lots = initial_inventory if initial_inventory is not None else self.initial_inventory
         inventory: list[TaxLot] = [
             TaxLot(
@@ -192,17 +203,20 @@ class FIFOCostMethod(CostMethod):
                         self.bcv_warnings.append(
                             f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
                         )
+                    dep_cost = amt * eff_rate
+                    self.deposit_cost_total_ves += dep_cost
                     inventory.append(
                         TaxLot(
                             crypto_amount=amt,
-                            total_cost_fiat=amt * eff_rate,
+                            total_cost_fiat=dep_cost,
                             unit_cost_fiat=eff_rate,
                         )
                     )
                 elif m_type == "WITHDRAWAL":
                     out_qty = max(0.0, amt + fee)
                     if out_qty > 0.0:
-                        _, missing = self._consume_fifo_lots(inventory, out_qty)
+                        wdr_cost, missing = self._consume_fifo_lots(inventory, out_qty)
+                        self.withdrawal_cost_total_ves += wdr_cost
                         if missing > 1e-6:
                             self.inventory_warnings.append(
                                 f"Retiro/Pago {getattr(item, 'txid', '') or 'WALLET'}: excede inventario PEPS "
@@ -299,6 +313,8 @@ class FIFOCostMethod(CostMethod):
         ]
         self.open_crypto_total = round(sum(lot.crypto_amount for lot in self.open_lots), 8)
         self.open_cost_total_ves = round(sum(lot.total_cost_fiat for lot in self.open_lots), 2)
+        self.deposit_cost_total_ves = round(self.deposit_cost_total_ves, 2)
+        self.withdrawal_cost_total_ves = round(self.withdrawal_cost_total_ves, 2)
         return results
 
 
@@ -319,6 +335,8 @@ class WeightedAverageCostMethod(CostMethod):
         self.open_lots: list[TaxLot] = []
         self.open_crypto_total: float = 0.0
         self.open_cost_total_ves: float = 0.0
+        self.deposit_cost_total_ves: float = 0.0
+        self.withdrawal_cost_total_ves: float = 0.0
 
     def process_orders(
         self,
@@ -329,6 +347,8 @@ class WeightedAverageCostMethod(CostMethod):
     ) -> list[TradeResult]:
         self.inventory_warnings = []
         self.bcv_warnings = []
+        self.deposit_cost_total_ves = 0.0
+        self.withdrawal_cost_total_ves = 0.0
         starting_lots = initial_inventory if initial_inventory is not None else self._initial_lots
         total_crypto = sum(float(lot.crypto_amount) for lot in starting_lots)
         total_cost_fiat = sum(float(lot.total_cost_fiat) for lot in starting_lots)
@@ -354,15 +374,19 @@ class WeightedAverageCostMethod(CostMethod):
                         self.bcv_warnings.append(
                             f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
                         )
+                    dep_cost = amt * eff_rate
+                    self.deposit_cost_total_ves += dep_cost
                     total_crypto += amt
-                    total_cost_fiat += amt * eff_rate
+                    total_cost_fiat += dep_cost
                 elif m_type == "WITHDRAWAL":
                     out_qty = max(0.0, amt + fee)
                     if out_qty > 0.0:
                         avg_unit = (total_cost_fiat / total_crypto) if total_crypto > 0.0 else 0.0
                         covered = min(out_qty, total_crypto) if total_crypto > 0.0 else 0.0
+                        wdr_cost = avg_unit * covered
+                        self.withdrawal_cost_total_ves += wdr_cost
                         total_crypto = max(0.0, total_crypto - covered)
-                        total_cost_fiat = max(0.0, total_cost_fiat - (avg_unit * covered))
+                        total_cost_fiat = max(0.0, total_cost_fiat - wdr_cost)
                         if out_qty > covered + 1e-6:
                             self.inventory_warnings.append(
                                 f"Retiro/Pago {getattr(item, 'txid', '') or 'WALLET'}: excede inventario Promedio "
@@ -448,6 +472,8 @@ class WeightedAverageCostMethod(CostMethod):
 
         self.open_crypto_total = round(max(0.0, total_crypto), 8)
         self.open_cost_total_ves = round(max(0.0, total_cost_fiat), 2)
+        self.deposit_cost_total_ves = round(self.deposit_cost_total_ves, 2)
+        self.withdrawal_cost_total_ves = round(self.withdrawal_cost_total_ves, 2)
         self.open_lots = (
             [
                 TaxLot(
@@ -460,3 +486,42 @@ class WeightedAverageCostMethod(CostMethod):
             else []
         )
         return results
+
+
+def compute_kardex_wallet_and_inventory_costs(
+    *,
+    orders: Sequence[Order],
+    wallet_movements: Sequence[Any] | None = None,
+    initial_usdt: float = 0.0,
+    initial_usdt_cost_ves: float = 0.0,
+    bcv_rate: float = 0.0,
+    cost_method: str = "FIFO",
+    bcv_rate_by_date: dict[date, float] | None = None,
+) -> tuple[float, float, float]:
+    """Calcula (depósitos_ves, retiros_fifo_avg_ves, inventario_final_ves) para paridad 716-717=718."""
+    init_u = round(float(initial_usdt or 0.0), 4)
+    init_cost = round(float(initial_usdt_cost_ves or 0.0), 2)
+    ref_bcv = float(bcv_rate or 0.0)
+    if init_cost <= 0.0 and init_u > 0.0 and ref_bcv > 0.0:
+        init_cost = round(init_u * ref_bcv, 2)
+    init_lots = (
+        [TaxLot(crypto_amount=init_u, total_cost_fiat=init_cost, unit_cost_fiat=(init_cost / init_u) if init_u > 0 else 0.0)]
+        if init_u > 0.0
+        else []
+    )
+    norm_m = str(cost_method or "FIFO").strip().upper()
+    calc: FIFOCostMethod | WeightedAverageCostMethod = (
+        WeightedAverageCostMethod(initial_inventory=init_lots, fallback_bcv_rate=ref_bcv or None)
+        if norm_m in ("AVG", "AVERAGE", "PROMEDIO", "WEIGHTED_AVG")
+        else FIFOCostMethod(initial_inventory=init_lots, fallback_bcv_rate=ref_bcv or None)
+    )
+    calc.process_orders(
+        list(orders),
+        wallet_movements=wallet_movements or None,
+        bcv_rate_by_date=bcv_rate_by_date,
+    )
+    return (
+        round(calc.deposit_cost_total_ves, 2),
+        round(calc.withdrawal_cost_total_ves, 2),
+        round(calc.open_cost_total_ves, 2),
+    )
