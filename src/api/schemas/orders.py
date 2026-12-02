@@ -31,6 +31,10 @@ class OrderListResponse(BaseModel):
     total: int
     page: int
     page_size: int
+    filtered_completed_count: int = 0
+    filtered_volume_usdt: float = 0.0
+    filtered_volume_ves: float = 0.0
+    filtered_avg_unit_price: float = 0.0
     items: list[OrderItemResponse]
 
 

@@ -13,7 +13,7 @@ from typing import Any, cast
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
-from src.data.models import BankVoucher, FiscalPeriodSnapshot, User
+from src.data.models import BankVoucher, FiscalPeriodSnapshot, JournalEntry, Order, User
 from src.data.repositories import (
     BankVoucherRepository,
     FiscalSnapshotRepository,
@@ -23,7 +23,11 @@ from src.data.repositories import (
 )
 from src.reporting.bcv_history_service import BCVHistoryService
 from src.reporting.bcv_service import BCVService
-from src.reporting.islr_calculator import compute_islr_estimation
+from src.reporting.islr_calculator import (
+    compute_islr_estimation,
+    compute_spe_biweekly_metrics,
+    extract_wallet_transfer_scope,
+)
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
 
 logger = logging.getLogger("fiscal_reconciler")
@@ -65,6 +69,27 @@ class FiscalReconciliationResult:
     form_code: str = "DPN-99025"
     estimated_islr_ves: float = 0.0
     tcmv_rate_ves: float = 0.0
+    avg_unit_price: float = 0.0
+    q1_gross_revenue_ves: float = 0.0
+    q1_advance_1pct_ves: float = 0.0
+    q2_gross_revenue_ves: float = 0.0
+    q2_advance_1pct_ves: float = 0.0
+    igtf_taxable_usdt: float = 0.0
+    igtf_3pct_estimated_ves: float = 0.0
+    fee_valuation_policy: str = "P2P Venta: costo histórico FIFO/Prom. | Retiros y P2P Compra: tasa BCV oficial"
+    ledger_cost_drift_ves: float = 0.0
+    ledger_drift_warning: str | None = None
+    spe_advance_applicable: bool = False
+    effective_q1_advance_1pct_ves: float = 0.0
+    effective_q2_advance_1pct_ves: float = 0.0
+    net_margin_pct: float = 0.0
+    spe_advance_exceeds_margin: bool = False
+    spe_regime_warning: str = ""
+    deductible_fees_ves: float = 0.0
+    informative_cost_fees_ves: float = 0.0
+    deposit_cost_ves: float = 0.0
+    withdrawal_cost_ves: float = 0.0
+    igtf_unvalued_count: int = 0
 
 
 class FiscalReconciler:
@@ -125,25 +150,64 @@ class FiscalReconciler:
         period: str,
         initial_balance: float | None = None,
         initial_bcv_rate: float | None = None,
+        initial_usdt_cost_ves: float | None = None,
         actual_final_balance: float | None = None,
         asset: str = "USDT",
         cost_method: str = "FIFO",
         cutoff_start_date: date | None = None,
+        date_from_dt: datetime | None = None,
+        date_to_dt: datetime | None = None,
+        payment_method_filter: str | None = None,
+        trade_type_filter: str | None = None,
+        all_time: bool = False,
+        min_amount: float | None = None,
+        max_amount: float | None = None,
+        search: str | None = None,
+        order_status: str | None = None,
     ) -> FiscalReconciliationResult:
-        """Calcula las 6 piezas fiscales para el período mensual especificado."""
+        """Calcula las 6 piezas fiscales para el período mensual especificado (o filtro personalizado)."""
         start_dt, end_dt = self._parse_period_dates(period, cutoff_start_date=cutoff_start_date)
+        p_year_s, p_month_s = period.split("-")
+        period_year, period_month = int(p_year_s), int(p_month_s)
+
+        norm_status_filter = (order_status or "").strip().upper()
+        has_order_level_filter = bool(
+            (trade_type_filter and trade_type_filter.strip())
+            or min_amount is not None
+            or max_amount is not None
+            or (search and search.strip())
+            or (norm_status_filter and norm_status_filter not in ("ALL", "COMPLETED"))
+        )
+        has_custom_slice = bool(
+            all_time
+            or date_from_dt is not None
+            or date_to_dt is not None
+            or (payment_method_filter and payment_method_filter.strip())
+            or has_order_level_filter
+        )
+        if all_time and date_from_dt is None and date_to_dt is None:
+            eff_start_dt: datetime | None = None
+            eff_end_dt: datetime | None = None
+        elif date_from_dt is not None or date_to_dt is not None:
+            eff_start_dt = date_from_dt
+            eff_end_dt = date_to_dt
+        else:
+            eff_start_dt = start_dt
+            eff_end_dt = end_dt
 
         # 1. Pieza 1: Saldo Inicial
         if initial_balance is None:
-            # Buscar snapshot del mes anterior
-            prev_month = 12 if start_dt.month == 1 else start_dt.month - 1
-            prev_year = start_dt.year - 1 if start_dt.month == 1 else start_dt.year
-            prev_period = f"{prev_year:04d}-{prev_month:02d}"
-            prev_snap = self.snapshot_repo.get_by_period(prev_period)
-            if prev_snap is not None:
-                initial_balance = float(prev_snap.actual_final_balance)
-            else:
+            if all_time:
                 initial_balance = 0.0
+            else:
+                prev_month = 12 if period_month == 1 else period_month - 1
+                prev_year = period_year - 1 if period_month == 1 else period_year
+                prev_period = f"{prev_year:04d}-{prev_month:02d}"
+                prev_snap = self.snapshot_repo.get_by_period(prev_period)
+                if prev_snap is not None:
+                    initial_balance = float(prev_snap.actual_final_balance)
+                else:
+                    initial_balance = 0.0
 
         if initial_bcv_rate is None or initial_bcv_rate <= 0:
             try:
@@ -153,7 +217,7 @@ class FiscalReconciler:
                 initial_bcv_rate = 0.0
         if initial_bcv_rate <= 0:
             hist_svc = BCVHistoryService(self.db, bcv_live_service=self.bcv_service)
-            hist_rate = hist_svc.get_rate_for_date(start_dt.date())
+            hist_rate = hist_svc.get_rate_for_date((eff_start_dt or start_dt).date())
             if hist_rate and hist_rate > 0:
                 initial_bcv_rate = float(hist_rate)
 
@@ -171,9 +235,58 @@ class FiscalReconciler:
         if tcmv_rate <= 0 and initial_bcv_rate > 0:
             tcmv_rate = float(initial_bcv_rate)
 
-        # Obtener órdenes del período
-        all_orders = self.order_repo.list_completed(start_date=start_dt, end_date=end_dt)
-        asset_orders = [o for o in all_orders if (o.asset or "").upper() == asset.upper()]
+        # Obtener órdenes para FIFO/AVG (cronológicas desde inicio del corte/historia hasta eff_end_dt)
+        history_start_dt = (
+            eff_start_dt
+            if (eff_start_dt is not None and (not has_custom_slice or (initial_balance > 0.0 and not all_time)))
+            else None
+        )
+        history_orders = [
+            o
+            for o in self.order_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
+            if (o.asset or "").upper() == asset.upper()
+        ]
+
+        def _order_matches_slice(o: Order) -> bool:
+            if norm_status_filter and norm_status_filter != "ALL":
+                o_status = str(getattr(o, "order_status", "COMPLETED") or "").upper()
+                if norm_status_filter == "CANCELLED":
+                    if o_status not in ("CANCELLED", "CANCELLED_BY_SYSTEM"):
+                        return False
+                elif o_status != norm_status_filter:
+                    return False
+            raw_dt = cast(datetime | None, o.created_at)
+            if raw_dt is not None:
+                o_naive = raw_dt.astimezone(UTC).replace(tzinfo=None) if raw_dt.tzinfo is not None else raw_dt
+                if eff_start_dt is not None and o_naive < eff_start_dt:
+                    return False
+                if eff_end_dt is not None and o_naive > eff_end_dt:
+                    return False
+            if payment_method_filter and payment_method_filter.strip():
+                pm = str(getattr(o, "payment_method", "") or "").lower()
+                if payment_method_filter.strip().lower() not in pm:
+                    return False
+            c_amt = float(getattr(o, "crypto_amount", 0.0) or 0.0)
+            if min_amount is not None and c_amt < float(min_amount):
+                return False
+            if max_amount is not None and c_amt > float(max_amount):
+                return False
+            if search and search.strip():
+                s_low = search.strip().lower()
+                if (
+                    s_low not in str(getattr(o, "order_number", "") or "").lower()
+                    and s_low not in str(getattr(o, "counterparty_name", "") or "").lower()
+                    and s_low not in str(getattr(o, "payment_method", "") or "").lower()
+                ):
+                    return False
+            return not (
+                trade_type_filter
+                and trade_type_filter.strip().upper() in ("BUY", "SELL")
+                and str(getattr(o, "trade_type", "") or "").upper() != trade_type_filter.strip().upper()
+            )
+
+        asset_orders = [o for o in history_orders if _order_matches_slice(o)]
+        scoped_order_numbers = {str(o.order_number) for o in asset_orders}
 
         p2p_buys = [o for o in asset_orders if o.trade_type == "BUY"]
         p2p_sells = [o for o in asset_orders if o.trade_type == "SELL"]
@@ -182,8 +295,8 @@ class FiscalReconciler:
         outflows_p2p_sells = sum(float(o.crypto_amount) for o in p2p_sells)
         volume_operated = sum(float(o.crypto_amount) for o in asset_orders)
         volume_operated_ves = sum(float(o.fiat_amount or 0.0) for o in asset_orders)
+        avg_unit_price = round(volume_operated_ves / volume_operated, 2) if volume_operated > 0 else 0.0
         p2p_crypto_fees = sum(float(o.fee_crypto or 0.0) for o in asset_orders)
-        p2p_fiat_fees = sum(float(o.fee_fiat or 0.0) for o in asset_orders)
         unique_counterparties = len(
             {
                 str(o.counterparty_name).strip()
@@ -193,7 +306,11 @@ class FiscalReconciler:
         )
 
         # Obtener movimientos de billetera (Depósitos y Retiros)
-        all_movements = self.wallet_repo.list_completed(start_date=start_dt, end_date=end_dt)
+        all_movements = (
+            self.wallet_repo.list_completed()
+            if (all_time and date_from_dt is None and date_to_dt is None)
+            else self.wallet_repo.list_completed(start_date=eff_start_dt, end_date=eff_end_dt)
+        )
         asset_movements = [m for m in all_movements if (m.asset or "").upper() == asset.upper()]
 
         deposits = [m for m in asset_movements if m.movement_type == "DEPOSIT"]
@@ -202,32 +319,160 @@ class FiscalReconciler:
         inflows_deposits = sum(float(m.amount) for m in deposits)
         outflows_withdrawals = sum(float(m.amount) for m in withdrawals)
         withdrawal_fees = sum(float(m.fee) for m in withdrawals)
+        hist_svc_wd = BCVHistoryService(self.db, bcv_live_service=self.bcv_service)
+        withdrawal_fees_ves = 0.0
+        for m in withdrawals:
+            m_fee = float(m.fee or 0.0)
+            if m_fee <= 0.0:
+                continue
+            wd_rate = float(initial_bcv_rate or 0.0)
+            if getattr(m, "timestamp", None) is not None:
+                try:
+                    vet_day = hist_svc_wd.to_venezuela_time(cast(datetime, m.timestamp)).date()
+                    day_rate = hist_svc_wd.get_rate_for_date(vet_day)
+                    if day_rate and float(day_rate) > 0.0:
+                        wd_rate = float(day_rate)
+                except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                    pass
+            withdrawal_fees_ves += m_fee * wd_rate
 
         total_inflows = inflows_deposits + inflows_p2p_buys
         total_outflows = outflows_withdrawals + outflows_p2p_sells
 
         # Comprobantes bancarios (filtrados por fecha real VET/UTC del movimiento o creación, aislados por usuario)
-        vouchers_q = self.db.query(BankVoucher).filter(
-            or_(
-                and_(
-                    cast(Any, BankVoucher.voucher_date).is_not(None),
-                    cast(Any, BankVoucher.voucher_date >= start_dt),
-                    cast(Any, BankVoucher.voucher_date <= end_dt),
-                ),
-                and_(
-                    cast(Any, BankVoucher.voucher_date).is_(None),
-                    cast(Any, BankVoucher.created_at >= start_dt),
-                    cast(Any, BankVoucher.created_at <= end_dt),
-                ),
+        vouchers_q = self.db.query(BankVoucher)
+        if eff_start_dt is not None and eff_end_dt is not None:
+            vouchers_q = vouchers_q.filter(
+                or_(
+                    and_(
+                        cast(Any, BankVoucher.voucher_date).is_not(None),
+                        cast(Any, BankVoucher.voucher_date >= eff_start_dt),
+                        cast(Any, BankVoucher.voucher_date <= eff_end_dt),
+                    ),
+                    and_(
+                        cast(Any, BankVoucher.voucher_date).is_(None),
+                        cast(Any, BankVoucher.created_at >= eff_start_dt),
+                        cast(Any, BankVoucher.created_at <= eff_end_dt),
+                    ),
+                )
             )
-        )
-        vouchers = _apply_user_scope(self.db, vouchers_q, BankVoucher, self.user_id).all()
+        elif eff_start_dt is not None:
+            vouchers_q = vouchers_q.filter(
+                or_(
+                    cast(Any, BankVoucher.voucher_date >= eff_start_dt),
+                    and_(cast(Any, BankVoucher.voucher_date).is_(None), cast(Any, BankVoucher.created_at >= eff_start_dt)),
+                )
+            )
+        elif eff_end_dt is not None:
+            vouchers_q = vouchers_q.filter(
+                or_(
+                    cast(Any, BankVoucher.voucher_date <= eff_end_dt),
+                    and_(cast(Any, BankVoucher.voucher_date).is_(None), cast(Any, BankVoucher.created_at <= eff_end_dt)),
+                )
+            )
+        all_vouchers = _apply_user_scope(self.db, vouchers_q, BankVoucher, self.user_id).all()
+        if payment_method_filter and payment_method_filter.strip():
+            pm_low = payment_method_filter.strip().lower()
+            vouchers = [v for v in all_vouchers if pm_low in str(v.bank_name or "").lower()]
+        else:
+            vouchers = all_vouchers
         vouchers_count = len(vouchers)
-        matched_vouchers_count = sum(1 for v in vouchers if v.verification_status == "MATCHED")
-        bank_vouchers_fees = sum(float(v.bank_fee_ves or 0.0) for v in vouchers)
+        matched_vouchers_all = [
+            v for v in vouchers if str(getattr(v, "verification_status", "") or "").upper() == "MATCHED"
+        ]
+        matched_vouchers_count = len(matched_vouchers_all)
+        scoped_matched_vouchers = (
+            [
+                v
+                for v in matched_vouchers_all
+                if v.associated_order_number and str(v.associated_order_number) in scoped_order_numbers
+            ]
+            if has_order_level_filter
+            else matched_vouchers_all
+        )
+        bank_vouchers_fees = sum(float(v.bank_fee_ves or 0.0) for v in scoped_matched_vouchers)
+
+        # Cálculo ISLR mediante FIFO o Costo Promedio con inventario inicial
+        initial_lots: list[TaxLot] = []
+        if initial_balance > 0:
+            init_cost = (
+                float(initial_usdt_cost_ves)
+                if (initial_usdt_cost_ves is not None and float(initial_usdt_cost_ves) > 0.0)
+                else initial_balance * initial_bcv_rate
+            )
+            initial_lots.append(
+                TaxLot(
+                    crypto_amount=initial_balance,
+                    total_cost_fiat=init_cost,
+                    unit_cost_fiat=(init_cost / initial_balance),
+                )
+            )
+
+        all_hist_movs = [
+            m
+            for m in self.wallet_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
+            if (m.asset or "").upper() == asset.upper()
+        ]
+        bcv_map: dict[date, float] = {}
+        for m in all_hist_movs:
+            m_type = str(getattr(m, "movement_type", "") or "").upper()
+            is_dep = m_type == "DEPOSIT"
+            is_tp_wdr = (
+                m_type == "WITHDRAWAL"
+                and extract_wallet_transfer_scope(cast(str | None, getattr(m, "note", None))) == "THIRD_PARTY_PAYMENT"
+            )
+            if not (is_dep or is_tp_wdr) or not getattr(m, "timestamp", None):
+                continue
+            try:
+                vet_d = hist_svc_wd.to_venezuela_time(cast(datetime, m.timestamp)).date()
+                if vet_d not in bcv_map:
+                    day_r = hist_svc_wd.get_rate_for_date(vet_d)
+                    if day_r and float(day_r) > 0.0:
+                        bcv_map[vet_d] = float(day_r)
+            except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                pass
+
+        normalized_method = "AVG" if cost_method.strip().upper() in ("AVG", "PROMEDIO", "WEIGHTED_AVG") else "FIFO"
+        fallback_bcv = initial_bcv_rate if initial_bcv_rate > 0 else None
+        calculator = (
+            WeightedAverageCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
+            if normalized_method == "AVG"
+            else FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
+        )
+        all_trade_results = calculator.process_orders(
+            history_orders,
+            wallet_movements=all_hist_movs or None,
+            bcv_rate_by_date=bcv_map or None,
+            asset=asset,
+        )
+        trade_results = (
+            [r for r in all_trade_results if r.order_number in scoped_order_numbers]
+            if has_custom_slice
+            else all_trade_results
+        )
+
+        gross_revenue_ves = sum(r.total_revenue_fiat for r in trade_results)
+        acquisition_cost_ves = sum(r.acquisition_cost_fiat for r in trade_results)
+        sell_exchange_fees_ves = sum(r.fee_fiat for r in trade_results)
+
+        # Valuación homologada para total_fees_ves:
+        # - Ventas P2P deducibles: costo histórico FIFO/Prom. (sell_exchange_fees_ves)
+        # - Compras P2P informativas: fee_crypto * bcv_rate oficial (o initial_bcv_rate; fallback fee_fiat)
+        # - Retiros on-chain: fee * BCV oficial del día (withdrawal_fees_ves)
+        buy_p2p_bcv_fees_ves = 0.0
+        for o in p2p_buys:
+            fc = float(getattr(o, "fee_crypto", 0.0) or 0.0)
+            obcv = float(getattr(o, "bcv_rate", 0.0) or 0.0)
+            eff_r = obcv if obcv > 0.0 else float(initial_bcv_rate or 0.0)
+            if fc > 0.0 and eff_r > 0.0:
+                buy_p2p_bcv_fees_ves += fc * eff_r
+            else:
+                buy_p2p_bcv_fees_ves += float(getattr(o, "fee_fiat", 0.0) or 0.0)
 
         total_fees = withdrawal_fees + p2p_crypto_fees
-        total_fees_ves = p2p_fiat_fees + (withdrawal_fees * float(initial_bcv_rate or 0.0)) + bank_vouchers_fees
+        deductible_fees_ves = sell_exchange_fees_ves + bank_vouchers_fees
+        informative_cost_fees_ves = buy_p2p_bcv_fees_ves + withdrawal_fees_ves
+        total_fees_ves = deductible_fees_ves + informative_cost_fees_ves
 
         # Ecuación de consistencia: Saldo Final Teórico
         calculated_final = round(initial_balance + total_inflows - total_outflows - total_fees, 6)
@@ -244,29 +489,6 @@ class FiscalReconciler:
             diff_label = "Faltante (merma no justificada)" if discrepancy < 0 else "Sobrante no registrado"
             message = f"Discrepancia detectada: {diff_label} de {abs(discrepancy):.4f} {asset}."
 
-        # Cálculo ISLR mediante FIFO o Costo Promedio con inventario inicial
-        initial_lots: list[TaxLot] = []
-        if initial_balance > 0:
-            initial_lots.append(
-                TaxLot(
-                    crypto_amount=initial_balance,
-                    total_cost_fiat=initial_balance * initial_bcv_rate,
-                    unit_cost_fiat=initial_bcv_rate,
-                )
-            )
-
-        normalized_method = "AVG" if cost_method.strip().upper() in ("AVG", "PROMEDIO", "WEIGHTED_AVG") else "FIFO"
-        fallback_bcv = initial_bcv_rate if initial_bcv_rate > 0 else None
-        calculator = (
-            WeightedAverageCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
-            if normalized_method == "AVG"
-            else FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
-        )
-        trade_results = calculator.process_orders(asset_orders)
-
-        gross_revenue_ves = sum(r.total_revenue_fiat for r in trade_results)
-        acquisition_cost_ves = sum(r.acquisition_cost_fiat for r in trade_results)
-        sell_exchange_fees_ves = sum(r.fee_fiat for r in trade_results)
         # Unificación con ExcelReporter y PDFReporter: deducir también comisiones bancarias verificadas (5.2.01)
         net_profit_ves = sum(r.net_profit_fiat for r in trade_results) - bank_vouchers_fees
 
@@ -290,6 +512,72 @@ class FiscalReconciler:
             deductible_expenses_ves=sell_exchange_fees_ves + bank_vouchers_fees,
             tax_id=tax_id,
         )
+        eff_bcv_spe = eff_bcv_for_bank_fee if eff_bcv_for_bank_fee > 0 else float(initial_bcv_rate or 0.0)
+        spe_yr: int | None = None
+        spe_mo: int | None = None
+        if not all_time and eff_start_dt is not None and eff_end_dt is not None:
+            vet_tz_spe = timezone(timedelta(hours=-4))
+            eff_s_vet = (
+                eff_start_dt.replace(tzinfo=UTC) if eff_start_dt.tzinfo is None else eff_start_dt
+            ).astimezone(vet_tz_spe)
+            eff_e_vet = (
+                eff_end_dt.replace(tzinfo=UTC) if eff_end_dt.tzinfo is None else eff_end_dt
+            ).astimezone(vet_tz_spe)
+            if (eff_s_vet.year, eff_s_vet.month) == (eff_e_vet.year, eff_e_vet.month):
+                spe_yr, spe_mo = eff_s_vet.year, eff_s_vet.month
+        biweekly = compute_spe_biweekly_metrics(
+            orders=asset_orders,
+            wallet_movements=asset_movements,
+            year=spe_yr,
+            month=spe_mo,
+            bcv_rate=eff_bcv_spe,
+            tax_id=tax_id,
+            net_profit_ves=net_profit_ves,
+            bcv_rate_by_date=bcv_map,
+        )
+
+        # Riesgo 3: Detectar desacople entre Libro Diario inmutable (asentado en FIFO al momento) vs AVG o compras retroactivas
+        ledger_cost_drift_ves = 0.0
+        ledger_drift_warning: str | None = None
+        if not has_custom_slice:
+            j_q = self.db.query(JournalEntry).filter(JournalEntry.account_code.in_(["6.1.01", "5.1.02"]))
+            if eff_start_dt is not None:
+                j_q = j_q.filter(cast(Any, JournalEntry.date_time) >= eff_start_dt)
+            if eff_end_dt is not None:
+                j_q = j_q.filter(cast(Any, JournalEntry.date_time) <= eff_end_dt)
+            j_rows = _apply_user_scope(self.db, j_q, JournalEntry, self.user_id).all()
+            if j_rows:
+                ledger_6101 = sum(
+                    float(e.debit or 0.0) - float(e.credit or 0.0)
+                    for e in j_rows
+                    if str(e.account_code) == "6.1.01"
+                )
+                ledger_5102 = sum(
+                    float(e.debit or 0.0) - float(e.credit or 0.0)
+                    for e in j_rows
+                    if str(e.account_code) == "5.1.02"
+                )
+                cogs_drift = round(acquisition_cost_ves - ledger_6101, 2)
+                fee_drift = round(sell_exchange_fees_ves - ledger_5102, 2)
+                if (abs(ledger_6101) > 0.01 or abs(ledger_5102) > 0.01) and (
+                    abs(cogs_drift) > 0.05 or abs(fee_drift) > 0.05
+                ):
+                    ledger_cost_drift_ves = cogs_drift
+                    reason = (
+                        "cambio de método a Costo Promedio (AVG) respecto al Libro Diario asentado originalmente en PEPS"
+                        if normalized_method == "AVG"
+                        else "ingesta retroactiva de órdenes de compra (BUY) posterior al asiento original"
+                    )
+                    drift_parts: list[str] = []
+                    if abs(cogs_drift) > 0.05:
+                        drift_parts.append(f"6.1.01 Costo Ventas: Bs. {cogs_drift:+,.2f}")
+                    if abs(fee_drift) > 0.05:
+                        drift_parts.append(f"5.1.02 Comisiones: Bs. {fee_drift:+,.2f}")
+                    ledger_drift_warning = (
+                        f"Desacople Contable vs Libro Diario ({' | '.join(drift_parts)}) por {reason}. "
+                        "El Libro Diario append-only SHA-256 conserva su historial intacto; registra un asiento de ajuste si deseas reclasificarlo."
+                    )
+
         inv_warnings = list(calculator.inventory_warnings) + list(calculator.bcv_warnings)
 
         return FiscalReconciliationResult(
@@ -327,6 +615,26 @@ class FiscalReconciler:
             form_code=islr_est.form_code,
             estimated_islr_ves=islr_est.determined_tax_ves,
             tcmv_rate_ves=round(tcmv_rate, 4),
+            avg_unit_price=avg_unit_price,
+            q1_gross_revenue_ves=biweekly.q1_gross_revenue_ves,
+            q1_advance_1pct_ves=biweekly.q1_advance_1pct_ves,
+            q2_gross_revenue_ves=biweekly.q2_gross_revenue_ves,
+            q2_advance_1pct_ves=biweekly.q2_advance_1pct_ves,
+            igtf_taxable_usdt=biweekly.igtf_taxable_usdt,
+            igtf_3pct_estimated_ves=biweekly.igtf_3pct_estimated_ves,
+            ledger_cost_drift_ves=ledger_cost_drift_ves,
+            ledger_drift_warning=ledger_drift_warning,
+            spe_advance_applicable=biweekly.spe_advance_applicable,
+            effective_q1_advance_1pct_ves=biweekly.effective_q1_advance_1pct_ves,
+            effective_q2_advance_1pct_ves=biweekly.effective_q2_advance_1pct_ves,
+            net_margin_pct=biweekly.net_margin_pct,
+            spe_advance_exceeds_margin=biweekly.spe_advance_exceeds_margin,
+            spe_regime_warning=biweekly.spe_regime_warning,
+            deductible_fees_ves=round(deductible_fees_ves, 2),
+            informative_cost_fees_ves=round(informative_cost_fees_ves, 2),
+            deposit_cost_ves=round(calculator.deposit_cost_total_ves, 2),
+            withdrawal_cost_ves=round(calculator.withdrawal_cost_total_ves, 2),
+            igtf_unvalued_count=biweekly.igtf_unvalued_count,
         )
 
     def save_snapshot(self, result: FiscalReconciliationResult) -> FiscalPeriodSnapshot:

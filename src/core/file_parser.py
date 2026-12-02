@@ -10,6 +10,7 @@ import logging
 import os
 import re
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any
 
 import pandas as pd
@@ -18,6 +19,10 @@ from sqlalchemy.orm import Session
 from src.data.models import Order, WalletMovement
 
 logger = logging.getLogger("binance_file_parser")
+
+
+class _OrderValidationError(ValueError):
+    """Error de validación de fila en archivo P2P reconocido (no reintentar como depósitos/retiros)."""
 
 
 class BinanceFileParser:
@@ -99,7 +104,8 @@ class BinanceFileParser:
         col_price = cols.get("precio") or cols.get("unit price") or cols.get("price")
         col_qty = cols.get("cantidad") or cols.get("quantity") or cols.get("amount")
         col_fee_maker = cols.get("tarifa de creador") or cols.get("maker fee")
-        col_fee_taker = cols.get("comisión de tomador") or cols.get("taker fee")
+        col_fee_taker = cols.get("comisión de tomador") or cols.get("comision de tomador") or cols.get("taker fee")
+        col_role = cols.get("advertisementrole") or cols.get("rol") or cols.get("role") or cols.get("tu rol") or cols.get("your role")
         col_status = cols.get("estado") or cols.get("status")
         col_date = cols.get("hora de creación") or cols.get("created time")
         col_counterparty = cols.get("contraparte") or cols.get("counterparty") or cols.get("counterpart")
@@ -133,7 +139,36 @@ class BinanceFileParser:
 
             fee_m = self._parse_float(row[col_fee_maker]) if col_fee_maker else 0.0
             fee_t = self._parse_float(row[col_fee_taker]) if col_fee_taker else 0.0
-            total_fee = fee_m + fee_t
+            role_val = str(row[col_role]).strip().upper() if col_role and not pd.isna(row[col_role]) else ""
+            if "MAKER" in role_val or "CREADOR" in role_val:
+                total_fee = fee_m
+            elif "TAKER" in role_val or "TOMADOR" in role_val:
+                total_fee = fee_t
+            else:
+                total_fee = fee_m + fee_t
+            fee_crypto = round(total_fee, 8)
+            eff_price = (
+                unit_price
+                if unit_price > 0.0
+                else (fiat_amount / crypto_amount if fiat_amount > 0.0 and crypto_amount > 0.0 else 0.0)
+            )
+            if fee_crypto > 0.0:
+                if eff_price <= 0.0:
+                    raise _OrderValidationError(
+                        f"FAIL-CLOSED: Orden '{order_num}' sin precio unitario válido para convertir fee_crypto a VES."
+                    )
+                dec_fee_crypto = Decimal(str(fee_crypto))
+                dec_price = Decimal(str(eff_price))
+                if not (dec_fee_crypto.is_finite() and dec_price.is_finite()):
+                    raise _OrderValidationError(
+                        f"FAIL-CLOSED: Valores numéricos no finitos para calcular comisión en orden '{order_num}'."
+                    )
+                fee_fiat = float(
+                    (dec_fee_crypto * dec_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                )
+            else:
+                fee_fiat = 0.0
+            persisted_unit_price = eff_price if (unit_price <= 0.0 and eff_price > 0.0) else unit_price
 
             created_at = self._parse_datetime(row[col_date]) if col_date else datetime.now(UTC)
             counterparty = (
@@ -150,9 +185,9 @@ class BinanceFileParser:
                     fiat=fiat,
                     fiat_amount=fiat_amount,
                     crypto_amount=crypto_amount,
-                    unit_price=unit_price,
-                    fee_fiat=total_fee,
-                    fee_crypto=0.0,
+                    unit_price=persisted_unit_price,
+                    fee_fiat=fee_fiat,
+                    fee_crypto=fee_crypto,
                     bcv_rate=0.0,
                     order_status=order_status,
                     counterparty_name=counterparty,
@@ -355,6 +390,8 @@ class BinanceFileParser:
                 try:
                     orders = parser.parse_c2c_file(tmp_path)
                     orders_imported = parser.import_orders_to_db(orders, db)
+                except _OrderValidationError:
+                    raise
                 except (ValueError, KeyError, OSError, RuntimeError):
                     try:
                         deps = parser.parse_deposits_file(tmp_path)

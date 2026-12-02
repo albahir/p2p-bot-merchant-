@@ -106,7 +106,7 @@ def test_multi_tenant_data_confidentiality_between_admin_and_traders(app_client,
     test_db.add(trader_order)
     test_db.commit()
 
-    # El Trader registra un pago manual vinculado a su orden
+    # El Trader registra un pago manual vinculado a su orden en el período 2026-11
     res_manual = app_client.post(
         "/api/accounting/vouchers/manual",
         headers=trader_headers,
@@ -117,6 +117,7 @@ def test_multi_tenant_data_confidentiality_between_admin_and_traders(app_client,
             "movement_type": "DEBIT",
             "payment_method": "PAGO_MOVIL",
             "order_number": "ORD-TRADER-SECRET-001",
+            "date_vet": "2026-11-10",
         },
     )
     assert res_manual.status_code == 200

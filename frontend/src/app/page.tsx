@@ -12,6 +12,7 @@ import {
   DEFAULT_VES_BASE_MAKER_FEE_PCT,
   MERCHANT_TIERS,
   MerchantTier,
+  OrderRole,
   calculateP2PCycle,
   formatFeePct,
 } from "@/lib/p2p-calculator";
@@ -57,6 +58,48 @@ interface ComputedRoute {
   availableBuyVes: number;
   capitalRequiredVes: number;
   hasSufficientBalance: boolean;
+}
+
+function resolveBestExitRoute(params: {
+  sourceQuote: RateQuote;
+  candidates: RateQuote[];
+  amountUsdt: number;
+  perspective: OrderRole;
+  merchantTier: MerchantTier;
+  customMakerFeePct: number;
+}): { bestTargetBank: string; bestTargetSellRate: number; bestNetVes: number } {
+  const { sourceQuote, candidates, amountUsdt, perspective, merchantTier, customMakerFeePct } = params;
+  let bestTargetBank = sourceQuote.bank_name;
+  let bestTargetSellRate = sourceQuote.sell_rate;
+  let bestNetVes = Number.NEGATIVE_INFINITY;
+
+  if (sourceQuote.buy_rate <= 0) {
+    return { bestTargetBank, bestTargetSellRate, bestNetVes };
+  }
+
+  for (const candidate of candidates) {
+    if (candidate.sell_rate <= 0) continue;
+    const same = candidate.bank_name === sourceQuote.bank_name;
+    const candidateSim = calculateP2PCycle({
+      capitalUsdt: amountUsdt,
+      buyRate: sourceQuote.buy_rate,
+      sellRate: candidate.sell_rate,
+      buyRole: perspective,
+      sellRole: perspective,
+      cycleDirection: "VES_USDT_VES",
+      bankTransferType: same ? "SAME_BANK" : "INTERBANK_PM",
+      merchantTier,
+      baseMakerFeePct: DEFAULT_VES_BASE_MAKER_FEE_PCT,
+      customMakerFeePct,
+      cyclesPerDay: 1,
+    });
+    if (candidateSim.netProfitVes > bestNetVes) {
+      bestNetVes = candidateSim.netProfitVes;
+      bestTargetBank = candidate.bank_name;
+      bestTargetSellRate = candidate.sell_rate;
+    }
+  }
+  return { bestTargetBank, bestTargetSellRate, bestNetVes };
 }
 
 const BANK_FILTERS = [
@@ -1443,26 +1486,14 @@ export default function SpreadMatrixPage() {
                     : uniqueQuotes.length
                     ? uniqueQuotes
                     : [q];
-                  let bestTargetBank = q.bank_name;
-                  let bestTargetSellRate = q.sell_rate;
-                  let bestNetVes = hasBothSides ? intraProfitVes : Number.NEGATIVE_INFINITY;
-
-                  if (q.buy_rate > 0) {
-                    for (const candidate of allQuotes) {
-                      if (candidate.sell_rate <= 0) continue;
-                      const same = candidate.bank_name === q.bank_name;
-                      const feeVes = same ? 0 : amountUsdt * q.buy_rate * 0.003;
-                      const netCandidate =
-                        amountUsdt * candidate.sell_rate -
-                        amountUsdt * q.buy_rate -
-                        feeVes;
-                      if (netCandidate > bestNetVes) {
-                        bestNetVes = netCandidate;
-                        bestTargetBank = candidate.bank_name;
-                        bestTargetSellRate = candidate.sell_rate;
-                      }
-                    }
-                  }
+                  const { bestTargetBank, bestTargetSellRate } = resolveBestExitRoute({
+                    sourceQuote: q,
+                    candidates: allQuotes,
+                    amountUsdt,
+                    perspective: perspective as OrderRole,
+                    merchantTier,
+                    customMakerFeePct,
+                  });
 
                   const simHref = `/calculator?buyBank=${encodeURIComponent(
                     q.bank_name
@@ -1627,26 +1658,14 @@ export default function SpreadMatrixPage() {
                       : uniqueQuotes.length
                       ? uniqueQuotes
                       : [q];
-                    let bestTargetBank = q.bank_name;
-                    let bestTargetSellRate = q.sell_rate;
-                    let bestNetVes = hasBothSides ? intraProfitVes : Number.NEGATIVE_INFINITY;
-
-                    if (q.buy_rate > 0) {
-                      for (const candidate of allQuotes) {
-                        if (candidate.sell_rate <= 0) continue;
-                        const same = candidate.bank_name === q.bank_name;
-                        const feeVes = same ? 0 : amountUsdt * q.buy_rate * 0.003;
-                        const netCandidate =
-                          amountUsdt * candidate.sell_rate -
-                          amountUsdt * q.buy_rate -
-                          feeVes;
-                        if (netCandidate > bestNetVes) {
-                          bestNetVes = netCandidate;
-                          bestTargetBank = candidate.bank_name;
-                          bestTargetSellRate = candidate.sell_rate;
-                        }
-                      }
-                    }
+                    const { bestTargetBank, bestTargetSellRate } = resolveBestExitRoute({
+                      sourceQuote: q,
+                      candidates: allQuotes,
+                      amountUsdt,
+                      perspective: perspective as OrderRole,
+                      merchantTier,
+                      customMakerFeePct,
+                    });
 
                     const simHref = `/calculator?buyBank=${encodeURIComponent(
                       q.bank_name

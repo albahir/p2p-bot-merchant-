@@ -11,8 +11,9 @@ from sqlalchemy.orm import Session
 
 from src.api.deps import get_db, require_trader
 from src.data.models import AccountingPeriodBalance, User
+from src.data.repositories import parse_vet_date_bounds
 from src.reporting.bcv_service import BCVService
-from src.reporting.fiscal_reconciler import FiscalReconciler
+from src.reporting.fiscal_reconciler import FiscalReconciler, FiscalReconciliationResult
 
 logger = logging.getLogger("api_fiscal")
 
@@ -60,6 +61,81 @@ class FiscalReconciliationResponse(BaseModel):
     form_code: str = "DPN-99025"
     estimated_islr_ves: float = 0.0
     tcmv_rate_ves: float = 0.0
+    avg_unit_price: float = 0.0
+    q1_gross_revenue_ves: float = 0.0
+    q1_advance_1pct_ves: float = 0.0
+    q2_gross_revenue_ves: float = 0.0
+    q2_advance_1pct_ves: float = 0.0
+    igtf_taxable_usdt: float = 0.0
+    igtf_3pct_estimated_ves: float = 0.0
+    fee_valuation_policy: str = "P2P Venta: costo histórico FIFO/Prom. | Retiros y P2P Compra: tasa BCV oficial"
+    ledger_cost_drift_ves: float = 0.0
+    ledger_drift_warning: str | None = None
+    spe_advance_applicable: bool = False
+    effective_q1_advance_1pct_ves: float = 0.0
+    effective_q2_advance_1pct_ves: float = 0.0
+    net_margin_pct: float = 0.0
+    spe_advance_exceeds_margin: bool = False
+    spe_regime_warning: str = ""
+    deductible_fees_ves: float = 0.0
+    informative_cost_fees_ves: float = 0.0
+    igtf_unvalued_count: int = 0
+
+
+def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> FiscalReconciliationResponse:
+    return FiscalReconciliationResponse(
+        period=res.period,
+        initial_balance=res.initial_balance,
+        inflows_deposits=res.inflows_deposits,
+        inflows_p2p_buys=res.inflows_p2p_buys,
+        total_inflows=res.total_inflows,
+        outflows_withdrawals=res.outflows_withdrawals,
+        outflows_p2p_sells=res.outflows_p2p_sells,
+        total_outflows=res.total_outflows,
+        volume_operated=res.volume_operated,
+        volume_operated_ves=res.volume_operated_ves,
+        total_fees=res.total_fees,
+        total_fees_ves=res.total_fees_ves,
+        calculated_final_balance=res.calculated_final_balance,
+        actual_final_balance=res.actual_final_balance,
+        discrepancy=res.discrepancy,
+        gross_revenue_ves=res.gross_revenue_ves,
+        acquisition_cost_ves=res.acquisition_cost_ves,
+        net_profit_ves=res.net_profit_ves,
+        net_profit_usd=res.net_profit_usd,
+        status=res.status,
+        orders_count=res.orders_count,
+        message=res.message,
+        bcv_rate=bcv_val,
+        cost_method=res.cost_method,
+        bank_fees_ves=res.bank_fees_ves,
+        exchange_fees_ves=res.exchange_fees_ves,
+        unique_counterparties=res.unique_counterparties,
+        inventory_warnings=res.inventory_warnings,
+        taxpayer_type=res.taxpayer_type,
+        form_code=res.form_code,
+        estimated_islr_ves=res.estimated_islr_ves,
+        tcmv_rate_ves=res.tcmv_rate_ves,
+        avg_unit_price=res.avg_unit_price,
+        q1_gross_revenue_ves=res.q1_gross_revenue_ves,
+        q1_advance_1pct_ves=res.q1_advance_1pct_ves,
+        q2_gross_revenue_ves=res.q2_gross_revenue_ves,
+        q2_advance_1pct_ves=res.q2_advance_1pct_ves,
+        igtf_taxable_usdt=res.igtf_taxable_usdt,
+        igtf_3pct_estimated_ves=res.igtf_3pct_estimated_ves,
+        fee_valuation_policy=res.fee_valuation_policy,
+        ledger_cost_drift_ves=res.ledger_cost_drift_ves,
+        ledger_drift_warning=res.ledger_drift_warning,
+        spe_advance_applicable=res.spe_advance_applicable,
+        effective_q1_advance_1pct_ves=res.effective_q1_advance_1pct_ves,
+        effective_q2_advance_1pct_ves=res.effective_q2_advance_1pct_ves,
+        net_margin_pct=res.net_margin_pct,
+        spe_advance_exceeds_margin=res.spe_advance_exceeds_margin,
+        spe_regime_warning=res.spe_regime_warning,
+        deductible_fees_ves=res.deductible_fees_ves,
+        informative_cost_fees_ves=res.informative_cost_fees_ves,
+        igtf_unvalued_count=res.igtf_unvalued_count,
+    )
 
 
 @router.get("/summary", response_model=FiscalReconciliationResponse)
@@ -67,63 +143,89 @@ def get_fiscal_summary(
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(require_trader)],
     period: str = Query(default=datetime.now(UTC).strftime("%Y-%m"), description="Período en formato YYYY-MM"),
-    initial_balance: float = Query(default=0.0, ge=0.0),
+    initial_balance: float | None = Query(default=None, ge=0.0),
     actual_final_balance: float | None = Query(default=None, ge=0.0),
     cost_method: str = Query(default="FIFO", description="Método de costeo fiscal: FIFO o AVG"),
+    date_from: str | None = Query(default=None, description="Fecha inicio YYYY-MM-DD (Hora VET UTC-4)"),
+    date_to: str | None = Query(default=None, description="Fecha fin YYYY-MM-DD (Hora VET UTC-4)"),
+    payment_method: str | None = Query(default=None, max_length=64, description="Filtro por banco o método de pago"),
+    trade_type: str | None = Query(default=None, pattern="^(BUY|SELL)$"),
+    all_time: bool = Query(default=False, description="Si es True y no hay fechas, reconcilia todo el historial"),
+    min_amount: float | None = Query(default=None, ge=0.0, description="Monto mínimo en USDT"),
+    max_amount: float | None = Query(default=None, ge=0.0, description="Monto máximo en USDT"),
+    search: str | None = Query(default=None, max_length=120, description="Búsqueda por orden, contraparte o método"),
+    order_status: str | None = Query(default=None, description="Estado de orden (COMPLETED, CANCELLED)"),
 ) -> FiscalReconciliationResponse:
     """Calcula y retorna la ecuación contable de 6 piezas para auditoría fiscal P2P del operador."""
+    try:
+        start_dt, end_dt = parse_vet_date_bounds(date_from, date_to)
+    except ValueError as date_err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(date_err),
+        ) from date_err
+
     try:
         uid = int(current_user.id) if current_user and current_user.id is not None else None
         bcv_svc = BCVService()
         reconciler = FiscalReconciler(db_session=db, bcv_service=bcv_svc, user_id=uid)
+        from decimal import ROUND_HALF_EVEN, Decimal
+
+        has_custom_slice = bool(
+            all_time
+            or start_dt is not None
+            or end_dt is not None
+            or (payment_method and payment_method.strip())
+            or (trade_type and trade_type.strip())
+            or min_amount is not None
+            or max_amount is not None
+            or (search and search.strip())
+        )
         cfg_q = db.query(AccountingPeriodBalance).filter(AccountingPeriodBalance.period == period)
         if uid is not None:
             cfg_q = cfg_q.filter(AccountingPeriodBalance.user_id == uid)
-        cfg_row = cfg_q.first()
+        cfg_row = None if has_custom_slice else cfg_q.first()
         cutoff_dt = cfg_row.cutoff_start_date if cfg_row is not None else None
+
+        if isinstance(initial_balance, (int, float)) and float(initial_balance) > 0.0:
+            eff_initial_balance: float | None = float(initial_balance)
+        elif cfg_row is not None and float(cfg_row.initial_usdt or 0.0) > 0.0:
+            eff_initial_balance = float(cfg_row.initial_usdt)
+        elif initial_balance is not None:
+            eff_initial_balance = float(initial_balance)
+        else:
+            eff_initial_balance = 0.0
+
+        eff_init_bcv: float | None = None
+        eff_init_cost_ves: float | None = None
+        if cfg_row is not None and eff_initial_balance and eff_initial_balance > 0.0:
+            cost_ves_dec = Decimal(str(float(cfg_row.initial_usdt_cost_ves or 0.0))).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_EVEN
+            )
+            if cost_ves_dec > Decimal("0.00"):
+                eff_init_cost_ves = float(cost_ves_dec)
+                eff_init_bcv = float(cost_ves_dec / Decimal(str(eff_initial_balance)))
+
         res = reconciler.reconcile_period(
             period=period,
-            initial_balance=initial_balance,
+            initial_balance=eff_initial_balance,
+            initial_bcv_rate=eff_init_bcv,
+            initial_usdt_cost_ves=eff_init_cost_ves,
             actual_final_balance=actual_final_balance,
             cost_method=cost_method,
             cutoff_start_date=cutoff_dt,  # type: ignore[arg-type]
+            date_from_dt=start_dt,
+            date_to_dt=end_dt,
+            payment_method_filter=payment_method,
+            trade_type_filter=trade_type,
+            all_time=all_time,
+            min_amount=min_amount,
+            max_amount=max_amount,
+            search=search,
+            order_status=order_status,
         )
         bcv_val = bcv_svc.fetch_current_rate() or 0.0
-
-        return FiscalReconciliationResponse(
-            period=res.period,
-            initial_balance=res.initial_balance,
-            inflows_deposits=res.inflows_deposits,
-            inflows_p2p_buys=res.inflows_p2p_buys,
-            total_inflows=res.total_inflows,
-            outflows_withdrawals=res.outflows_withdrawals,
-            outflows_p2p_sells=res.outflows_p2p_sells,
-            total_outflows=res.total_outflows,
-            volume_operated=res.volume_operated,
-            volume_operated_ves=res.volume_operated_ves,
-            total_fees=res.total_fees,
-            total_fees_ves=res.total_fees_ves,
-            calculated_final_balance=res.calculated_final_balance,
-            actual_final_balance=res.actual_final_balance,
-            discrepancy=res.discrepancy,
-            gross_revenue_ves=res.gross_revenue_ves,
-            acquisition_cost_ves=res.acquisition_cost_ves,
-            net_profit_ves=res.net_profit_ves,
-            net_profit_usd=res.net_profit_usd,
-            status=res.status,
-            orders_count=res.orders_count,
-            message=res.message,
-            bcv_rate=bcv_val,
-            cost_method=res.cost_method,
-            bank_fees_ves=res.bank_fees_ves,
-            exchange_fees_ves=res.exchange_fees_ves,
-            unique_counterparties=res.unique_counterparties,
-            inventory_warnings=res.inventory_warnings,
-            taxpayer_type=res.taxpayer_type,
-            form_code=res.form_code,
-            estimated_islr_ves=res.estimated_islr_ves,
-            tcmv_rate_ves=res.tcmv_rate_ves,
-        )
+        return _to_fiscal_response(res, bcv_val)
     except ValueError as val_err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -163,41 +265,7 @@ def execute_fiscal_reconciliation(
         )
         reconciler.save_snapshot(res)
         bcv_val = bcv_svc.fetch_current_rate() or 0.0
-
-        return FiscalReconciliationResponse(
-            period=res.period,
-            initial_balance=res.initial_balance,
-            inflows_deposits=res.inflows_deposits,
-            inflows_p2p_buys=res.inflows_p2p_buys,
-            total_inflows=res.total_inflows,
-            outflows_withdrawals=res.outflows_withdrawals,
-            outflows_p2p_sells=res.outflows_p2p_sells,
-            total_outflows=res.total_outflows,
-            volume_operated=res.volume_operated,
-            volume_operated_ves=res.volume_operated_ves,
-            total_fees=res.total_fees,
-            total_fees_ves=res.total_fees_ves,
-            calculated_final_balance=res.calculated_final_balance,
-            actual_final_balance=res.actual_final_balance,
-            discrepancy=res.discrepancy,
-            gross_revenue_ves=res.gross_revenue_ves,
-            acquisition_cost_ves=res.acquisition_cost_ves,
-            net_profit_ves=res.net_profit_ves,
-            net_profit_usd=res.net_profit_usd,
-            status=res.status,
-            orders_count=res.orders_count,
-            message=res.message,
-            bcv_rate=bcv_val,
-            cost_method=res.cost_method,
-            bank_fees_ves=res.bank_fees_ves,
-            exchange_fees_ves=res.exchange_fees_ves,
-            unique_counterparties=res.unique_counterparties,
-            inventory_warnings=res.inventory_warnings,
-            taxpayer_type=res.taxpayer_type,
-            form_code=res.form_code,
-            estimated_islr_ves=res.estimated_islr_ves,
-            tcmv_rate_ves=res.tcmv_rate_ves,
-        )
+        return _to_fiscal_response(res, bcv_val)
     except ValueError as val_err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

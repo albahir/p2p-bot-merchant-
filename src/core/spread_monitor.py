@@ -76,21 +76,21 @@ class SpreadMonitor:
         crypto_amount: float,
         buy_price: float,
         sell_price: float,
-        binance_maker_fee_pct: float = 0.0035,  # 0.35% estándar Maker
-        bank_fee_pct: float = 0.003,            # 0.30% comisión interbancaria Pago Móvil
+        binance_maker_fee_pct: float = 0.0025,  # 0.25% base oficial VES Maker
+        bank_fee_pct: float = 0.003,            # 0.30% comisión interbancaria al enviar Bs (BUY)
     ) -> NetProfitCalculation:
-        """Calcula la ganancia neta real descontando comisiones de Binance y comisiones bancarias."""
+        """Calcula la ganancia neta real descontando comisiones de Binance y comisión bancaria saliente (BUY)."""
         gross_buy = crypto_amount * buy_price
         gross_sell = crypto_amount * sell_price
 
         # Comisión de Binance (en VES equivalente sobre la venta o por anuncio)
         binance_fee = gross_sell * binance_maker_fee_pct
 
-        # Comisiones bancarias (0.3% al enviar Bs en compra y 0.3% al recibir o transferir)
+        # Banca venezolana: 0.30% solo al enviar bolívares en compra (BUY); recepción en venta (SELL) es 0%.
         bank_fee_buy = gross_buy * bank_fee_pct
-        bank_fee_sell = gross_sell * bank_fee_pct
+        bank_fee_sell = 0.0
 
-        total_costs_ves = gross_buy + binance_fee + bank_fee_buy + bank_fee_sell
+        total_costs_ves = gross_buy + binance_fee + bank_fee_buy
         net_profit_ves = round(gross_sell - total_costs_ves, 2)
 
         # Retorno equivalente en USDT (recomprando a la tasa de compra)
@@ -344,6 +344,9 @@ class SpreadMonitor:
             "tesoro": "Banco del Tesoro",
             "bfc": "BFC",
             "bfc banco fondo común": "BFC",
+            "bfc banco fondo comun": "BFC",
+            "banco fondo comun": "BFC",
+            "banco fondo común": "BFC",
             "banco activo": "Banco Activo",
             "banco plaza": "Banco Plaza",
             "venezolano de crédito": "Banco Venezolano de Crédito",
@@ -1105,7 +1108,7 @@ class SpreadMonitor:
                 crypto_amount=safe_usdt,
                 buy_price=best_sell_price,
                 sell_price=best_buy_price,
-                binance_maker_fee_pct=0.0035,
+                binance_maker_fee_pct=0.0025,
                 bank_fee_pct=0.0,
             )
             effective_spread_ves = maker_spread_ves

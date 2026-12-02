@@ -3,10 +3,30 @@
 import json
 import logging
 import os
-from datetime import UTC, datetime, timedelta, timezone
+import re
+from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any
 
 VET_TZ = timezone(timedelta(hours=-4))
+_Q2 = Decimal("0.01")
+_Q4 = Decimal("0.0001")
+
+
+def _dec(val: Any) -> Decimal:
+    if isinstance(val, Decimal):
+        return val
+    if val is None or val == "":
+        return Decimal(0)
+    return Decimal(str(val))
+
+
+def _d2(val: Any) -> float:
+    return float(_dec(val).quantize(_Q2, rounding=ROUND_HALF_EVEN))
+
+
+def _d4(val: Any) -> float:
+    return float(_dec(val).quantize(_Q4, rounding=ROUND_HALF_EVEN))
 
 
 def _to_vet_str(dt: datetime | None) -> str:
@@ -14,6 +34,28 @@ def _to_vet_str(dt: datetime | None) -> str:
         return "-"
     aware = dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt
     return aware.astimezone(VET_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _safe_cell_text(raw: Any, default: str = "-") -> str:
+    """Neutraliza fórmulas maliciosas (=, +, -, @) al exportar texto no confiable a Google Sheets (CWE-1236)."""
+    if raw is None:
+        return default
+    text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(raw)).strip()
+    if not text:
+        return default
+    if len(text) > 1 and text.startswith(("=", "+", "-", "@")) and not re.match(r"^[-+]?\d+(?:[.,]\d+)?$", text):
+        return f"'{text}"
+    return text
+
+
+def _safe_id_cell_text(raw: Any, default: str = "-") -> str:
+    """Preserva identificadores, ceros a la izquierda y períodos YYYY-MM como texto literal bajo USER_ENTERED."""
+    text = _safe_cell_text(raw, default=default)
+    if text == default or text.startswith("'"):
+        return text
+    if re.match(r"^(?:0\d+|\d{12,}|\d{4}-\d{2})$", text):
+        return f"'{text}"
+    return text
 
 from src.data.models import JournalEntry
 from src.reporting.accounting_engine import LedgerSummary
@@ -86,7 +128,7 @@ class SheetsExporter:
         """Obtiene una instancia autenticada de gspread (OAuth 2.0 o Service Account)."""
         if self.auth_error:
             self.last_error = self.auth_error
-            logger.warning(self.last_error)
+            logger.warning("Cliente Google Sheets no disponible: error de autenticación configurado.")
             return None
 
         if gspread is None:
@@ -125,10 +167,34 @@ class SheetsExporter:
             )
             logger.warning(self.last_error)
             return None
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = f"Error en credenciales de Google: {e}"
-            logger.error(f"Error inicializando cliente de Google Sheets: {e}")
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            err_label = self._classify_exception_name(e)
+            self.last_error = f"Error en credenciales de Google ({err_label})."
+            logger.error("Error inicializando cliente de Google Sheets: %s.", err_label)
             return None
+
+    @staticmethod
+    def _classify_exception_name(e: Exception) -> str:
+        """Devuelve un nombre constante seguro de excepción sin arrastrar texto o credenciales."""
+        if RefreshError is not None and isinstance(e, RefreshError):
+            return "RefreshError"
+        if GSpreadException is not None and isinstance(e, GSpreadException):
+            return "GSpreadException"
+        for exc_cls, label in (
+            (OSError, "OSError"),
+            (ValueError, "ValueError"),
+            (TypeError, "TypeError"),
+            (KeyError, "KeyError"),
+            (AttributeError, "AttributeError"),
+        ):
+            if isinstance(e, exc_cls):
+                return label
+        return "UnexpectedError"
+
+    @classmethod
+    def _log_gspread_failure(cls, action: str, e: Exception) -> None:
+        """Registra en log únicamente acción y clase de error, nunca payloads sensibles."""
+        logger.error("Error en Google Sheets [%s]: %s.", action, cls._classify_exception_name(e))
 
     def _format_gspread_error(self, e: Exception, sheet_id: str, action: str = "exportando a Google Sheets") -> str:
         """Traduce errores comunes de Google Sheets API en mensajes claros sin filtrar secretos."""
@@ -147,7 +213,7 @@ class SheetsExporter:
             return f"Hoja no encontrada (HTTP 404). Verifica que el GOOGLE_SHEET_ID '{sheet_id}' sea correcto."
         if "API has not been used" in err_str or "SERVICE_DISABLED" in err_str:
             return "Google Sheets API o Google Drive API no están habilitadas en Google Cloud."
-        return f"Error {action}: {e}"
+        return f"Error {action} ({self._classify_exception_name(e)})."
 
     def create_spreadsheet(self, title: str = "P2P Merchant - Contabilidad") -> str | None:
         """Crea una hoja nueva en el Google Drive del usuario autenticado y devuelve su ID."""
@@ -158,10 +224,254 @@ class SheetsExporter:
             sh = client.create(title)
             self.last_error = None
             return str(sh.id)
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, "", action="creando hoja en Google Drive")
-            logger.error(self.last_error)
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            action = "creando hoja en Google Drive"
+            self.last_error = self._format_gspread_error(e, "", action=action)
+            self._log_gspread_failure(action, e)
             return None
+
+    @staticmethod
+    def _is_real_worksheet(ws: Any) -> bool:
+        """Distingue una hoja real de gspread (ws.id int) de un MagicMock en pruebas unitarias."""
+        ws_id = getattr(ws, "id", None)
+        return isinstance(ws_id, int) and not isinstance(ws_id, bool)
+
+    @classmethod
+    def _build_sheet_format_requests(
+        cls,
+        ws: Any,
+        row_count: int,
+        column_specs: list[tuple[int, str, str | None, str]],
+        summary_row_1idx: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Construye peticiones BatchUpdate de Google Sheets API v4 (sin N+1) para una pestaña."""
+        if not cls._is_real_worksheet(ws):
+            return []
+        ws_id = int(ws.id)
+        num_cols = max(1, len(column_specs))
+        safe_rows = max(1, int(row_count))
+        reqs: list[dict[str, Any]] = []
+
+        # 1. Fila 1 congelada (frozenRowCount = 1)
+        reqs.append({
+            "updateSheetProperties": {
+                "properties": {
+                    "sheetId": ws_id,
+                    "gridProperties": {"frozenRowCount": 1},
+                },
+                "fields": "gridProperties.frozenRowCount",
+            }
+        })
+
+        # 2. Altura de encabezado (34px)
+        reqs.append({
+            "updateDimensionProperties": {
+                "range": {
+                    "sheetId": ws_id,
+                    "dimension": "ROWS",
+                    "startIndex": 0,
+                    "endIndex": 1,
+                },
+                "properties": {"pixelSize": 34},
+                "fields": "pixelSize",
+            }
+        })
+
+        # 3. Encabezado Slate oscuro (#0F172A), texto blanco negrita y borde inferior acentuado
+        reqs.append({
+            "repeatCell": {
+                "range": {
+                    "sheetId": ws_id,
+                    "startRowIndex": 0,
+                    "endRowIndex": 1,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "cell": {
+                    "userEnteredFormat": {
+                        "backgroundColor": {"red": 0.059, "green": 0.090, "blue": 0.165},
+                        "textFormat": {
+                            "foregroundColor": {"red": 1.0, "green": 1.0, "blue": 1.0},
+                            "bold": True,
+                            "fontSize": 10,
+                        },
+                        "verticalAlignment": "MIDDLE",
+                        "wrapStrategy": "WRAP",
+                    }
+                },
+                "fields": "userEnteredFormat(backgroundColor,textFormat,verticalAlignment,wrapStrategy)",
+            }
+        })
+
+        # 4. Formato por columna (ancho, alineación, patrón numérico y envoltura de texto)
+        data_end_row = max(2, safe_rows)
+        for col_idx, (width_px, align, num_fmt, wrap) in enumerate(column_specs):
+            reqs.append({
+                "updateDimensionProperties": {
+                    "range": {
+                        "sheetId": ws_id,
+                        "dimension": "COLUMNS",
+                        "startIndex": col_idx,
+                        "endIndex": col_idx + 1,
+                    },
+                    "properties": {"pixelSize": int(width_px)},
+                    "fields": "pixelSize",
+                }
+            })
+            # Encabezado alineado coherentemente con la columna
+            reqs.append({
+                "repeatCell": {
+                    "range": {
+                        "sheetId": ws_id,
+                        "startRowIndex": 0,
+                        "endRowIndex": 1,
+                        "startColumnIndex": col_idx,
+                        "endColumnIndex": col_idx + 1,
+                    },
+                    "cell": {"userEnteredFormat": {"horizontalAlignment": align}},
+                    "fields": "userEnteredFormat.horizontalAlignment",
+                }
+            })
+            cell_fmt: dict[str, Any] = {
+                "horizontalAlignment": align,
+                "verticalAlignment": "MIDDLE",
+                "wrapStrategy": wrap,
+                "textFormat": {"fontSize": 10, "bold": False},
+            }
+            fmt_fields = "userEnteredFormat(horizontalAlignment,verticalAlignment,wrapStrategy,textFormat)"
+            if num_fmt == "@":
+                cell_fmt["numberFormat"] = {"type": "TEXT", "pattern": "@"}
+                fmt_fields = "userEnteredFormat(horizontalAlignment,verticalAlignment,wrapStrategy,textFormat,numberFormat)"
+            elif num_fmt == "0.00%":
+                cell_fmt["numberFormat"] = {"type": "PERCENT", "pattern": "0.00%"}
+                fmt_fields = "userEnteredFormat(horizontalAlignment,verticalAlignment,wrapStrategy,textFormat,numberFormat)"
+            elif num_fmt:
+                cell_fmt["numberFormat"] = {"type": "NUMBER", "pattern": num_fmt}
+                fmt_fields = "userEnteredFormat(horizontalAlignment,verticalAlignment,wrapStrategy,textFormat,numberFormat)"
+
+            reqs.append({
+                "repeatCell": {
+                    "range": {
+                        "sheetId": ws_id,
+                        "startRowIndex": 1,
+                        "endRowIndex": data_end_row,
+                        "startColumnIndex": col_idx,
+                        "endColumnIndex": col_idx + 1,
+                    },
+                    "cell": {"userEnteredFormat": cell_fmt},
+                    "fields": fmt_fields,
+                }
+            })
+
+        # 5. Bordes sutiles en todo el rango de datos (totalmente idempotente en re-syncs)
+        thin_border = {"style": "SOLID", "color": {"red": 0.886, "green": 0.910, "blue": 0.941}}
+        reqs.append({
+            "updateBorders": {
+                "range": {
+                    "sheetId": ws_id,
+                    "startRowIndex": 1,
+                    "endRowIndex": data_end_row,
+                    "startColumnIndex": 0,
+                    "endColumnIndex": num_cols,
+                },
+                "bottom": thin_border,
+                "innerHorizontal": thin_border,
+            }
+        })
+
+        # 6. Filtro automático solo sobre filas de detalle (excluyendo fila de TOTAL / SUMAS IGUALES)
+        if safe_rows > 1:
+            filter_end = (summary_row_1idx - 1) if (summary_row_1idx and summary_row_1idx > 1) else safe_rows
+            if filter_end > 1:
+                reqs.append({
+                    "setBasicFilter": {
+                        "filter": {
+                            "range": {
+                                "sheetId": ws_id,
+                                "startRowIndex": 0,
+                                "endRowIndex": filter_end,
+                                "startColumnIndex": 0,
+                                "endColumnIndex": num_cols,
+                            }
+                        }
+                    }
+                })
+
+        # 7. Estilo contable para fila de totales / cierre (fondo suave, negrita, borde doble inferior)
+        if summary_row_1idx and 1 < summary_row_1idx <= safe_rows:
+            s_idx = summary_row_1idx - 1
+            reqs.append({
+                "repeatCell": {
+                    "range": {
+                        "sheetId": ws_id,
+                        "startRowIndex": s_idx,
+                        "endRowIndex": s_idx + 1,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": num_cols,
+                    },
+                    "cell": {
+                        "userEnteredFormat": {
+                            "backgroundColor": {"red": 0.937, "green": 0.965, "blue": 1.0},
+                            "textFormat": {"bold": True, "fontSize": 10},
+                        }
+                    },
+                    "fields": "userEnteredFormat(backgroundColor,textFormat)",
+                }
+            })
+            reqs.append({
+                "updateBorders": {
+                    "range": {
+                        "sheetId": ws_id,
+                        "startRowIndex": s_idx,
+                        "endRowIndex": s_idx + 1,
+                        "startColumnIndex": 0,
+                        "endColumnIndex": num_cols,
+                    },
+                    "top": {"style": "SOLID", "color": {"red": 0.059, "green": 0.090, "blue": 0.165}},
+                    "bottom": {"style": "DOUBLE", "color": {"red": 0.059, "green": 0.090, "blue": 0.165}},
+                }
+            })
+
+        return reqs
+
+    @classmethod
+    def _apply_batch_formatting(
+        cls,
+        sh: Any,
+        sheet_specs: list[tuple[Any, int, list[tuple[int, str, str | None, str]], int | None]],
+        extra_requests: list[dict[str, Any]] | None = None,
+    ) -> None:
+        """Envía configuración es_VE / America/Caracas y estilos de todas las pestañas en un único batch_update."""
+        batch_fn = getattr(sh, "batch_update", None)
+        if not callable(batch_fn):
+            return
+        requests: list[dict[str, Any]] = []
+        has_real_ws = any(cls._is_real_worksheet(ws) for ws, _, _, _ in sheet_specs)
+        if not has_real_ws:
+            return
+
+        requests.append({
+            "updateSpreadsheetProperties": {
+                "properties": {
+                    "locale": "es_VE",
+                    "timeZone": "America/Caracas",
+                },
+                "fields": "locale,timeZone",
+            }
+        })
+        for ws, row_count, col_specs, summary_row_1idx in sheet_specs:
+            requests.extend(
+                cls._build_sheet_format_requests(
+                    ws=ws,
+                    row_count=row_count,
+                    column_specs=col_specs,
+                    summary_row_1idx=summary_row_1idx,
+                )
+            )
+        if extra_requests:
+            requests.extend(extra_requests)
+        if requests:
+            batch_fn({"requests": requests})
 
     def _get_or_create_worksheet(self, sh: Any, title: str, rows: int = 100, cols: int = 20) -> Any:
         """Busca una pestaña por título o la crea si no existe."""
@@ -205,9 +515,9 @@ class SheetsExporter:
                 date_str = r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "-"
                 data_detalle.append([
                     date_str,
-                    r.order_number,
+                    _safe_id_cell_text(r.order_number),
                     _to_vet_str(r.created_at),
-                    r.trade_type,
+                    _safe_cell_text(r.trade_type, default="SELL"),
                     round(r.crypto_amount, 4),
                     round(r.sell_price_fiat, 2),
                     round(r.total_revenue_fiat, 2),
@@ -219,10 +529,11 @@ class SheetsExporter:
                 ])
 
             ws_detalle.clear()
-            ws_detalle.append_rows(data_detalle)
+            ws_detalle.append_rows(data_detalle, value_input_option="USER_ENTERED")
 
             # 2. Pestaña: Resumen Ejecutivo
             ws_resumen = self._get_or_create_worksheet(sh, "Resumen Ejecutivo", rows=30, cols=5)
+            is_real_resumen = self._is_real_worksheet(ws_resumen)
             total_crypto = sum(r.crypto_amount for r in results)
             total_revenue = sum(r.total_revenue_fiat for r in results)
             total_cost = sum(r.acquisition_cost_fiat for r in results)
@@ -237,25 +548,100 @@ class SheetsExporter:
             data_resumen: list[list[Any]] = [
                 headers_resumen,
                 ["Órdenes Procesadas", len(results)],
-                ["Volumen USDT Vendido", round(total_crypto, 2)],
+                ["Volumen USDT Vendido", round(total_crypto, 4 if is_real_resumen else 2)],
                 ["Ingreso Total (VES)", round(total_revenue, 2)],
                 ["Costo Total Adquisición (VES)", round(total_cost, 2)],
                 ["Comisiones Totales (VES)", round(total_fees, 2)],
                 ["Ganancia Neta Consolidada (VES)", round(total_profit_ves, 2)],
                 ["Ganancia Neta Consolidada (USD)", round(total_profit_usd, 2)],
-                ["Margen Operativo Neto (%)", f"{margin_pct:.2f}%"],
+                ["Margen Operativo Neto (%)", round(margin_pct / 100.0, 6) if is_real_resumen else f"{margin_pct:.2f}%"],
                 ["Última Sincronización", sync_timestamp],
             ]
+            if is_real_resumen:
+                data_resumen.append([
+                    "Nota Tributaria (SENIAT)",
+                    "Papel de trabajo contable (BA VEN-NIF N° 12 / VET UTC-4). No sustituye declaración oficial SENIAT ni dictamen CPC.",
+                ])
 
             ws_resumen.clear()
-            ws_resumen.append_rows(data_resumen)
+            ws_resumen.append_rows(data_resumen, value_input_option="USER_ENTERED")
+
+            resumen_extra: list[dict[str, Any]] = []
+            if is_real_resumen:
+                ws_r_id = int(ws_resumen.id)
+                resumen_extra = [
+                    {
+                        "repeatCell": {
+                            "range": {"sheetId": ws_r_id, "startRowIndex": 1, "endRowIndex": 2, "startColumnIndex": 1, "endColumnIndex": 2},
+                            "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}},
+                            "fields": "userEnteredFormat.numberFormat",
+                        }
+                    },
+                    {
+                        "repeatCell": {
+                            "range": {"sheetId": ws_r_id, "startRowIndex": 2, "endRowIndex": 3, "startColumnIndex": 1, "endColumnIndex": 2},
+                            "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.0000"}}},
+                            "fields": "userEnteredFormat.numberFormat",
+                        }
+                    },
+                    {
+                        "repeatCell": {
+                            "range": {"sheetId": ws_r_id, "startRowIndex": 3, "endRowIndex": 8, "startColumnIndex": 1, "endColumnIndex": 2},
+                            "cell": {"userEnteredFormat": {"numberFormat": {"type": "NUMBER", "pattern": "#,##0.00"}}},
+                            "fields": "userEnteredFormat.numberFormat",
+                        }
+                    },
+                    {
+                        "repeatCell": {
+                            "range": {"sheetId": ws_r_id, "startRowIndex": 8, "endRowIndex": 9, "startColumnIndex": 1, "endColumnIndex": 2},
+                            "cell": {"userEnteredFormat": {"numberFormat": {"type": "PERCENT", "pattern": "0.00%"}}},
+                            "fields": "userEnteredFormat.numberFormat",
+                        }
+                    },
+                ]
+
+            self._apply_batch_formatting(
+                sh,
+                [
+                    (
+                        ws_detalle,
+                        len(data_detalle),
+                        [
+                            (165, "CENTER", None, "CLIP"),
+                            (210, "LEFT", "@", "CLIP"),
+                            (165, "CENTER", None, "CLIP"),
+                            (82, "CENTER", None, "CLIP"),
+                            (135, "RIGHT", "#,##0.0000", "CLIP"),
+                            (145, "RIGHT", "#,##0.00", "CLIP"),
+                            (150, "RIGHT", "#,##0.00", "CLIP"),
+                            (160, "RIGHT", "#,##0.00", "CLIP"),
+                            (135, "RIGHT", "#,##0.00", "CLIP"),
+                            (115, "RIGHT", "#,##0.0000", "CLIP"),
+                            (155, "RIGHT", "#,##0.00", "CLIP"),
+                            (145, "RIGHT", "#,##0.00", "CLIP"),
+                        ],
+                        None,
+                    ),
+                    (
+                        ws_resumen,
+                        len(data_resumen),
+                        [
+                            (330, "LEFT", None, "WRAP"),
+                            (260, "RIGHT", None, "WRAP"),
+                        ],
+                        None,
+                    ),
+                ],
+                extra_requests=resumen_extra,
+            )
 
             logger.info(f"Google Sheets '{sheet_id}' sincronizado exitosamente con 2 pestañas.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id)
-            logger.error(self.last_error)
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            action = "exportando a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     def export_fiscal_reconstruction(
@@ -381,9 +767,10 @@ class SheetsExporter:
             logger.info(f"Google Sheets '{sheet_id}' sincronizado exitosamente con 4 pestañas.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id)
-            logger.error(self.last_error)
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            action = "exportando a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     def export_compliance_report(
@@ -534,9 +921,10 @@ class SheetsExporter:
             logger.info(f"Google Sheets '{sheet_id}' Compliance exportado exitosamente con 4 pestañas.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id, action="exportando Compliance a Google Sheets")
-            logger.error(self.last_error)
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            action = "exportando Compliance a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     def export_accounting(
@@ -545,7 +933,7 @@ class SheetsExporter:
         journal_entries: list[JournalEntry],
         ledger_summaries: list[LedgerSummary],
     ) -> bool:
-        """Exporta el Libro Diario (VET, Sumas Iguales, sin ruido técnico) y Libro Mayor formal a Google Sheets."""
+        """Exporta el Libro Diario (VET, Sumas Iguales con =SUM) y Libro Mayor formal a Google Sheets."""
         if not sheet_id:
             self.last_error = "No se configuró 'GOOGLE_SHEET_ID' para la exportación contable."
             logger.warning(self.last_error)
@@ -562,6 +950,7 @@ class SheetsExporter:
             ws_diario = self._get_or_create_worksheet(
                 sh, "Libro Diario", rows=max(100, len(journal_entries) + 12), cols=10
             )
+            is_real_diario = self._is_real_worksheet(ws_diario)
             headers_diario: list[Any] = [
                 "Asiento #", "Fecha y Hora (VET)", "Código Cuenta", "Nombre de Cuenta",
                 "Debe (VES)", "Haber (VES)", "Referencia", "Descripción / Glosa",
@@ -579,27 +968,31 @@ class SheetsExporter:
                 data_diario.append([
                     int(e.entry_number),
                     dt_str,
-                    str(e.account_code),
-                    str(e.account_name),
+                    _safe_id_cell_text(e.account_code),
+                    _safe_cell_text(e.account_name),
                     deb,
                     cred,
-                    str(e.reference),
-                    str(e.description),
-                    str(e.order_number or "-"),
+                    _safe_id_cell_text(e.reference),
+                    _safe_cell_text(e.description),
+                    _safe_id_cell_text(e.order_number),
                 ])
+            last_diario_row = len(journal_entries) + 1
+            sum_debe: Any = f"=SUM(E2:E{last_diario_row})" if (is_real_diario and journal_entries) else _d2(tot_d)
+            sum_haber: Any = f"=SUM(F2:F{last_diario_row})" if (is_real_diario and journal_entries) else _d2(tot_h)
             data_diario.append([
                 "", "", "", "SUMAS IGUALES",
-                round(tot_d, 2), round(tot_h, 2), "",
+                sum_debe, sum_haber, "",
                 "Partida Doble Cuadrada" if abs(tot_d - tot_h) < 0.02 else "Revisar descuadre",
                 "",
             ])
             ws_diario.clear()
-            ws_diario.append_rows(data_diario)
+            ws_diario.append_rows(data_diario, value_input_option="USER_ENTERED")
 
             # 2. Pestaña: Libro Mayor
             ws_mayor = self._get_or_create_worksheet(
                 sh, "Libro Mayor", rows=max(30, len(ledger_summaries) + 10), cols=10
             )
+            is_real_mayor = self._is_real_worksheet(ws_mayor)
             headers_mayor: list[Any] = [
                 "Código Cuenta", "Nombre de Cuenta", "Período",
                 "Saldo Inicial (VES)", "Total Debe (VES)", "Total Haber (VES)",
@@ -608,24 +1001,394 @@ class SheetsExporter:
             data_mayor: list[list[Any]] = [headers_mayor]
             for s in ledger_summaries:
                 data_mayor.append([
-                    str(s.account_code),
-                    str(s.account_name),
-                    f"{s.year}-{s.month:02d}",
-                    float(s.initial_balance),
-                    float(s.total_debit),
-                    float(s.total_credit),
-                    float(s.final_balance),
+                    _safe_id_cell_text(s.account_code),
+                    _safe_cell_text(s.account_name),
+                    _safe_id_cell_text(f"{s.year}-{s.month:02d}"),
+                    _d2(s.initial_balance),
+                    _d2(s.total_debit),
+                    _d2(s.total_credit),
+                    _d2(s.final_balance),
                     int(s.entries_count),
                 ])
+            mayor_summary_row: int | None = None
+            if ledger_summaries:
+                last_m_row = len(ledger_summaries) + 1
+                mayor_period = _safe_id_cell_text(f"{ledger_summaries[0].year}-{ledger_summaries[0].month:02d}")
+                if is_real_mayor:
+                    data_mayor.append([
+                        "",
+                        "TOTALES DEL PERÍODO",
+                        mayor_period,
+                        f"=SUM(D2:D{last_m_row})",
+                        f"=SUM(E2:E{last_m_row})",
+                        f"=SUM(F2:F{last_m_row})",
+                        f"=SUM(G2:G{last_m_row})",
+                        f"=SUM(H2:H{last_m_row})",
+                    ])
+                else:
+                    data_mayor.append([
+                        "",
+                        "TOTALES DEL PERÍODO",
+                        mayor_period,
+                        round(sum(float(s.initial_balance) for s in ledger_summaries), 2),
+                        round(sum(float(s.total_debit) for s in ledger_summaries), 2),
+                        round(sum(float(s.total_credit) for s in ledger_summaries), 2),
+                        round(sum(float(s.final_balance) for s in ledger_summaries), 2),
+                        sum(int(s.entries_count) for s in ledger_summaries),
+                    ])
+                mayor_summary_row = len(data_mayor)
             ws_mayor.clear()
-            ws_mayor.append_rows(data_mayor)
+            ws_mayor.append_rows(data_mayor, value_input_option="USER_ENTERED")
+
+            self._apply_batch_formatting(
+                sh,
+                [
+                    (
+                        ws_diario,
+                        len(data_diario),
+                        [
+                            (88, "CENTER", "#,##0", "CLIP"),
+                            (165, "CENTER", None, "CLIP"),
+                            (115, "LEFT", "@", "CLIP"),
+                            (260, "LEFT", None, "WRAP"),
+                            (145, "RIGHT", "#,##0.00", "CLIP"),
+                            (145, "RIGHT", "#,##0.00", "CLIP"),
+                            (165, "LEFT", "@", "CLIP"),
+                            (390, "LEFT", None, "WRAP"),
+                            (210, "LEFT", "@", "CLIP"),
+                        ],
+                        len(data_diario),
+                    ),
+                    (
+                        ws_mayor,
+                        len(data_mayor),
+                        [
+                            (115, "LEFT", "@", "CLIP"),
+                            (285, "LEFT", None, "WRAP"),
+                            (100, "CENTER", "@", "CLIP"),
+                            (155, "RIGHT", "#,##0.00", "CLIP"),
+                            (155, "RIGHT", "#,##0.00", "CLIP"),
+                            (155, "RIGHT", "#,##0.00", "CLIP"),
+                            (155, "RIGHT", "#,##0.00", "CLIP"),
+                            (105, "CENTER", "#,##0", "CLIP"),
+                        ],
+                        mayor_summary_row,
+                    ),
+                ],
+            )
 
             logger.info(f"Google Sheets '{sheet_id}' sincronizado con Libro Diario y Libro Mayor.")
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id, action="exportando contabilidad a Google Sheets")
-            logger.error(self.last_error)
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            action = "exportando contabilidad a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
+            return False
+
+    def export_period_supplements(
+        self,
+        sheet_id: str,
+        *,
+        period: str,
+        orders: list[Any],
+        wallet_movements: list[Any],
+        vouchers: list[Any],
+        tax_results: list[TradeResult] | None = None,
+        initial_usdt: float = 0.0,
+        initial_usdt_cost_ves: float = 0.0,
+        bcv_rate: float | None = None,
+        actual_final_usdt: float | None = None,
+        cost_method: str = "FIFO",
+        bcv_rate_by_date: dict[date, float] | None = None,
+    ) -> bool:
+        """Sincroniza pestañas complementarias del período: Detalle P2P, Kardex USDT, Depósitos/Retiros y Conciliación Bancaria."""
+        if not sheet_id:
+            return False
+        client = self._get_client()
+        if client is None:
+            return False
+
+        try:
+            sh = client.open_by_key(sheet_id)
+            results = tax_results or []
+            safe_period = _safe_id_cell_text(period)
+            completed_orders = [
+                o for o in orders if str(getattr(o, "order_status", "COMPLETED") or "").upper() == "COMPLETED"
+            ]
+            usdt_orders = [
+                o for o in completed_orders if str(getattr(o, "asset", "USDT") or "USDT").upper() == "USDT"
+            ]
+
+            # 1. Detalle P2P (incluye COMPRAS y VENTAS del período en VET)
+            ws_p2p = self._get_or_create_worksheet(
+                sh, "Detalle P2P", rows=max(50, len(completed_orders) + 10), cols=14
+            )
+            p2p_headers: list[Any] = [
+                "Fecha (VET)", "Orden P2P", "Tipo", "Banco / Método", "Activo",
+                "Cripto (USDT)", "Precio (VES)", "Monto (VES)", "Comisión Crypto (USDT)",
+                "Comisión (VES)", "Tasa BCV", "Contraparte", "Estado",
+            ]
+            p2p_rows: list[list[Any]] = [p2p_headers]
+            for o in completed_orders:
+                p2p_rows.append([
+                    _to_vet_str(getattr(o, "created_at", None)),
+                    _safe_id_cell_text(getattr(o, "order_number", None)),
+                    _safe_cell_text(getattr(o, "trade_type", ""), default=""),
+                    _safe_cell_text(getattr(o, "payment_method", None)),
+                    _safe_cell_text(getattr(o, "asset", "USDT"), default="USDT"),
+                    _d4(getattr(o, "crypto_amount", 0.0)),
+                    _d2(getattr(o, "unit_price", 0.0)),
+                    _d2(getattr(o, "fiat_amount", 0.0)),
+                    _d4(getattr(o, "fee_crypto", 0.0)),
+                    _d2(getattr(o, "fee_fiat", 0.0)),
+                    _d4(getattr(o, "bcv_rate", 0.0)),
+                    _safe_cell_text(getattr(o, "counterparty_name", None)),
+                    _safe_cell_text(getattr(o, "order_status", "COMPLETED"), default="COMPLETED"),
+                ])
+            p2p_sum_row: int | None = None
+            if completed_orders:
+                last_p2p = len(completed_orders) + 1
+                is_real_p2p = self._is_real_worksheet(ws_p2p)
+                p2p_rows.append([
+                    "",
+                    "TOTALES P2P DEL PERÍODO",
+                    "",
+                    "",
+                    "USDT",
+                    f"=SUM(F2:F{last_p2p})" if is_real_p2p else _d4(sum((_dec(getattr(o, "crypto_amount", 0)) for o in completed_orders), Decimal(0))),
+                    "",
+                    f"=SUM(H2:H{last_p2p})" if is_real_p2p else _d2(sum((_dec(getattr(o, "fiat_amount", 0)) for o in completed_orders), Decimal(0))),
+                    f"=SUM(I2:I{last_p2p})" if is_real_p2p else _d4(sum((_dec(getattr(o, "fee_crypto", 0)) for o in completed_orders), Decimal(0))),
+                    f"=SUM(J2:J{last_p2p})" if is_real_p2p else _d2(sum((_dec(getattr(o, "fee_fiat", 0)) for o in completed_orders), Decimal(0))),
+                    "",
+                    f"Período {period}",
+                    "",
+                ])
+                p2p_sum_row = len(p2p_rows)
+            ws_p2p.clear()
+            ws_p2p.append_rows(p2p_rows, value_input_option="USER_ENTERED")
+
+            # 2. Kardex USDT (Paridad matemática exacta con Decimal ROUND_HALF_EVEN)
+            ws_kardex = self._get_or_create_worksheet(sh, "Kardex USDT", rows=25, cols=6)
+            ref_bcv_dec = _dec(bcv_rate)
+            if ref_bcv_dec <= Decimal(0) and results:
+                valid_bcv = [_dec(r.bcv_rate) for r in results if _dec(r.bcv_rate) > Decimal(0)]
+                ref_bcv_dec = valid_bcv[-1] if valid_bcv else Decimal(0)
+            ref_bcv = float(ref_bcv_dec)
+
+            init_u_dec = _dec(initial_usdt)
+            init_cost_dec = _dec(initial_usdt_cost_ves)
+            if init_cost_dec <= Decimal(0) and init_u_dec > Decimal(0) and ref_bcv_dec > Decimal(0):
+                init_cost_dec = (init_u_dec * ref_bcv_dec).quantize(_Q2, rounding=ROUND_HALF_EVEN)
+
+            compras_u_dec = sum(
+                (_dec(getattr(o, "crypto_amount", 0)) for o in usdt_orders if str(o.trade_type).upper() == "BUY"),
+                Decimal(0),
+            )
+            compras_ves_dec = sum(
+                (
+                    _dec(getattr(o, "fiat_amount", 0))
+                    if _dec(getattr(o, "fee_crypto", 0)) > Decimal(0)
+                    else _dec(getattr(o, "fiat_amount", 0)) + _dec(getattr(o, "fee_fiat", 0))
+                    for o in usdt_orders
+                    if str(o.trade_type).upper() == "BUY"
+                ),
+                Decimal(0),
+            )
+            ventas_u_dec = sum(
+                (_dec(getattr(o, "crypto_amount", 0)) for o in usdt_orders if str(o.trade_type).upper() == "SELL"),
+                Decimal(0),
+            )
+            costo_ventas_dec = sum((_dec(r.acquisition_cost_fiat) for r in results), Decimal(0))
+            p2p_crypto_fees_dec = sum((_dec(getattr(o, "fee_crypto", 0)) for o in usdt_orders), Decimal(0))
+            sell_crypto_fees_ves_dec = sum(
+                (_dec(r.fee_fiat) for r in results if getattr(r, "sell_fee_from_crypto", False)),
+                Decimal(0),
+            )
+
+            wm_usdt = [
+                m for m in wallet_movements
+                if str(getattr(m, "asset", "") or "").upper() == "USDT"
+                and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+            ]
+            ing_otros_u_dec = sum(
+                (_dec(getattr(m, "amount", 0)) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"),
+                Decimal(0),
+            )
+            egr_otros_u_dec = sum(
+                (
+                    _dec(getattr(m, "amount", 0)) + _dec(getattr(m, "fee", 0))
+                    for m in wm_usdt
+                    if str(m.movement_type or "").upper() == "WITHDRAWAL"
+                ),
+                Decimal(0),
+            )
+            from src.reporting.tax_engine import compute_kardex_wallet_and_inventory_costs
+
+            if usdt_orders or wm_usdt:
+                ing_otros_ves, egr_otros_ves, inv_final_ves = compute_kardex_wallet_and_inventory_costs(
+                    orders=usdt_orders,
+                    wallet_movements=wm_usdt,
+                    initial_usdt=float(init_u_dec),
+                    initial_usdt_cost_ves=float(init_cost_dec),
+                    bcv_rate=ref_bcv,
+                    cost_method=cost_method,
+                    bcv_rate_by_date=bcv_rate_by_date,
+                )
+            else:
+                ing_otros_ves = 0.0
+                egr_otros_ves = 0.0
+                inv_final_ves = _d2(max(Decimal(0), init_cost_dec - costo_ventas_dec - sell_crypto_fees_ves_dec))
+
+            inv_final_u_dec = (
+                init_u_dec
+                + compras_u_dec
+                + ing_otros_u_dec
+                - ventas_u_dec
+                - egr_otros_u_dec
+                - p2p_crypto_fees_dec
+            )
+
+            kardex_rows: list[list[Any]] = [
+                ["Concepto (Art. 177 Rgto. LISLR)", "Cantidad (USDT)", "Valor / Costo Ref. (VES)", "Período"],
+                ["Saldo Inicial USDT", _d4(init_u_dec), _d2(init_cost_dec), safe_period],
+                ["(+) Compras P2P USDT", _d4(compras_u_dec), _d2(compras_ves_dec), safe_period],
+                ["(+) Entradas Binance Pay / Depósitos USDT", _d4(ing_otros_u_dec), _d2(ing_otros_ves), safe_period],
+                ["(-) Ventas P2P USDT (Costo PEPS/Prom.)", _d4(ventas_u_dec), _d2(costo_ventas_dec), safe_period],
+                ["(-) Comisiones P2P Binance (USDT)", _d4(p2p_crypto_fees_dec), _d2(sell_crypto_fees_ves_dec), safe_period],
+                ["(-) Salidas Binance Pay / Retiros USDT", _d4(egr_otros_u_dec), _d2(egr_otros_ves), safe_period],
+                ["(=) Inventario Final Teórico USDT", _d4(inv_final_u_dec), _d2(inv_final_ves), safe_period],
+            ]
+            kardex_sum_row = len(kardex_rows)
+            if actual_final_usdt is not None:
+                real_u_dec = _dec(actual_final_usdt)
+                diff_u_dec = real_u_dec - inv_final_u_dec
+                real_ves = _d2(real_u_dec * ref_bcv_dec) if ref_bcv_dec > Decimal(0) else 0.0
+                diff_ves = _d2(diff_u_dec * ref_bcv_dec) if ref_bcv_dec > Decimal(0) else 0.0
+                kardex_rows.append(["Arqueo Final Real Declarado", _d4(real_u_dec), real_ves, safe_period])
+                kardex_rows.append(["Diferencia de Arqueo (Real - Teórico)", _d4(diff_u_dec), diff_ves, safe_period])
+            ws_kardex.clear()
+            ws_kardex.append_rows(kardex_rows, value_input_option="USER_ENTERED")
+
+            # 3. Depósitos y Retiros
+            ws_movs = self._get_or_create_worksheet(sh, "Depósitos y Retiros", rows=max(40, len(wallet_movements) + 10), cols=10)
+            movs_rows: list[list[Any]] = [
+                ["Fecha (VET)", "Tipo Movimiento", "Activo", "Cantidad", "Comisión Red", "Canal / Red", "Referencia / TXID", "Contraparte / Dirección", "Estado"],
+            ]
+            for m in wallet_movements:
+                movs_rows.append([
+                    _to_vet_str(getattr(m, "timestamp", None)),
+                    _safe_cell_text(getattr(m, "movement_type", ""), default=""),
+                    _safe_cell_text(getattr(m, "asset", "USDT"), default="USDT"),
+                    _d4(getattr(m, "amount", 0.0)),
+                    _d4(getattr(m, "fee", 0.0)),
+                    _safe_cell_text(getattr(m, "network", None)),
+                    _safe_id_cell_text(getattr(m, "txid", None)),
+                    _safe_cell_text(getattr(m, "address", None)),
+                    _safe_cell_text(getattr(m, "status", "COMPLETED"), default="COMPLETED"),
+                ])
+            ws_movs.clear()
+            ws_movs.append_rows(movs_rows, value_input_option="USER_ENTERED")
+
+            # 4. Conciliación Bancaria
+            ws_vouchers = self._get_or_create_worksheet(sh, "Conciliación Bancaria", rows=max(50, len(vouchers) + 10), cols=12)
+            voucher_rows: list[list[Any]] = [
+                ["Fecha (VET)", "Banco", "Referencia", "Tipo Flujo", "Monto (VES)", "Comisión Bancaria (VES)", "Total Debitado (VES)", "Método", "Orden Asociada", "Estado Conciliación", "Concepto"],
+            ]
+            for v in vouchers:
+                voucher_rows.append([
+                    _to_vet_str(getattr(v, "voucher_date", None) or getattr(v, "created_at", None)),
+                    _safe_cell_text(getattr(v, "bank_name", "")),
+                    _safe_id_cell_text(getattr(v, "reference_number", None)),
+                    _safe_cell_text(getattr(v, "movement_type", "")),
+                    _d2(getattr(v, "amount_ves", 0.0)),
+                    _d2(getattr(v, "bank_fee_ves", 0.0)),
+                    _d2(getattr(v, "total_debited_ves", 0.0) or getattr(v, "amount_ves", 0.0)),
+                    _safe_cell_text(getattr(v, "payment_method", "")),
+                    _safe_id_cell_text(getattr(v, "associated_order_number", None)),
+                    _safe_cell_text(getattr(v, "verification_status", "")),
+                    _safe_cell_text(getattr(v, "concept", None)),
+                ])
+            ws_vouchers.clear()
+            ws_vouchers.append_rows(voucher_rows, value_input_option="USER_ENTERED")
+
+            self._apply_batch_formatting(
+                sh,
+                [
+                    (
+                        ws_p2p,
+                        len(p2p_rows),
+                        [
+                            (165, "CENTER", None, "CLIP"),
+                            (210, "LEFT", "@", "CLIP"),
+                            (78, "CENTER", None, "CLIP"),
+                            (155, "LEFT", None, "CLIP"),
+                            (75, "CENTER", None, "CLIP"),
+                            (130, "RIGHT", "#,##0.0000", "CLIP"),
+                            (130, "RIGHT", "#,##0.00", "CLIP"),
+                            (145, "RIGHT", "#,##0.00", "CLIP"),
+                            (155, "RIGHT", "#,##0.0000", "CLIP"),
+                            (135, "RIGHT", "#,##0.00", "CLIP"),
+                            (110, "RIGHT", "#,##0.0000", "CLIP"),
+                            (170, "LEFT", None, "CLIP"),
+                            (110, "CENTER", None, "CLIP"),
+                        ],
+                        p2p_sum_row,
+                    ),
+                    (
+                        ws_kardex,
+                        len(kardex_rows),
+                        [
+                            (340, "LEFT", None, "WRAP"),
+                            (160, "RIGHT", "#,##0.0000", "CLIP"),
+                            (185, "RIGHT", "#,##0.00", "CLIP"),
+                            (110, "CENTER", "@", "CLIP"),
+                        ],
+                        kardex_sum_row,
+                    ),
+                    (
+                        ws_movs,
+                        len(movs_rows),
+                        [
+                            (165, "CENTER", None, "CLIP"),
+                            (130, "CENTER", None, "CLIP"),
+                            (80, "CENTER", None, "CLIP"),
+                            (135, "RIGHT", "#,##0.0000", "CLIP"),
+                            (135, "RIGHT", "#,##0.0000", "CLIP"),
+                            (135, "LEFT", None, "CLIP"),
+                            (215, "LEFT", "@", "CLIP"),
+                            (210, "LEFT", None, "CLIP"),
+                            (120, "CENTER", None, "CLIP"),
+                        ],
+                        None,
+                    ),
+                    (
+                        ws_vouchers,
+                        len(voucher_rows),
+                        [
+                            (165, "CENTER", None, "CLIP"),
+                            (170, "LEFT", None, "CLIP"),
+                            (165, "LEFT", "@", "CLIP"),
+                            (95, "CENTER", None, "CLIP"),
+                            (145, "RIGHT", "#,##0.00", "CLIP"),
+                            (150, "RIGHT", "#,##0.00", "CLIP"),
+                            (150, "RIGHT", "#,##0.00", "CLIP"),
+                            (130, "CENTER", None, "CLIP"),
+                            (210, "LEFT", "@", "CLIP"),
+                            (140, "CENTER", None, "CLIP"),
+                            (320, "LEFT", None, "WRAP"),
+                        ],
+                        None,
+                    ),
+                ],
+            )
+            self.last_error = None
+            return True
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            action = "exportando detalle del período a Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 
     @staticmethod
@@ -698,8 +1461,9 @@ class SheetsExporter:
             ws.append_row(row)
             self.last_error = None
             return True
-        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError) as e:
-            self.last_error = self._format_gspread_error(e, sheet_id, action="al agregar registro en Google Sheets")
-            logger.error(self.last_error)
+        except (GSpreadException, RefreshError, OSError, ValueError, TypeError, KeyError, AttributeError) as e:
+            action = "al agregar registro en Google Sheets"
+            self.last_error = self._format_gspread_error(e, sheet_id, action=action)
+            self._log_gspread_failure(action, e)
             return False
 

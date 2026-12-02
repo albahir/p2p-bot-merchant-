@@ -122,8 +122,8 @@ def test_create_journal_entry_for_sell_order():
     assert entries[0].account_code == "1.1.01"
     assert entries[0].debit == 5000.0
 
-    # Línea 2: HABER Activos USDT: 5000.0
-    assert entries[1].account_code == "1.1.05"
+    # Línea 2: HABER Ingresos Brutos P2P (4.1.01): 5000.0
+    assert entries[1].account_code == "4.1.01"
     assert entries[1].credit == 5000.0
 
 

@@ -101,9 +101,15 @@ class BinanceOrderMatchItem(BaseModel):
 
     @property
     def fee_decimal(self) -> Decimal:
-        # Sumar comisiones reportadas (maker o taker)
+        # Comisión propia según tu rol en la orden (evita sumar la comisión de la contraparte)
+        raw_role = getattr(self.advertisementRole, "value", self.advertisementRole)
+        role = str(raw_role or "").strip().upper()
         taker_fee = Decimal(self.takerCommission or "0")
         maker_fee = Decimal(self.commission or "0")
+        if role == "MAKER":
+            return maker_fee
+        if role == "TAKER":
+            return taker_fee
         return taker_fee + maker_fee
 
 

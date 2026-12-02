@@ -367,24 +367,18 @@ class BinanceP2PClient:
         """Pausa un anuncio propio."""
         return self.update_ad(ad_no=ad_no, update_payload={"advStatus": "PAUSED"})
 
-    def get_pay_transactions(
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=0.2, min=0.1, max=1),
+        retry=retry_if_exception_type(BinanceTransientError),
+        reraise=True,
+    )
+    def _fetch_pay_transactions_page(
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """Consulta el historial de Binance Pay (Binance ID / correo / Pay) en modo solo lectura.
-
-        Endpoint oficial: GET /sapi/v1/pay/transactions (ventana máxima 90 días, peso UID 3000).
-        """
-        ninety_days_ms = 90 * 24 * 60 * 60 * 1000
-        if (
-            start_timestamp is not None
-            and end_timestamp is not None
-            and (end_timestamp - start_timestamp) > ninety_days_ms
-        ):
-            raise ValueError("FAIL-CLOSED: La consulta de Binance Pay no puede superar 90 días.")
-
         url = f"{self.base_url}/sapi/v1/pay/transactions"
         params: dict[str, Any] = {
             "limit": max(1, min(int(limit), 100)),
@@ -406,7 +400,127 @@ class BinanceP2PClient:
             items = raw_data.get("data")
             if isinstance(items, list):
                 return [item for item in items if isinstance(item, dict)]
-            return []
+            raise RuntimeError("Respuesta inválida de Binance Pay: el campo 'data' no es un array.")
+
+    def get_pay_transactions(
+        self,
+        start_timestamp: int | None = None,
+        end_timestamp: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Consulta el historial completo de Binance Pay paginando por ventana temporal.
+
+        Endpoint oficial: GET /sapi/v1/pay/transactions (ventana máxima 90 días, max 100/página).
+        """
+        ninety_days_ms = 90 * 24 * 60 * 60 * 1000
+        if (
+            start_timestamp is not None
+            and end_timestamp is not None
+            and (end_timestamp - start_timestamp) > ninety_days_ms
+        ):
+            raise ValueError("FAIL-CLOSED: La consulta de Binance Pay no puede superar 90 días.")
+
+        eff_limit = max(1, min(int(limit), 100))
+        curr_start = start_timestamp
+        all_items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        max_pages = 25
+        completed_cleanly = False
+
+        for _ in range(max_pages):
+            batch = self._fetch_pay_transactions_page(
+                start_timestamp=curr_start,
+                end_timestamp=end_timestamp,
+                limit=eff_limit,
+            )
+            if not batch:
+                completed_cleanly = True
+                break
+
+            max_tx_ms: int | None = None
+            new_in_batch = 0
+            for item in batch:
+                tx_key = str(item.get("transactionId") or item.get("orderId") or "").strip()
+                if tx_key and tx_key in seen_ids:
+                    continue
+                if tx_key:
+                    seen_ids.add(tx_key)
+                all_items.append(item)
+                new_in_batch += 1
+                raw_ts = item.get("transactionTime")
+                if raw_ts is not None:
+                    try:
+                        ts_int = int(float(raw_ts))
+                        if max_tx_ms is None or ts_int > max_tx_ms:
+                            max_tx_ms = ts_int
+                    except (ValueError, TypeError):
+                        pass
+
+            if len(batch) < eff_limit:
+                completed_cleanly = True
+                break
+            if new_in_batch == 0 or max_tx_ms is None:
+                raise RuntimeError(
+                    "FAIL-CLOSED: Paginación de Binance Pay estancada sin registros nuevos o sin cursor temporal."
+                )
+            next_start = max_tx_ms + 1
+            if curr_start is not None and next_start <= curr_start:
+                raise RuntimeError(
+                    "FAIL-CLOSED: El cursor temporal de Binance Pay no avanzó tras una página completa."
+                )
+            if end_timestamp is not None and next_start > int(end_timestamp):
+                completed_cleanly = True
+                break
+            curr_start = next_start
+
+        if not completed_cleanly:
+            raise RuntimeError(
+                "FAIL-CLOSED: El historial de Binance Pay supera el límite de 25 páginas; acota el período de búsqueda."
+            )
+        return all_items
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=0.2, min=0.1, max=1),
+        retry=retry_if_exception_type(BinanceTransientError),
+        reraise=True,
+    )
+    def _fetch_deposit_history_page(
+        self,
+        start_timestamp: int | None = None,
+        end_timestamp: int | None = None,
+        coin: str | None = "USDT",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        url = f"{self.base_url}/sapi/v1/capital/deposit/hisrec"
+        params: dict[str, Any] = {
+            "status": 1,  # Solo depósitos acreditados / completados
+            "limit": max(1, min(int(limit), 1000)),
+            "offset": max(0, int(offset)),
+            "recvWindow": self.recv_window,
+            "timestamp": self.get_synced_timestamp(),
+        }
+        if coin:
+            params["coin"] = coin.strip().upper()
+        if start_timestamp is not None:
+            params["startTime"] = int(start_timestamp)
+        if end_timestamp is not None:
+            params["endTime"] = int(end_timestamp)
+
+        signed_params = self.sign_params(params)
+        headers = {"X-MBX-APIKEY": self.api_key}
+        with httpx.Client(timeout=12.0) as client:
+            response = client.get(url, params=signed_params, headers=headers)
+            self.check_weight(response.headers)
+            if response.status_code != 200:
+                self._handle_response_errors(response)
+            raw = response.json()
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict)]
+            if isinstance(raw, dict):
+                self._handle_response_errors(response)
+            raise RuntimeError("Respuesta inválida de Binance Depósitos: se esperaba un array.")
 
     def get_deposit_history(
         self,
@@ -416,10 +530,67 @@ class BinanceP2PClient:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Consulta el historial de depósitos cripto on-chain / internos en Binance (GET /sapi/v1/capital/deposit/hisrec)."""
-        url = f"{self.base_url}/sapi/v1/capital/deposit/hisrec"
+        eff_limit = max(1, min(int(limit), 1000))
+        all_items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        offset = 0
+        max_pages = 25
+        completed_cleanly = False
+
+        for _ in range(max_pages):
+            batch = self._fetch_deposit_history_page(
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                coin=coin,
+                limit=eff_limit,
+                offset=offset,
+            )
+            if not batch:
+                completed_cleanly = True
+                break
+            new_in_batch = 0
+            for item in batch:
+                key = str(item.get("id") or item.get("txId") or "").strip()
+                if key and key in seen_ids:
+                    continue
+                if key:
+                    seen_ids.add(key)
+                all_items.append(item)
+                new_in_batch += 1
+            if len(batch) < eff_limit:
+                completed_cleanly = True
+                break
+            if new_in_batch == 0:
+                raise RuntimeError(
+                    "FAIL-CLOSED: Paginación de depósitos Binance estancada sin nuevos registros."
+                )
+            offset += len(batch)
+
+        if not completed_cleanly:
+            raise RuntimeError(
+                "FAIL-CLOSED: El historial de depósitos supera el límite de 25 páginas; acota el período de búsqueda."
+            )
+        return all_items
+
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=0.2, min=0.1, max=1),
+        retry=retry_if_exception_type(BinanceTransientError),
+        reraise=True,
+    )
+    def _fetch_withdraw_history_page(
+        self,
+        start_timestamp: int | None = None,
+        end_timestamp: int | None = None,
+        coin: str | None = "USDT",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        url = f"{self.base_url}/sapi/v1/capital/withdraw/history"
         params: dict[str, Any] = {
-            "status": 1,  # Solo depósitos acreditados / completados
+            "status": 6,  # Solo retiros completados
             "limit": max(1, min(int(limit), 1000)),
+            "offset": max(0, int(offset)),
             "recvWindow": self.recv_window,
             "timestamp": self.get_synced_timestamp(),
         }
@@ -438,11 +609,11 @@ class BinanceP2PClient:
             if response.status_code != 200:
                 self._handle_response_errors(response)
             raw = response.json()
-            if isinstance(raw, dict) and raw.get("code") not in (None, 0, "000000"):
-                self._handle_response_errors(response)
             if isinstance(raw, list):
                 return [item for item in raw if isinstance(item, dict)]
-            return []
+            if isinstance(raw, dict):
+                self._handle_response_errors(response)
+            raise RuntimeError("Respuesta inválida de Binance Retiros: se esperaba un array.")
 
     def get_withdraw_history(
         self,
@@ -452,30 +623,44 @@ class BinanceP2PClient:
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Consulta el historial de retiros/salidas cripto en Binance (GET /sapi/v1/capital/withdraw/history)."""
-        url = f"{self.base_url}/sapi/v1/capital/withdraw/history"
-        params: dict[str, Any] = {
-            "status": 6,  # Solo retiros completados
-            "limit": max(1, min(int(limit), 1000)),
-            "recvWindow": self.recv_window,
-            "timestamp": self.get_synced_timestamp(),
-        }
-        if coin:
-            params["coin"] = coin.strip().upper()
-        if start_timestamp is not None:
-            params["startTime"] = int(start_timestamp)
-        if end_timestamp is not None:
-            params["endTime"] = int(end_timestamp)
+        eff_limit = max(1, min(int(limit), 1000))
+        all_items: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        offset = 0
+        max_pages = 25
+        completed_cleanly = False
 
-        signed_params = self.sign_params(params)
-        headers = {"X-MBX-APIKEY": self.api_key}
-        with httpx.Client(timeout=12.0) as client:
-            response = client.get(url, params=signed_params, headers=headers)
-            self.check_weight(response.headers)
-            if response.status_code != 200:
-                self._handle_response_errors(response)
-            raw = response.json()
-            if isinstance(raw, dict) and raw.get("code") not in (None, 0, "000000"):
-                self._handle_response_errors(response)
-            if isinstance(raw, list):
-                return [item for item in raw if isinstance(item, dict)]
-            return []
+        for _ in range(max_pages):
+            batch = self._fetch_withdraw_history_page(
+                start_timestamp=start_timestamp,
+                end_timestamp=end_timestamp,
+                coin=coin,
+                limit=eff_limit,
+                offset=offset,
+            )
+            if not batch:
+                completed_cleanly = True
+                break
+            new_in_batch = 0
+            for item in batch:
+                key = str(item.get("id") or item.get("txId") or "").strip()
+                if key and key in seen_ids:
+                    continue
+                if key:
+                    seen_ids.add(key)
+                all_items.append(item)
+                new_in_batch += 1
+            if len(batch) < eff_limit:
+                completed_cleanly = True
+                break
+            if new_in_batch == 0:
+                raise RuntimeError(
+                    "FAIL-CLOSED: Paginación de depósitos Binance estancada sin nuevos registros."
+                )
+            offset += len(batch)
+
+        if not completed_cleanly:
+            raise RuntimeError(
+                "FAIL-CLOSED: El historial de retiros supera el límite de 25 páginas; acota el período de búsqueda."
+            )
+        return all_items

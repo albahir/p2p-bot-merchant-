@@ -468,3 +468,68 @@ test("/accounting renders mobile cards below md and dense tables on desktop for 
     assert.ok(chunk.includes("hidden md:block"), `${name} tab must keep desktop table at md+`);
   }
 });
+
+test("/accounting supports Pay sync/manual controls, USDT completed filter, auto-period switch, and quick Sheets sync", () => {
+  const src = readSource("src/app/accounting/page.tsx");
+  const bankSrc = readSource("src/lib/bank-names.ts");
+  const marketSrc = readSource("src/app/page.tsx");
+  const sheetsSrc = readSource("src/app/sheets/page.tsx");
+
+  for (const expected of [
+    "+ Manual Pay",
+    "Sync Pay / Retiros",
+    "periods_affected",
+    "bankBoxes",
+    '"warning"',
+    "COMPLETED",
+    "SUCCESS",
+    "syncSheetsNow",
+    "Sheets",
+  ]) {
+    assert.ok(src.includes(expected), `/accounting must include ${expected}`);
+  }
+
+  assert.ok(bankSrc.includes('"BFC"'), "bank-names must map accentless BFC");
+  assert.ok(
+    marketSrc.includes("calculateP2PCycle("),
+    "Dashboard / optimal-route loop must use calculateP2PCycle for Maker/Taker fee parity"
+  );
+
+  for (const tabName of [
+    "Detalle Fiscal",
+    "Resumen Ejecutivo",
+    "Detalle P2P",
+    "Kardex USDT",
+    "Depósitos y Retiros",
+    "Conciliación Bancaria",
+    "Libro Diario",
+    "Libro Mayor",
+  ]) {
+    assert.ok(sheetsSrc.includes(tabName), `/sheets must document tab ${tabName}`);
+  }
+});
+
+test("/orders syncs filters with fiscal summary and server avg price; /accounting exposes SPE Q1/Q2 and IGTF scope", () => {
+  const ordersSrc = readSource("src/app/orders/page.tsx");
+  const accountingSrc = readSource("src/app/accounting/page.tsx");
+  const apiSrc = readSource("src/lib/api.ts");
+
+  assert.ok(ordersSrc.includes("filteredAvgUnitPrice"));
+  assert.ok(ordersSrc.includes("const sharedFilters = {"));
+  assert.ok(ordersSrc.includes("...sharedFilters,"));
+  assert.ok(ordersSrc.includes("all_time: isAllTime"));
+  assert.ok(ordersSrc.includes("date_from: dateFrom || undefined"));
+  assert.ok(ordersSrc.includes("latestLoadRef"));
+  assert.ok(apiSrc.includes("filtered_avg_unit_price"));
+
+  assert.ok(accountingSrc.includes("wmTransferScope"));
+  assert.ok(accountingSrc.includes("THIRD_PARTY_PAYMENT"));
+  assert.ok(accountingSrc.includes("q1_advance_1pct_ves"));
+  assert.ok(accountingSrc.includes("q2_advance_1pct_ves"));
+  assert.ok(accountingSrc.includes("igtf_3pct_estimated_ves"));
+  assert.ok(accountingSrc.includes("hasSealedJournal"));
+  assert.ok(accountingSrc.includes("wmUnitCostVes"));
+  assert.ok(accountingSrc.includes("adjustRetroactiveSellCosts"));
+  assert.ok(ordersSrc.includes("deductible_fees_ves"));
+  assert.ok(apiSrc.includes("adjustRetroactiveSellCosts"));
+});

@@ -122,3 +122,51 @@ def test_telegram_send_document_handles_network_and_sanitization(tmp_path):
     posted_data = notifier._client.post.call_args[1]["data"]
     assert "super_secret_12345678" not in posted_data["caption"]
     assert "[REDACTED]" in posted_data["caption"]
+
+
+def test_monthly_closer_repeated_calls_reset_prior_lots(tmp_path):
+    session_factory = setup_in_memory_db()
+    db = session_factory()
+
+    buy_sep = Order(
+        order_number="BUY_SEP_RESET",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=4000.0,
+        crypto_amount=100.0,
+        unit_price=40.0,
+        fee_fiat=0.0,
+        bcv_rate=40.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 9, 15, 12, 0, 0, tzinfo=UTC),
+    )
+    sell_oct = Order(
+        order_number="SELL_OCT_RESET",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=2500.0,
+        crypto_amount=50.0,
+        unit_price=50.0,
+        fee_fiat=0.0,
+        bcv_rate=50.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 10, 10, 14, 0, 0, tzinfo=UTC),
+    )
+    db.add_all([buy_sep, sell_oct])
+    db.commit()
+
+    notifier = MagicMock(spec=TelegramNotifier)
+    closer = MonthlyFiscalCloser(session_factory=session_factory, notifier=notifier, output_dir=str(tmp_path))
+
+    _, metrics1 = closer.execute_close(year=2026, month=10, send_telegram=False)
+    assert metrics1["acquisition_cost_ves"] == 2000.0
+
+    # Eliminar la compra previa de septiembre y repetir cierre en el mismo closer: no debe heredar open_lots previos
+    db.query(Order).filter(Order.order_number == "BUY_SEP_RESET").delete()
+    db.commit()
+    db.close()
+
+    _, metrics2 = closer.execute_close(year=2026, month=10, send_telegram=False)
+    assert metrics2["acquisition_cost_ves"] == 0.0
