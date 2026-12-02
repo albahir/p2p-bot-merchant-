@@ -173,7 +173,7 @@ def compute_islr_estimation(
         )
         taxable_dec = max(Decimal("0.00"), net_dec - ded_dec)
         brackets = _TARIFF_1_BRACKETS
-        rebate_units = Decimal(str(PERSONAL_REBATE_UT)) * Decimal(str(1 + max(0, int(family_loads))))
+        rebate_units = Decimal(str(PERSONAL_REBATE_UT)) * Decimal(str(1 + max(0, family_loads)))
         rebate_dec = _d2(rebate_units * ut_dec) if taxable_dec > Decimal("0.00") else Decimal("0.00")
     else:
         ded_dec = Decimal("0.00")
@@ -262,8 +262,8 @@ def evaluate_seniat_thresholds(
         spe_interior_annual_limit_ves=int_annual_lim,
         spe_capital_monthly_limit_ves=cap_monthly_lim,
         spe_capital_annual_limit_ves=cap_annual_lim,
-        spe_interior_exceeded=bool(int_monthly_lim > 0 and gross > int_monthly_lim),
-        spe_capital_exceeded=bool(cap_monthly_lim > 0 and gross > cap_monthly_lim),
+        spe_interior_exceeded=int_monthly_lim > 0 and gross > int_monthly_lim,
+        spe_capital_exceeded=cap_monthly_lim > 0 and gross > cap_monthly_lim,
         spe_interior_monthly_pct=int_pct,
         spe_capital_monthly_pct=cap_pct,
         bank_volume_distinction_note=note,
@@ -346,9 +346,9 @@ def build_seniat_casillas(
 
 
 def _extract_meaningful_name_tokens(raw_name: str | None) -> list[str]:
-    if not raw_name or "*" in str(raw_name):
+    if not raw_name or "*" in raw_name:
         return []
-    cleaned = re.sub(r"[^A-Za-zÁÉÍÓÚÑÜáéíóúñü\s]", " ", str(raw_name)).upper()
+    cleaned = re.sub(r"[^A-Za-zÁÉÍÓÚÑÜáéíóúñü\s]", " ", raw_name).upper()
     out: list[str] = []
     for tok in cleaned.split():
         if len(tok) >= 3 and tok not in _IGNORED_NAME_TOKENS:
@@ -367,8 +367,8 @@ def is_third_party_counterparty_mismatch(
     que no comparten términos ni similitud mínima, o si existen cédulas explícitas distintas.
     """
     if bank_sender_id and binance_party:
-        b_digits = re.sub(r"\D", "", str(bank_sender_id))
-        o_digits_match = re.search(r"\b(\d{6,10})\b", str(binance_party))
+        b_digits = re.sub(r"\D", "", bank_sender_id)
+        o_digits_match = re.search(r"\b(\d{6,10})\b", binance_party)
         if len(b_digits) >= 6 and o_digits_match and b_digits != o_digits_match.group(1):
             return (
                 True,
@@ -423,7 +423,7 @@ class SpeBiweeklyMetrics:
 
 def extract_wallet_transfer_scope(note: str | None) -> str:
     """Identifica si un movimiento no-P2P está etiquetado como traspaso propio o pago a tercero (IGTF 3%)."""
-    text = str(note or "").upper()
+    text = (note or "").upper()
     if "[THIRD_PARTY_PAYMENT]" in text or "THIRD_PARTY_PAYMENT" in text:
         return "THIRD_PARTY_PAYMENT"
     if "[SELF_TRANSFER]" in text or "SELF_TRANSFER" in text:
@@ -446,7 +446,7 @@ def extract_wallet_unit_cost_ves(note: str | None) -> float | None:
     """Extrae el costo unitario real en VES/USDT etiquetado en un movimiento no-P2P (`[COST_VES:...]`)."""
     if not note:
         return None
-    m = _COST_VES_TAG_RE.search(str(note))
+    m = _COST_VES_TAG_RE.search(note)
     if not m:
         return None
     try:
@@ -462,7 +462,7 @@ def build_wallet_movement_note(
     unit_cost_ves: float | None = None,
 ) -> str | None:
     """Compone la nota persistida preservando prefijo IGTF y costo unitario real para traspasos propios."""
-    cleaned = _COST_VES_TAG_RE.sub("", str(raw_note or ""))
+    cleaned = _COST_VES_TAG_RE.sub("", raw_note or "")
     cleaned = _SCOPE_TAG_RE.sub("", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     tags: list[str] = []
@@ -563,7 +563,7 @@ def compute_spe_biweekly_metrics(
     igtf_ves = _d2(igtf_ves_accum)
 
     taxpayer_type, form_code = classify_taxpayer_from_rif(tax_id)
-    spe_advance_applicable = (taxpayer_type == "JURIDICA") if spe_qualified is None else bool(spe_qualified)
+    spe_advance_applicable = (taxpayer_type == "JURIDICA") if spe_qualified is None else spe_qualified
     eff_q1 = float(q1_adv) if spe_advance_applicable else 0.0
     eff_q2 = float(q2_adv) if spe_advance_applicable else 0.0
     eff_adv_total = float(_d2(Decimal(str(eff_q1)) + Decimal(str(eff_q2))))
@@ -605,8 +605,8 @@ def compute_spe_biweekly_metrics(
         )
 
     return SpeBiweeklyMetrics(
-        year=int(eff_year),
-        month=int(eff_month),
+        year=eff_year,
+        month=eff_month,
         q1_gross_revenue_ves=float(q1_gross_q),
         q1_advance_1pct_ves=float(q1_adv),
         q1_sell_orders_count=q1_cnt,
