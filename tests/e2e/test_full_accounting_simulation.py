@@ -279,7 +279,7 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
         totalPrice="5600.00000000",
         unitPrice="1120.00",
         orderStatus="COMPLETED",
-        createTime=int(datetime(2026, 11, 1, 5, 0, tzinfo=UTC).timestamp() * 1000),  # 01:00 VET del 01/11
+        createTime=int(datetime(2026, 11, 1, 4, 0, tzinfo=UTC).timestamp() * 1000),  # 00:00 VET exacto del 01/11
         advertisementRole="MAKER",
         commission="0.02500000",
         takerCommission="0.00000000",

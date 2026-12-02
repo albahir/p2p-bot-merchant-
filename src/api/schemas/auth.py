@@ -78,6 +78,7 @@ class RecoveryProfileUpdateRequest(BaseModel):
     email: str | None = Field(default=None, max_length=150)
     email_verification_token: str | None = Field(default=None)
     preferred_banks: list[str] | None = Field(default=None)
+    current_password: str | None = Field(default=None)
     password: str | None = Field(default=None, min_length=8)
     security_question: str | None = Field(default=None, max_length=200)
     security_answer: str | None = Field(default=None, max_length=120)

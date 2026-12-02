@@ -23,7 +23,11 @@ from src.data.repositories import (
 )
 from src.reporting.bcv_history_service import BCVHistoryService
 from src.reporting.bcv_service import BCVService
-from src.reporting.islr_calculator import compute_islr_estimation, compute_spe_biweekly_metrics
+from src.reporting.islr_calculator import (
+    compute_islr_estimation,
+    compute_spe_biweekly_metrics,
+    extract_wallet_transfer_scope,
+)
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
 
 logger = logging.getLogger("fiscal_reconciler")
@@ -85,6 +89,7 @@ class FiscalReconciliationResult:
     informative_cost_fees_ves: float = 0.0
     deposit_cost_ves: float = 0.0
     withdrawal_cost_ves: float = 0.0
+    igtf_unvalued_count: int = 0
 
 
 class FiscalReconciler:
@@ -231,7 +236,11 @@ class FiscalReconciler:
             tcmv_rate = float(initial_bcv_rate)
 
         # Obtener órdenes para FIFO/AVG (cronológicas desde inicio del corte/historia hasta eff_end_dt)
-        history_start_dt = start_dt if (not has_custom_slice or (initial_balance > 0.0 and not all_time)) else None
+        history_start_dt = (
+            eff_start_dt
+            if (eff_start_dt is not None and (not has_custom_slice or (initial_balance > 0.0 and not all_time)))
+            else None
+        )
         history_orders = [
             o
             for o in self.order_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
@@ -406,7 +415,13 @@ class FiscalReconciler:
         ]
         bcv_map: dict[date, float] = {}
         for m in all_hist_movs:
-            if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT" or not getattr(m, "timestamp", None):
+            m_type = str(getattr(m, "movement_type", "") or "").upper()
+            is_dep = m_type == "DEPOSIT"
+            is_tp_wdr = (
+                m_type == "WITHDRAWAL"
+                and extract_wallet_transfer_scope(cast(str | None, getattr(m, "note", None))) == "THIRD_PARTY_PAYMENT"
+            )
+            if not (is_dep or is_tp_wdr) or not getattr(m, "timestamp", None):
                 continue
             try:
                 vet_d = hist_svc_wd.to_venezuela_time(cast(datetime, m.timestamp)).date()
@@ -428,6 +443,7 @@ class FiscalReconciler:
             history_orders,
             wallet_movements=all_hist_movs or None,
             bcv_rate_by_date=bcv_map or None,
+            asset=asset,
         )
         trade_results = (
             [r for r in all_trade_results if r.order_number in scoped_order_numbers]
@@ -618,6 +634,7 @@ class FiscalReconciler:
             informative_cost_fees_ves=round(informative_cost_fees_ves, 2),
             deposit_cost_ves=round(calculator.deposit_cost_total_ves, 2),
             withdrawal_cost_ves=round(calculator.withdrawal_cost_total_ves, 2),
+            igtf_unvalued_count=biweekly.igtf_unvalued_count,
         )
 
     def save_snapshot(self, result: FiscalReconciliationResult) -> FiscalPeriodSnapshot:

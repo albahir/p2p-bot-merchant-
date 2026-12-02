@@ -149,6 +149,7 @@ def test_google_login_callback_existing_and_new_user(client, test_db):
         role="TRADER",
         email="jkjkjkjkjk@gmail.com",
         is_active=True,
+        email_verified=True,
     )
 
     state = create_state(0, TEST_SECRET)
@@ -179,3 +180,76 @@ def test_google_login_callback_existing_and_new_user(client, test_db):
     assert data_new["user"]["email"] == "nuevo.usuario@gmail.com"
     assert data_new["user"]["role"] == "INVITADO"
     assert data_new["access_token"]
+
+
+def test_google_login_rejects_unverified_and_sub_mismatch_and_requires_pw_proof(client, test_db):
+    repo = UserRepository(test_db)
+    unverified = repo.create_user(
+        username="trader_noverif",
+        password_hash=AuthService.hash_password("ClaveSegura123!"),
+        role="TRADER",
+        email="noverif@gmail.com",
+        is_active=True,
+        email_verified=False,
+    )
+    assert unverified.email_verified is False
+
+    state_u = create_state(0, TEST_SECRET)
+    with patch(
+        "src.api.routes.auth.exchange_login_code",
+        return_value={"email": "noverif@gmail.com", "name": "No Verif", "email_verified": True, "sub": "sub-u"},
+    ):
+        resp_u = client.post(
+            "/api/auth/google",
+            json={"code": "code-u", "state": state_u, "redirect_uri": "http://localhost:3000/login"},
+        )
+    assert resp_u.status_code == 409
+
+    verified = repo.create_user(
+        username="trader_sub_bound",
+        password_hash=AuthService.hash_password("ClaveSegura123!"),
+        role="TRADER",
+        email="bound@gmail.com",
+        telegram_id="555000111",
+        is_active=True,
+        email_verified=True,
+    )
+    state_b1 = create_state(0, TEST_SECRET)
+    with patch(
+        "src.api.routes.auth.exchange_login_code",
+        return_value={"email": "bound@gmail.com", "name": "Bound", "email_verified": True, "sub": "sub-111"},
+    ):
+        resp_b1 = client.post(
+            "/api/auth/google",
+            json={"code": "code-b1", "state": state_b1, "redirect_uri": "http://localhost:3000/login"},
+        )
+    assert resp_b1.status_code == 200
+    token = resp_b1.json()["access_token"]
+    assert verified.id == resp_b1.json()["user"]["id"]
+
+    state_b2 = create_state(0, TEST_SECRET)
+    with patch(
+        "src.api.routes.auth.exchange_login_code",
+        return_value={"email": "bound@gmail.com", "name": "Bound", "email_verified": True, "sub": "sub-222"},
+    ):
+        resp_b2 = client.post(
+            "/api/auth/google",
+            json={"code": "code-b2", "state": state_b2, "redirect_uri": "http://localhost:3000/login"},
+        )
+    assert resp_b2.status_code == 409
+
+    # Actualizar contraseña fuera de onboarding inicial requiere current_password u OTP
+    headers = {"Authorization": f"Bearer {token}"}
+    resp_pw_fail = client.post(
+        "/api/auth/recovery-profile",
+        headers=headers,
+        json={"password": "NuevaClaveSegura456!"},
+    )
+    assert resp_pw_fail.status_code == 400
+
+    resp_pw_ok = client.post(
+        "/api/auth/recovery-profile",
+        headers=headers,
+        json={"current_password": "ClaveSegura123!", "password": "NuevaClaveSegura456!"},
+    )
+    assert resp_pw_ok.status_code == 200

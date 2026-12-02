@@ -3,6 +3,7 @@ Opera en modo seguro con autenticación RBAC y aislamiento estricto de roles.
 """
 
 import logging
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, cast
 
 import httpx
@@ -84,40 +85,43 @@ def render_overview_tab() -> None:
             st.info("No hay órdenes registradas en el sistema. Ejecuta una sincronización o simulación desde el Panel de Tareas.")
         else:
             if completed_orders:
-                total_vol = sum(o.fiat_amount for o in completed_orders)
+                def _dec(v: Any) -> Decimal:
+                    return Decimal(str(float(v or 0.0)))
+
+                def _d2(v: Decimal) -> float:
+                    return float(v.quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+
+                total_vol = _d2(sum((_dec(o.fiat_amount) for o in completed_orders), Decimal(0)))
                 fifo_engine = FIFOCostMethod()
                 results = fifo_engine.process_orders(completed_orders)
-                profit_ves = sum(r.net_profit_fiat for r in results)
-                profit_usd = sum(r.net_profit_usd for r in results)
+                profit_ves = _d2(sum((_dec(r.net_profit_fiat) for r in results), Decimal(0)))
+                profit_usd = _d2(sum((_dec(r.net_profit_usd) for r in results), Decimal(0)))
 
                 vouchers = db.query(BankVoucher).all()
                 tot_v = len(vouchers)
                 mat_v = sum(1 for v in vouchers if v.verification_status == "MATCHED")
                 ratio_str = f"{mat_v}/{tot_v}" if tot_v > 0 else "0/0"
 
-                sell_orders = [o for o in completed_orders if str(getattr(o, "trade_type", "")).upper() == "SELL" and float(o.crypto_amount or 0.0) > 0]
-                avg_sell_rate = (
-                    sum(float(o.fiat_amount or 0.0) for o in sell_orders)
-                    / sum(float(o.crypto_amount or 0.0) for o in sell_orders)
-                    if sell_orders
-                    else 0.0
+                sell_orders = [o for o in completed_orders if str(getattr(o, "trade_type", "")).upper() == "SELL" and _dec(o.crypto_amount) > Decimal(0)]
+                sell_fiat_dec = sum((_dec(o.fiat_amount) for o in sell_orders), Decimal(0))
+                sell_crypto_dec = sum((_dec(o.crypto_amount) for o in sell_orders), Decimal(0))
+                avg_sell_rate_dec = (sell_fiat_dec / sell_crypto_dec) if sell_crypto_dec > Decimal(0) else Decimal(0)
+                sell_bcv_num_dec = sum(
+                    (_dec(o.bcv_rate) * _dec(o.crypto_amount) for o in sell_orders if _dec(o.bcv_rate) > Decimal(0)),
+                    Decimal(0),
                 )
-                sell_bcv_num = sum(
-                    float(o.bcv_rate or 0.0) * float(o.crypto_amount or 0.0)
-                    for o in sell_orders
-                    if float(o.bcv_rate or 0.0) > 0.0
+                sell_bcv_den_dec = sum(
+                    (_dec(o.crypto_amount) for o in sell_orders if _dec(o.bcv_rate) > Decimal(0)),
+                    Decimal(0),
                 )
-                sell_bcv_den = sum(
-                    float(o.crypto_amount or 0.0)
-                    for o in sell_orders
-                    if float(o.bcv_rate or 0.0) > 0.0
-                )
-                ref_bcv_dash = (sell_bcv_num / sell_bcv_den) if sell_bcv_den > 0.0 else 0.0
-                bcv_spread_str = (
-                    f"{((avg_sell_rate - ref_bcv_dash) / ref_bcv_dash) * 100:+.1f}%"
-                    if ref_bcv_dash > 0.0 and avg_sell_rate > 0.0
-                    else "N/D"
-                )
+                ref_bcv_dash_dec = (sell_bcv_num_dec / sell_bcv_den_dec) if sell_bcv_den_dec > Decimal(0) else Decimal(0)
+                if ref_bcv_dash_dec > Decimal(0) and avg_sell_rate_dec > Decimal(0):
+                    spread_dec = (((avg_sell_rate_dec - ref_bcv_dash_dec) / ref_bcv_dash_dec) * Decimal(100)).quantize(
+                        Decimal("0.1"), rounding=ROUND_HALF_EVEN
+                    )
+                    bcv_spread_str = f"{spread_dec:+.1f}%"
+                else:
+                    bcv_spread_str = "N/D"
 
                 render_fintech_kpis(
                     orders_count=len(completed_orders),

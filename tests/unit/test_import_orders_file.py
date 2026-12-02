@@ -67,3 +67,105 @@ def test_import_orders_from_excel_file():
     orders = repo.list_completed()
     assert len(orders) == 2
     assert orders[0].order_number == "BINANCE-EXCEL-001"
+
+
+def test_import_orders_file_preserves_fees_on_invalid_or_omitted_cells_and_taker_header():
+    from datetime import UTC, datetime
+
+    from src.data.models import Order
+
+    db = setup_in_memory_db()
+    syncer = BinanceHistorySyncer()
+
+    existing_invalid = Order(
+        order_number="ORD-KEEP-INV",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=100000.0,
+        crypto_amount=100.0,
+        unit_price=1000.0,
+        fee_crypto=0.25,
+        fee_fiat=250.0,
+        bcv_rate=900.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 11, 5, 14, 0, tzinfo=UTC),
+    )
+    existing_omitted = Order(
+        order_number="ORD-KEEP-OMIT",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=50000.0,
+        crypto_amount=50.0,
+        unit_price=1000.0,
+        fee_crypto=0.33,
+        fee_fiat=330.0,
+        bcv_rate=900.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 11, 5, 15, 0, tzinfo=UTC),
+    )
+    db.add_all([existing_invalid, existing_omitted])
+    db.commit()
+
+    df = pd.DataFrame([
+        {
+            "Order Number": "ORD-KEEP-INV",
+            "Order Type": "SELL",
+            "Asset": "USDT",
+            "Fiat": "VES",
+            "Total Price": 100000.0,
+            "Quantity": 100.0,
+            "Unit Price": 1000.0,
+            "Order Status": "Completed",
+            "AdvertisementRole": "MAKER",
+            "Maker Fee": "abc_invalido",
+            "Taker Fee": "",
+            "Created Time": "2026-11-05 14:00:00",
+        },
+        {
+            "Order Number": "ORD-KEEP-OMIT",
+            "Order Type": "SELL",
+            "Asset": "USDT",
+            "Fiat": "VES",
+            "Total Price": 50000.0,
+            "Quantity": 50.0,
+            "Unit Price": 1000.0,
+            "Order Status": "Completed",
+            "AdvertisementRole": "TAKER",
+            "Maker Fee": "0.00",
+            "Taker Fee": "",
+            "Created Time": "2026-11-05 15:00:00",
+        },
+        {
+            "Order Number": "ORD-TAKER-HDR",
+            "Order Type": "SELL",
+            "Asset": "USDT",
+            "Fiat": "VES",
+            "Total Price": 80000.0,
+            "Quantity": 80.0,
+            "Unit Price": 1000.0,
+            "Order Status": "Completed",
+            "AdvertisementRole": "TAKER",
+            "Maker Fee": 0.50,
+            "Taker Fee": 0.125,
+            "Created Time": "2026-11-05 16:00:00",
+        },
+    ])
+
+    csv_bytes = df.to_csv(index=False).encode("utf-8")
+    res = syncer.import_orders_file(file_bytes=csv_bytes, filename="orders.csv", db=db)
+
+    assert res.success is True
+    assert any("ORD-KEEP-INV" in w for w in res.warnings)
+
+    keep_inv = db.query(Order).filter(Order.order_number == "ORD-KEEP-INV").one()
+    keep_omit = db.query(Order).filter(Order.order_number == "ORD-KEEP-OMIT").one()
+    new_taker = db.query(Order).filter(Order.order_number == "ORD-TAKER-HDR").one()
+
+    assert keep_inv.fee_crypto == 0.25
+    assert keep_inv.fee_fiat == 250.0
+    assert keep_omit.fee_crypto == 0.33
+    assert keep_omit.fee_fiat == 330.0
+    assert new_taker.fee_crypto == 0.125
+    assert new_taker.fee_fiat == 125.0

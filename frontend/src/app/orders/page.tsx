@@ -256,7 +256,7 @@ export default function OrdersPage() {
           text: err.message || "Error consultando historial de órdenes P2P.",
         });
       } finally {
-        if (!opts?.silent && requestId === latestLoadRef.current) setLoading(false);
+        if (requestId === latestLoadRef.current) setLoading(false);
       }
     },
     [

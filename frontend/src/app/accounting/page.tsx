@@ -183,16 +183,33 @@ export default function AccountingPage() {
     0
   );
 
+  const periodPrefix = `${year}-${String(month).padStart(2, "0")}`;
+  const periodLastDay = new Date(year, month, 0).getDate();
+  const minCutoffDate = `${periodPrefix}-01`;
+  const maxCutoffDate = `${periodPrefix}-${String(periodLastDay).padStart(2, "0")}`;
+  const effectiveCutoffDisplay =
+    cutoffStartDate && cutoffStartDate.startsWith(periodPrefix)
+      ? cutoffStartDate
+      : minCutoffDate;
+  const currentJournalScopeKey = `${periodPrefix}|${effectiveCutoffDisplay}`;
+
   const [liveBalance, setLiveBalance] = useState<LiveBalanceState | null>(initialBalance);
-  const [journalEntries, setJournalEntries] = useState<JournalEntryItem[]>(initialJournal || []);
-  const [journalStatus, setJournalStatus] = useState<"unknown" | "verified" | "error">(
-    initialJournal ? "verified" : "unknown"
+  const [rawJournalEntries, setRawJournalEntries] = useState<JournalEntryItem[]>(
+    initialJournal || []
   );
+  const [journalStatus, setJournalStatus] = useState<"unknown" | "verified" | "error">(
+    "unknown"
+  );
+  const [journalScopeKey, setJournalScopeKey] = useState<string | null>(null);
   const [ledgerSummaries, setLedgerSummaries] = useState<LedgerSummaryItem[]>([]);
   const [fiscalSummary, setFiscalSummary] = useState<FiscalSummary | null>(null);
   const [costMethod, setCostMethod] = useState<"FIFO" | "AVG">("FIFO");
   const [showAlertsDetail, setShowAlertsDetail] = useState<boolean>(false);
-  const hasSealedJournal = journalStatus !== "verified" || journalEntries.length > 0;
+  const isJournalVerifiedForSelection =
+    journalStatus === "verified" && journalScopeKey === currentJournalScopeKey;
+  const journalEntries =
+    journalScopeKey === currentJournalScopeKey ? rawJournalEntries : [];
+  const hasSealedJournal = !isJournalVerifiedForSelection || journalEntries.length > 0;
   const loadAccountingDataRef = useRef<(cutoffOverride?: string) => Promise<void>>(async () => {});
 
   useEffect(() => {
@@ -601,16 +618,19 @@ export default function AccountingPage() {
         // Descartar respuestas antiguas fuera de orden (evita que un dígito previo sobrescriba la tarjeta)
         if (seq !== reqSeqRef.current) return;
 
+        const targetScopeKey = `${periodStr}|${startDate}`;
         if (liveRes) setLiveBalance(liveRes);
         if (journalFetchError || journalRes === null) {
           setJournalStatus("error");
+          setJournalScopeKey(null);
           setFeedback({
             type: "error",
             text: "No se pudo verificar el Libro Diario; el método PEPS y las exportaciones permanecen bloqueados por seguridad.",
           });
         } else {
-          setJournalEntries(journalRes || []);
+          setRawJournalEntries(journalRes || []);
           setJournalStatus("verified");
+          setJournalScopeKey(targetScopeKey);
         }
         setLedgerSummaries(ledgerRes || []);
         if (fiscalRes) setFiscalSummary(fiscalRes);
@@ -619,6 +639,7 @@ export default function AccountingPage() {
       } catch (err: any) {
         if (seq !== reqSeqRef.current) return;
         setJournalStatus("error");
+        setJournalScopeKey(null);
         setFeedback({
           type: "error",
           text: err.message || "Error al consultar el motor contable SENIAT.",
@@ -885,24 +906,13 @@ export default function AccountingPage() {
   const discreetAlerts: string[] = [
     ...(fiscalSummary?.inventory_warnings || []),
     ...(fiscalSummary?.ledger_drift_warning ? [fiscalSummary.ledger_drift_warning] : []),
-    ...(fiscalSummary?.spe_advance_exceeds_margin && fiscalSummary?.spe_regime_warning
-      ? [fiscalSummary.spe_regime_warning]
-      : []),
+    ...(fiscalSummary?.spe_regime_warning ? [fiscalSummary.spe_regime_warning] : []),
     ...(speInteriorPct >= 75
       ? [
           `Ingreso real en ${speInteriorPct.toFixed(1)}% del límite mensual SPE Interior (SNAT/2026/00099). Recuerda distinguir el capital rotado en bancos.`,
         ]
       : []),
   ];
-
-  const periodPrefix = `${year}-${String(month).padStart(2, "0")}`;
-  const periodLastDay = new Date(year, month, 0).getDate();
-  const minCutoffDate = `${periodPrefix}-01`;
-  const maxCutoffDate = `${periodPrefix}-${String(periodLastDay).padStart(2, "0")}`;
-  const effectiveCutoffDisplay =
-    cutoffStartDate && cutoffStartDate.startsWith(periodPrefix)
-      ? cutoffStartDate
-      : minCutoffDate;
 
   // Subcajas dinámicas por cada banco del usuario + bancos con movimientos no asignados todavía
   const bankBoxes: BankBreakdownItem[] = [
@@ -965,7 +975,10 @@ export default function AccountingPage() {
               onChange={(e) => setYear(Number(e.target.value))}
               className="bg-transparent text-primary font-bold focus:outline-hidden"
             >
-              {[2025, 2026, 2027].map((y) => (
+              {Array.from(
+                { length: Math.min(2100, Math.max(2028, now.getFullYear() + 2, year)) - 2020 + 1 },
+                (_, idx) => 2020 + idx
+              ).map((y) => (
                 <option key={y} value={y} className="bg-[#141920]">
                   {y}
                 </option>
@@ -976,9 +989,9 @@ export default function AccountingPage() {
           <div className="grid grid-cols-2 sm:flex items-center gap-2 w-full sm:w-auto">
             <button
               type="button"
-              disabled={journalStatus !== "verified"}
+              disabled={!isJournalVerifiedForSelection}
               title={
-                journalStatus !== "verified"
+                !isJournalVerifiedForSelection
                   ? "Esperando verificación del Libro Diario antes de exportar."
                   : undefined
               }
@@ -1000,9 +1013,9 @@ export default function AccountingPage() {
 
             <button
               type="button"
-              disabled={journalStatus !== "verified"}
+              disabled={!isJournalVerifiedForSelection}
               title={
-                journalStatus !== "verified"
+                !isJournalVerifiedForSelection
                   ? "Esperando verificación del Libro Diario antes de exportar."
                   : undefined
               }
@@ -1026,8 +1039,15 @@ export default function AccountingPage() {
 
             <button
               type="button"
-              disabled={syncingSheets}
+              disabled={syncingSheets || !isJournalVerifiedForSelection}
               onClick={async () => {
+                if (!isJournalVerifiedForSelection) {
+                  setFeedback({
+                    type: "error",
+                    text: "Esperando verificación del Libro Diario para el período seleccionado antes de sincronizar con Google Sheets.",
+                  });
+                  return;
+                }
                 setSyncingSheets(true);
                 try {
                   const res = await syncSheetsNow({
@@ -1048,8 +1068,12 @@ export default function AccountingPage() {
                   setSyncingSheets(false);
                 }
               }}
-              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-tertiary/60 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
-              title="Sincronizar este período contable con formato Venezuela (es_VE) a tu hoja vinculada"
+              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-tertiary/60 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+              title={
+                !isJournalVerifiedForSelection
+                  ? "Esperando verificación del Libro Diario antes de sincronizar con Google Sheets."
+                  : "Sincronizar este período contable con formato Venezuela (es_VE) a tu hoja vinculada"
+              }
             >
               <span className={`material-symbols-outlined text-[15px] text-emerald-400 ${syncingSheets ? "animate-spin" : ""}`}>
                 cloud_upload
@@ -2119,15 +2143,27 @@ export default function AccountingPage() {
                       <span className="ml-1.5 text-amber-300">(Supera margen neto)</span>
                     ) : null}
                   </span>
-                  <span className="text-amber-300/90">
-                    IGTF 3% Terceros:{" "}
-                    <strong>
-                      Bs. {(fiscalSummary.igtf_3pct_estimated_ves ?? 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                    </strong>{" "}
-                    ({(fiscalSummary.igtf_taxable_usdt ?? 0).toFixed(2)} USDT)
-                  </span>
+                  {(() => {
+                    const missingRates =
+                      (fiscalSummary.igtf_unvalued_count ?? 0) > 0 ||
+                      /IGTF 3%:.*carecen de tasa BCV/i.test(fiscalSummary.spe_regime_warning || "");
+                    return (
+                      <span className="text-amber-300/90">
+                        IGTF 3% Terceros:{" "}
+                        <strong>
+                          {missingRates
+                            ? "— (tasa BCV faltante)"
+                            : `Bs. ${(fiscalSummary.igtf_3pct_estimated_ves ?? 0).toLocaleString("es-VE", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}`}
+                        </strong>{" "}
+                        ({(fiscalSummary.igtf_taxable_usdt ?? 0).toFixed(2)} USDT)
+                      </span>
+                    );
+                  })()}
                 </div>
-                {fiscalSummary.spe_advance_exceeds_margin && fiscalSummary.spe_regime_warning ? (
+                {fiscalSummary.spe_regime_warning ? (
                   <div className="col-span-2 sm:col-span-5 text-[10px] text-amber-300/90 bg-amber-500/10 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
                     {fiscalSummary.spe_regime_warning}
                   </div>
@@ -2551,6 +2587,7 @@ export default function AccountingPage() {
                     id="wm-unit-cost"
                     value={wmUnitCostVes}
                     onChange={setWmUnitCostVes}
+                    maxDecimals={8}
                     ariaLabel="Costo unitario real en Bs. por USDT"
                     className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white text-right tabular-nums"
                   />

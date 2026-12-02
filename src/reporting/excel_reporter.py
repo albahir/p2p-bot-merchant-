@@ -23,7 +23,7 @@ from src.reporting.islr_calculator import (
     evaluate_seniat_thresholds,
     is_third_party_counterparty_mismatch,
 )
-from src.reporting.tax_engine import TradeResult, compute_kardex_wallet_and_inventory_costs
+from src.reporting.tax_engine import TaxLot, TradeResult, compute_kardex_wallet_and_inventory_costs
 
 if TYPE_CHECKING:
     from src.reporting.fiscal_reconciler import FiscalReconciliationResult
@@ -327,6 +327,7 @@ class ExcelReporter:
         cost_method: str = "FIFO",
         tcmv_rate: float | None = None,
         bcv_rate_by_date: dict[date, float] | None = None,
+        prior_lots: list[TaxLot] | None = None,
     ) -> str:
         """Crea el informe contable venezolano de 8 pestañas conformes con LISLR / BA VEN-NIF N° 12 / SENIAT:
         1. 'Resumen Ejecutivo SENIAT': Papel de trabajo con casillas DPN-99025 / DPJ-99026 y semáforo SPE.
@@ -492,6 +493,13 @@ class ExcelReporter:
         init_usdt_cost_dec = Decimal(str(float(initial_usdt_cost_ves or 0.0))).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_EVEN
         )
+        if init_usdt_dec <= Decimal(0) and prior_lots:
+            init_usdt_dec = sum(
+                (Decimal(str(float(lot.crypto_amount or 0.0))) for lot in prior_lots), Decimal(0)
+            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+            init_usdt_cost_dec = sum(
+                (Decimal(str(float(lot.total_cost_fiat or 0.0))) for lot in prior_lots), Decimal(0)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
         if init_usdt_cost_dec <= Decimal("0.00") and init_usdt_dec > Decimal(0) and ref_bcv > 0.0:
             init_usdt_cost_dec = (init_usdt_dec * Decimal(str(ref_bcv))).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_EVEN
@@ -502,8 +510,8 @@ class ExcelReporter:
         p2p_crypto_fees = _d4_val(p2p_crypto_fees_dec)
         sell_crypto_fees_ves = _d2_val(sell_crypto_fees_ves_dec)
         ventas_usdt = _d4_val(ventas_usdt_dec)
-        init_usdt_val = float(init_usdt_dec)
-        init_usdt_cost = float(init_usdt_cost_dec)
+        init_usdt_val = _d4_val(init_usdt_dec)
+        init_usdt_cost = _d2_val(init_usdt_cost_dec)
 
         wm_usdt = [
             m
@@ -525,7 +533,7 @@ class ExcelReporter:
         )
         otros_ingresos_usdt = _d4_val(otros_ing_usdt_dec)
         otros_egresos_usdt = _d4_val(otros_egr_usdt_dec)
-        if usdt_orders or wm_usdt:
+        if usdt_orders or wm_usdt or prior_lots:
             otros_ingresos_ves, otros_egresos_ves, inventario_final_ves = compute_kardex_wallet_and_inventory_costs(
                 orders=usdt_orders,
                 wallet_movements=wm_usdt,
@@ -534,6 +542,7 @@ class ExcelReporter:
                 bcv_rate=ref_bcv,
                 cost_method=cost_method,
                 bcv_rate_by_date=bcv_rate_by_date,
+                prior_lots=prior_lots,
             )
             if not usdt_orders and results:
                 adj_inv = (
@@ -548,9 +557,10 @@ class ExcelReporter:
             adj_inv = init_usdt_cost_dec - Decimal(str(costo_ventas_peps)) - Decimal(str(sell_crypto_fees_ves))
             inventario_final_ves = _d2_val(max(Decimal("0.00"), adj_inv))
 
-        inventario_final_usdt = _d4_val(
+        inv_final_usdt_dec = (
             init_usdt_dec + compras_usdt_dec + otros_ing_usdt_dec - ventas_usdt_dec - otros_egr_usdt_dec - p2p_crypto_fees_dec
         )
+        inventario_final_usdt = _d4_val(inv_final_usdt_dec)
 
         kardex_rows: list[dict[str, object]] = [
             {"Concepto": "Saldo Inicial USDT", "Cantidad (USDT)": init_usdt_val, "Valor Referencial (VES)": init_usdt_cost},
@@ -587,20 +597,23 @@ class ExcelReporter:
             {"Concepto": "(=) Inventario Final USDT", "Cantidad (USDT)": inventario_final_usdt, "Valor Referencial (VES)": inventario_final_ves}
         )
         if actual_final_usdt is not None:
-            real_usdt = round(float(actual_final_usdt), 4)
-            diff_usdt = round(real_usdt - inventario_final_usdt, 4)
+            real_usdt_dec = Decimal(str(float(actual_final_usdt))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+            diff_usdt_dec = (real_usdt_dec - inv_final_usdt_dec).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+            real_usdt = _d4_val(real_usdt_dec)
+            diff_usdt = _d4_val(diff_usdt_dec)
+            ref_bcv_dec = Decimal(str(ref_bcv))
             kardex_rows.append(
                 {
                     "Concepto": "Saldo Final Real (Arqueo Binance USDT)",
                     "Cantidad (USDT)": real_usdt,
-                    "Valor Referencial (VES)": round(real_usdt * ref_bcv, 2) if ref_bcv > 0 else 0.0,
+                    "Valor Referencial (VES)": _d2_val(real_usdt_dec * ref_bcv_dec) if ref_bcv > 0 else 0.0,
                 }
             )
             kardex_rows.append(
                 {
                     "Concepto": "Diferencia de Arqueo (Real - Teórico)",
                     "Cantidad (USDT)": diff_usdt,
-                    "Valor Referencial (VES)": round(diff_usdt * ref_bcv, 2) if ref_bcv > 0 else 0.0,
+                    "Valor Referencial (VES)": _d2_val(diff_usdt_dec * ref_bcv_dec) if ref_bcv > 0 else 0.0,
                 }
             )
         df_kardex = pd.DataFrame(kardex_rows)
@@ -737,8 +750,10 @@ class ExcelReporter:
             final_inventory_ves=inventario_final_ves,
             exchange_fees_ves=comisiones_binance,
             bank_fees_ves=comisiones_banco,
-            net_wallet_transfers_ves=round(otros_ingresos_ves - otros_egresos_ves, 2),
             sell_crypto_fees_ves=sell_crypto_fees_ves,
+            net_wallet_transfers_ves=_d2_val(
+                Decimal(str(otros_ingresos_ves)) - Decimal(str(otros_egresos_ves))
+            ),
         )
         bank_rotated_ves = round(
             sum(float(e.debit) + float(e.credit) for e in journal_entries if str(e.account_code) == "1.1.01"),

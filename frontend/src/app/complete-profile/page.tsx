@@ -102,12 +102,17 @@ export default function CompleteProfilePage() {
     );
   }
 
+  const latestEmailRef = React.useRef("");
   const normalizedEmail = email.trim().toLowerCase();
-  const isCurrentEmailAlreadyVerified = Boolean(
+  latestEmailRef.current = normalizedEmail;
+  const isGoogleOnboardingEligible = Boolean(
     user?.email_verified &&
       user?.email &&
-      normalizedEmail === String(user.email).trim().toLowerCase()
+      normalizedEmail === String(user.email).trim().toLowerCase() &&
+      !user?.has_recovery_key &&
+      !user?.has_security_question
   );
+  const isCurrentEmailAlreadyVerified = isGoogleOnboardingEligible;
   const needsEmailOtp = !isCurrentEmailAlreadyVerified && !emailVerificationToken;
 
   async function handleSendEmailOtp() {
@@ -117,12 +122,15 @@ export default function CompleteProfilePage() {
       setError("Ingresa un correo electrónico válido antes de solicitar el código.");
       return;
     }
+    const targetEmail = normalizedEmail;
     setEmailOtpSending(true);
     try {
-      const res = await sendEmailVerificationCode(normalizedEmail);
+      const res = await sendEmailVerificationCode(targetEmail);
+      if (latestEmailRef.current !== targetEmail) return;
       setEmailOtpSent(true);
       setEmailOtpInfo(res.message || "Código OTP de 6 dígitos enviado a tu correo.");
     } catch (err: any) {
+      if (latestEmailRef.current !== targetEmail) return;
       setError(err.message || "No se pudo enviar el código OTP al correo.");
     } finally {
       setEmailOtpSending(false);
@@ -137,13 +145,18 @@ export default function CompleteProfilePage() {
       setError("Ingresa el código numérico de 6 dígitos enviado a tu correo.");
       return;
     }
+    const targetEmail = normalizedEmail;
     setEmailOtpVerifying(true);
     try {
-      const res = await verifyEmailCode(normalizedEmail, code);
+      const res = await verifyEmailCode(targetEmail, code);
+      if (latestEmailRef.current !== targetEmail) {
+        return;
+      }
       setEmailVerificationToken(res.verification_token);
       setEmailOtpSent(false);
       setEmailOtpInfo(res.message || "Correo verificado correctamente.");
     } catch (err: any) {
+      if (latestEmailRef.current !== targetEmail) return;
       setError(err.message || "El código OTP ingresado es incorrecto o expiró.");
     } finally {
       setEmailOtpVerifying(false);
@@ -329,7 +342,7 @@ export default function CompleteProfilePage() {
                     id="cp-email"
                     type="email"
                     required
-                    disabled={Boolean(user?.email_verified && user?.email)}
+                    disabled={Boolean(isGoogleOnboardingEligible || emailOtpSending || emailOtpVerifying)}
                     value={email}
                     onChange={(e) => {
                       setEmail(e.target.value);

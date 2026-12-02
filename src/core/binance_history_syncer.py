@@ -6,10 +6,13 @@ idempotente en la base de datos y generar reportes exportables en CSV.
 """
 
 import calendar
+import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any, cast
 
 import httpx
@@ -19,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from src.core.binance_client import BinanceAuthError, BinanceWeightExceededError
 from src.core.binance_schemas import BinanceOrderMatchItem
-from src.data.models import Order
+from src.data.models import FiscalPeriodSnapshot, Order, SystemState
 from src.security.file_guards import (
     MAX_ORDERS_UPLOAD_BYTES,
     assert_not_executable_payload,
@@ -90,12 +93,15 @@ class BinanceHistorySyncer:
         return "CANCEL" in up or "EXPIR" in up
 
     @staticmethod
-    def _parse_numeric_cell(val: Any, default: float = 0.0) -> float:
-        """Convierte celdas numéricas de CSV/Excel tolerando comas decimales, separadores de miles y símbolos."""
+    def _parse_optional_numeric_cell(val: Any) -> float | None:
+        """Parsea una celda numérica opcional; devuelve None si está vacía y lanza ValueError si es inválida."""
         if val is None or (isinstance(val, float) and pd.isna(val)):
-            return default
+            return None
         if isinstance(val, (int, float)):
-            return float(val)
+            num = float(val)
+            if not math.isfinite(num):
+                raise ValueError(f"Valor numérico no finito: {val!r}")
+            return num
         txt = (
             str(val)
             .strip()
@@ -107,7 +113,7 @@ class BinanceHistorySyncer:
             .strip()
         )
         if not txt or txt.lower() == "nan":
-            return default
+            return None
         if "," in txt and "." in txt:
             if txt.rfind(",") > txt.rfind("."):
                 txt = txt.replace(".", "").replace(",", ".")
@@ -115,8 +121,17 @@ class BinanceHistorySyncer:
                 txt = txt.replace(",", "")
         elif "," in txt:
             txt = txt.replace(",", ".")
+        num = float(txt)
+        if not math.isfinite(num):
+            raise ValueError(f"Valor numérico no finito: {val!r}")
+        return num
+
+    @classmethod
+    def _parse_numeric_cell(cls, val: Any, default: float = 0.0) -> float:
+        """Convierte celdas numéricas de CSV/Excel tolerando comas decimales, separadores de miles y símbolos."""
         try:
-            return float(txt)
+            parsed = cls._parse_optional_numeric_cell(val)
+            return default if parsed is None else parsed
         except ValueError:
             return default
 
@@ -383,6 +398,13 @@ class BinanceHistorySyncer:
         vol_fiat = 0.0
         succeeded_windows = 0
 
+        snap_q: Any = db.query(FiscalPeriodSnapshot.period)
+        if user_id is not None:
+            snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == user_id)
+        sealed_periods: set[str] = {str(r[0]) for r in snap_q.all() if r and r[0]}
+        sealed_skipped_periods: set[str] = set()
+        pending_key = f"pending_retro_adj:{user_id if user_id is not None else 0}"
+
         for w_start, w_end in windows:
             window_items: list[BinanceOrderMatchItem] = []
             try:
@@ -447,6 +469,7 @@ class BinanceHistorySyncer:
             ]
 
             try:
+                window_changed_periods: set[str] = set()
                 existing_map = self._load_existing_orders_map(db, window_nums, user_id)
                 for item in window_items:
                     raw_ts = getattr(item, "createTime", None) or getattr(item, "create_time", 0)
@@ -455,6 +478,8 @@ class BinanceHistorySyncer:
                         if raw_ts
                         else datetime.now(UTC)
                     )
+                    ord_vet_dt = bcv_hist.to_venezuela_time(item_dt)
+                    ord_period = f"{ord_vet_dt.year:04d}-{ord_vet_dt.month:02d}"
                     order_entity = self._map_item_to_order(item, bcv_rate=_rate_for_dt(item_dt))
                     if user_id is not None:
                         order_entity.user_id = user_id  # type: ignore[assignment]
@@ -464,6 +489,10 @@ class BinanceHistorySyncer:
                     is_completed = status_str == "COMPLETED"
                     existing = existing_map.get(o_num)
 
+                    if ord_period in sealed_periods:
+                        sealed_skipped_periods.add(ord_period)
+                        continue
+
                     # Si se pidieron solo completadas, omitir nuevas canceladas/pendientes
                     # pero sí actualizar si una orden previamente PENDING cambió de estado.
                     if only_completed and not is_completed:
@@ -472,6 +501,7 @@ class BinanceHistorySyncer:
                         if existing is not None and str(existing.order_status).upper() != status_str:
                             existing.order_status = status_str  # type: ignore[assignment]
                             updated_count += 1
+                            window_changed_periods.add(ord_period)
                         continue
 
                     orders.append(order_entity)
@@ -497,7 +527,21 @@ class BinanceHistorySyncer:
                         if float(existing.bcv_rate or 0.0) <= 0.0 and float(order_entity.bcv_rate or 0.0) > 0.0:
                             existing.bcv_rate = order_entity.bcv_rate  # type: ignore[assignment]
                             changed = True
-                        if (
+
+                        fields_set = getattr(item, "model_fields_set", None)
+                        raw_role_v = str(
+                            getattr(getattr(item, "advertisementRole", None), "value", getattr(item, "advertisementRole", None)) or ""
+                        ).strip().upper()
+                        if fields_set is None:
+                            api_fee_present = True
+                        elif raw_role_v == "MAKER":
+                            api_fee_present = "commission" in fields_set
+                        elif raw_role_v == "TAKER":
+                            api_fee_present = "takerCommission" in fields_set
+                        else:
+                            api_fee_present = ("commission" in fields_set) or ("takerCommission" in fields_set)
+
+                        if api_fee_present and (
                             abs(float(existing.fee_crypto or 0.0) - float(order_entity.fee_crypto or 0.0)) > 1e-8
                             or abs(float(existing.fee_fiat or 0.0) - float(order_entity.fee_fiat or 0.0)) > 0.01
                         ):
@@ -506,12 +550,28 @@ class BinanceHistorySyncer:
                             changed = True
                         if changed:
                             updated_count += 1
+                            window_changed_periods.add(ord_period)
                         else:
                             existing_count += 1
                     else:
                         db.add(order_entity)
                         existing_map[o_num] = order_entity
                         inserted_count += 1
+                        window_changed_periods.add(ord_period)
+
+                if window_changed_periods:
+                    p_row = db.query(SystemState).filter(SystemState.key == pending_key).first()
+                    existing_p: set[str] = set()
+                    if p_row and p_row.value:
+                        try:
+                            existing_p = {str(x) for x in json.loads(str(p_row.value)) if isinstance(x, str)}
+                        except (ValueError, TypeError):
+                            existing_p = set()
+                    merged_p = sorted(existing_p | window_changed_periods)
+                    if p_row is None:
+                        db.add(SystemState(key=pending_key, value=json.dumps(merged_p)))
+                    else:
+                        p_row.value = json.dumps(merged_p)  # type: ignore[assignment]
 
                 db.commit()
             except SQLAlchemyError as e:
@@ -521,6 +581,12 @@ class BinanceHistorySyncer:
                     success=False,
                     error_message=f"Error en base de datos: {e}",
                 )
+
+        if sealed_skipped_periods:
+            warnings.append(
+                "Se omitieron órdenes pertenecientes a período(s) contable(s) ya cerrado(s) y sellado(s): "
+                + ", ".join(sorted(sealed_skipped_periods))
+            )
 
         # Auto-conciliar comprobantes bancarios huérfanos con las órdenes completadas nuevas/actualizadas
         reconciled_vouchers = 0
@@ -635,9 +701,18 @@ class BinanceHistorySyncer:
 
             col_map = {str(c).strip().lower().replace("_", " "): c for c in df.columns}
 
-            def _get_val(row: Any, *keys: str) -> Any:
+            def _get_val(
+                row: Any,
+                *keys: str,
+                exclude_tokens: tuple[str, ...] = (),
+            ) -> Any:
+                for k in keys:
+                    if k in col_map:
+                        return row[col_map[k]]
                 for k in keys:
                     for c_clean, c_orig in col_map.items():
+                        if exclude_tokens and any(tok in c_clean for tok in exclude_tokens):
+                            continue
                         if k in c_clean:
                             return row[c_orig]
                 return None
@@ -649,9 +724,34 @@ class BinanceHistorySyncer:
             current_bcv_rate = self._resolve_bcv_rate(db)
             rate_cache: dict[str, float] = {}
 
-            parsed_entities: list[Order] = []
+            snap_q: Any = db.query(FiscalPeriodSnapshot.period)
+            if user_id is not None:
+                snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == user_id)
+            sealed_periods: set[str] = {str(r[0]) for r in snap_q.all() if r and r[0]}
+            sealed_skipped_periods: set[str] = set()
+            warnings: list[str] = []
+
+            def _parse_fee_cell(raw_val: Any, col_label: str, ord_lbl: str) -> tuple[bool, bool, float]:
+                try:
+                    parsed = self._parse_optional_numeric_cell(raw_val)
+                except ValueError:
+                    warnings.append(
+                        f"Fila CSV/Excel orden '{ord_lbl}': comisión {col_label} inválida "
+                        f"({raw_val!r}); se conserva comisión previa."
+                    )
+                    return False, False, 0.0
+                if parsed is None:
+                    return False, True, 0.0
+                if parsed < 0.0:
+                    warnings.append(
+                        f"Fila CSV/Excel orden '{ord_lbl}': comisión {col_label} negativa "
+                        f"({raw_val!r}); se conserva comisión previa."
+                    )
+                    return False, False, 0.0
+                return True, True, parsed
+
+            parsed_items: list[tuple[Order, bool, str]] = []
             parsed_nums: list[str] = []
-            fee_present_by_order: dict[str, bool] = {}
 
             for _, row in df.iterrows():
                 order_num = _get_val(
@@ -705,25 +805,53 @@ class BinanceHistorySyncer:
 
                 raw_maker_fee = _get_val(row, "maker fee", "tarifa de creador", "comisión maker", "comision maker")
                 raw_taker_fee = _get_val(row, "taker fee", "comisión de tomador", "comision de tomador", "comisión taker")
-                raw_generic_fee = _get_val(row, "comisión cripto", "comision cripto", "commission", "fee")
-                has_maker = raw_maker_fee is not None and not pd.isna(raw_maker_fee) and str(raw_maker_fee).strip() != ""
-                has_taker = raw_taker_fee is not None and not pd.isna(raw_taker_fee) and str(raw_taker_fee).strip() != ""
-                has_generic = raw_generic_fee is not None and not pd.isna(raw_generic_fee) and str(raw_generic_fee).strip() != ""
-                maker_fee = self._parse_numeric_cell(raw_maker_fee, 0.0)
-                taker_fee = self._parse_numeric_cell(raw_taker_fee, 0.0)
-                generic_fee = self._parse_numeric_cell(raw_generic_fee, 0.0)
+                raw_generic_fee = _get_val(
+                    row,
+                    "comisión cripto",
+                    "comision cripto",
+                    "commission",
+                    "fee",
+                    exclude_tokens=("maker", "taker", "creador", "tomador", "fiat"),
+                )
+
+                has_maker, valid_maker, maker_fee = _parse_fee_cell(raw_maker_fee, "maker", order_num)
+                has_taker, valid_taker, taker_fee = _parse_fee_cell(raw_taker_fee, "taker", order_num)
+                has_generic, valid_generic, generic_fee = _parse_fee_cell(raw_generic_fee, "genérica", order_num)
+
                 raw_role = _get_val(row, "advertisementrole", "rol", "role", "tu rol", "your role")
                 role_str = "" if (raw_role is None or pd.isna(raw_role)) else str(raw_role).strip().upper()
                 if "MAKER" in role_str or "CREADOR" in role_str:
-                    has_fee_data = has_maker or has_generic
-                    fee_crypto = round(maker_fee if (has_maker and (maker_fee > 0.0 or not has_generic)) else generic_fee, 8)
+                    fee_ok = valid_maker and (has_maker or valid_generic)
+                    has_fee_data = fee_ok and (has_maker or has_generic)
+                    selected_fee = (
+                        maker_fee
+                        if (has_maker and (maker_fee > 0.0 or not has_generic))
+                        else generic_fee
+                    )
                 elif "TAKER" in role_str or "TOMADOR" in role_str:
-                    has_fee_data = has_taker or (not has_maker and not has_generic)
-                    fee_crypto = round(max(0.0, taker_fee), 8)
+                    fee_ok = valid_taker and (has_taker or valid_generic)
+                    has_fee_data = fee_ok and (has_taker or has_generic)
+                    selected_fee = taker_fee if has_taker else generic_fee
                 else:
-                    has_fee_data = has_maker or has_taker or has_generic
-                    fee_crypto = round(maker_fee + taker_fee, 8) if (has_maker or has_taker) else round(generic_fee, 8)
-                fee_fiat = round(fee_crypto * unit_price, 2) if fee_crypto > 0.0 else 0.0
+                    fee_ok = valid_maker and valid_taker and valid_generic
+                    has_fee_data = fee_ok and (has_maker or has_taker or has_generic)
+                    selected_fee = (maker_fee + taker_fee) if (has_maker or has_taker) else generic_fee
+
+                fee_crypto = (
+                    float(Decimal(str(selected_fee)).quantize(Decimal("0.00000001"), rounding=ROUND_HALF_EVEN))
+                    if has_fee_data and selected_fee > 0.0
+                    else 0.0
+                )
+                fee_fiat = (
+                    float(
+                        (Decimal(str(fee_crypto)) * Decimal(str(unit_price))).quantize(
+                            Decimal("0.01"),
+                            rounding=ROUND_HALF_EVEN,
+                        )
+                    )
+                    if fee_crypto > 0.0 and unit_price > 0.0
+                    else 0.0
+                )
 
                 raw_cp = _get_val(row, "counterparty", "contraparte", "counterpart", "usuario")
                 counterparty = "" if (raw_cp is None or pd.isna(raw_cp)) else str(raw_cp).strip()[:100]
@@ -744,6 +872,7 @@ class BinanceHistorySyncer:
                     created_dt = datetime.now(UTC)
 
                 vet_day = bcv_hist.to_venezuela_time(created_dt).date()
+                ord_period = f"{vet_day.year:04d}-{vet_day.month:02d}"
                 day_key = vet_day.isoformat()
                 if day_key not in rate_cache:
                     resolved_r = bcv_hist.get_rate_for_date(vet_day)
@@ -766,12 +895,15 @@ class BinanceHistorySyncer:
                     payment_method=payment_method,
                     created_at=created_dt,
                 )
-                parsed_entities.append(order_entity)
+                parsed_items.append((order_entity, has_fee_data, ord_period))
                 parsed_nums.append(order_num)
-                fee_present_by_order[order_num] = has_fee_data
 
             existing_map = self._load_existing_orders_map(db, parsed_nums, user_id)
-            for order_entity in parsed_entities:
+            for order_entity, has_fee_data, ord_period in parsed_items:
+                if ord_period in sealed_periods:
+                    sealed_skipped_periods.add(ord_period)
+                    continue
+
                 o_num = str(order_entity.order_number)
                 status_str = str(order_entity.order_status).upper()
                 orders.append(order_entity)
@@ -797,7 +929,7 @@ class BinanceHistorySyncer:
                     if float(existing.bcv_rate or 0.0) <= 0.0 and float(order_entity.bcv_rate or 0.0) > 0.0:
                         existing.bcv_rate = order_entity.bcv_rate  # type: ignore[assignment]
                         changed = True
-                    if fee_present_by_order.get(o_num, True) and (
+                    if has_fee_data and (
                         abs(float(existing.fee_crypto or 0.0) - float(order_entity.fee_crypto or 0.0)) > 1e-8
                         or abs(float(existing.fee_fiat or 0.0) - float(order_entity.fee_fiat or 0.0)) > 0.01
                     ):
@@ -814,6 +946,12 @@ class BinanceHistorySyncer:
                     inserted_count += 1
 
             db.commit()
+
+            if sealed_skipped_periods:
+                warnings.append(
+                    "Se omitieron órdenes pertenecientes a período(s) contable(s) ya cerrado(s) y sellado(s): "
+                    + ", ".join(sorted(sealed_skipped_periods))
+                )
 
             # Auto-conciliar huérfanos con estas nuevas órdenes
             reconciled_vouchers = 0
@@ -842,6 +980,7 @@ class BinanceHistorySyncer:
                 sell_orders=sell_count,
                 total_volume_usdt=round(vol_usdt, 2),
                 total_volume_fiat=round(vol_fiat, 2),
+                warnings=warnings,
                 orders=orders,
                 success=True,
             )

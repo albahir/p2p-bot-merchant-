@@ -79,6 +79,7 @@ class FiscalReconciliationResponse(BaseModel):
     spe_regime_warning: str = ""
     deductible_fees_ves: float = 0.0
     informative_cost_fees_ves: float = 0.0
+    igtf_unvalued_count: int = 0
 
 
 def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> FiscalReconciliationResponse:
@@ -133,6 +134,7 @@ def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> Fisc
         spe_regime_warning=res.spe_regime_warning,
         deductible_fees_ves=res.deductible_fees_ves,
         informative_cost_fees_ves=res.informative_cost_fees_ves,
+        igtf_unvalued_count=res.igtf_unvalued_count,
     )
 
 

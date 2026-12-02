@@ -117,6 +117,8 @@ class TradeResult:
     created_at: datetime | None = None
     inventory_shortfall_crypto: float = 0.0
     sell_fee_from_crypto: bool = False
+    fee_matched_cost_fiat: float = 0.0
+    fee_uncovered_fiat: float = 0.0
 
 
 class CostMethod(ABC):
@@ -127,6 +129,7 @@ class CostMethod(ABC):
         initial_inventory: list[TaxLot] | None = None,
         wallet_movements: Sequence[Any] | None = None,
         bcv_rate_by_date: dict[date, float] | None = None,
+        asset: str = "USDT",
     ) -> list[TradeResult]:
         pass
 
@@ -185,12 +188,14 @@ class FIFOCostMethod(CostMethod):
         initial_inventory: list[TaxLot] | None = None,
         wallet_movements: Sequence[Any] | None = None,
         bcv_rate_by_date: dict[date, float] | None = None,
+        asset: str = "USDT",
     ) -> list[TradeResult]:
         self.inventory_warnings = []
         self.bcv_warnings = []
         self.deposit_cost_total_ves = 0.0
         self.withdrawal_cost_total_ves = 0.0
         self.withdrawal_cost_by_item_id = {}
+        norm_asset = (asset or "USDT").strip().upper() or "USDT"
         starting_lots = initial_inventory if initial_inventory is not None else self.initial_inventory
         inventory: list[TaxLot] = [
             TaxLot(
@@ -203,7 +208,7 @@ class FIFOCostMethod(CostMethod):
         results: list[TradeResult] = []
         last_valid_bcv = self.fallback_bcv_rate or 0.0
 
-        timeline = _build_unified_timeline(orders, wallet_movements, asset_filter="USDT")
+        timeline = _build_unified_timeline(orders, wallet_movements, asset_filter=norm_asset)
 
         for _, _, _, kind, item in timeline:
             if kind == "MOVEMENT":
@@ -274,6 +279,8 @@ class FIFOCostMethod(CostMethod):
                 sell_amount = float(order.crypto_amount or 0.0)
                 matched_cost_fiat, remaining_sell = self._consume_fifo_lots(inventory, sell_amount)
                 rem_fee = 0.0
+                fee_matched_cost = 0.0
+                uncovered_fee_fiat = 0.0
                 if fee_crypto > 0.0:
                     fee_matched_cost, rem_fee = self._consume_fifo_lots(inventory, fee_crypto)
                     uncovered_fee_fiat = raw_fee_fiat * (rem_fee / fee_crypto) if rem_fee > 1e-9 else 0.0
@@ -281,12 +288,12 @@ class FIFOCostMethod(CostMethod):
                 else:
                     fee_cost_fiat = raw_fee_fiat
 
-                total_shortfall = max(0.0, remaining_sell) + (max(0.0, rem_fee) if rem_fee > 1e-6 else 0.0)
+                total_shortfall = max(0.0, remaining_sell) + max(0.0, rem_fee)
                 shortfall = round(total_shortfall, 6) if total_shortfall > 1e-6 else 0.0
                 if shortfall > 0.0:
                     self.inventory_warnings.append(
                         f"Orden {order.order_number}: inventario insuficiente en PEPS "
-                        f"(faltante de {shortfall:.4f} USDT sin lote previo). Registra el saldo inicial."
+                        f"(faltante de {shortfall:.4f} {norm_asset} sin lote previo). Registra el saldo inicial."
                     )
 
                 revenue = float(order.fiat_amount)
@@ -319,6 +326,8 @@ class FIFOCostMethod(CostMethod):
                     created_at=cast(datetime | None, order.created_at),
                     inventory_shortfall_crypto=shortfall,
                     sell_fee_from_crypto=fee_crypto > 0.0,
+                    fee_matched_cost_fiat=fee_matched_cost,
+                    fee_uncovered_fiat=uncovered_fee_fiat,
                 ))
 
         self.open_lots = [
@@ -364,18 +373,20 @@ class WeightedAverageCostMethod(CostMethod):
         initial_inventory: list[TaxLot] | None = None,
         wallet_movements: Sequence[Any] | None = None,
         bcv_rate_by_date: dict[date, float] | None = None,
+        asset: str = "USDT",
     ) -> list[TradeResult]:
         self.inventory_warnings = []
         self.bcv_warnings = []
         self.deposit_cost_total_ves = 0.0
         self.withdrawal_cost_total_ves = 0.0
+        norm_asset = (asset or "USDT").strip().upper() or "USDT"
         starting_lots = initial_inventory if initial_inventory is not None else self._initial_lots
         total_crypto = sum(float(lot.crypto_amount) for lot in starting_lots)
         total_cost_fiat = sum(float(lot.total_cost_fiat) for lot in starting_lots)
         results: list[TradeResult] = []
         last_valid_bcv = self.fallback_bcv_rate or 0.0
 
-        timeline = _build_unified_timeline(orders, wallet_movements, asset_filter="USDT")
+        timeline = _build_unified_timeline(orders, wallet_movements, asset_filter=norm_asset)
 
         for _, _, _, kind, item in timeline:
             if kind == "MOVEMENT":
@@ -440,6 +451,8 @@ class WeightedAverageCostMethod(CostMethod):
                 total_cost_fiat = max(0.0, total_cost_fiat - matched_cost_fiat)
 
                 rem_fee = 0.0
+                fee_matched_cost = 0.0
+                uncovered_fee = 0.0
                 if fee_crypto > 0.0:
                     covered_fee = min(fee_crypto, total_crypto) if total_crypto > 0 else 0.0
                     fee_matched_cost = avg_unit_cost * covered_fee
@@ -451,12 +464,12 @@ class WeightedAverageCostMethod(CostMethod):
                 else:
                     fee_cost_fiat = raw_fee_fiat
 
-                total_shortfall = remaining_sell + (rem_fee if rem_fee > 1e-6 else 0.0)
+                total_shortfall = max(0.0, remaining_sell) + max(0.0, rem_fee)
                 shortfall = round(total_shortfall, 6) if total_shortfall > 1e-6 else 0.0
                 if shortfall > 0.0:
                     self.inventory_warnings.append(
                         f"Orden {order.order_number}: inventario insuficiente en Costo Promedio "
-                        f"(faltante de {shortfall:.4f} USDT sin lote previo)."
+                        f"(faltante de {shortfall:.4f} {norm_asset} sin lote previo)."
                     )
 
                 revenue = fiat_amount
@@ -489,6 +502,8 @@ class WeightedAverageCostMethod(CostMethod):
                     created_at=cast(datetime | None, order.created_at),
                     inventory_shortfall_crypto=shortfall,
                     sell_fee_from_crypto=fee_crypto > 0.0,
+                    fee_matched_cost_fiat=fee_matched_cost,
+                    fee_uncovered_fiat=uncovered_fee,
                 ))
 
         self.open_crypto_total = round(max(0.0, total_crypto), 8)
@@ -518,6 +533,7 @@ def compute_kardex_wallet_and_inventory_costs(
     bcv_rate: float = 0.0,
     cost_method: str = "FIFO",
     bcv_rate_by_date: dict[date, float] | None = None,
+    prior_lots: Sequence[TaxLot] | None = None,
 ) -> tuple[float, float, float]:
     """Calcula (depósitos_ves, retiros_fifo_avg_ves, inventario_final_ves) para paridad 716-717=718."""
     init_u = round(float(initial_usdt or 0.0), 4)
@@ -525,11 +541,22 @@ def compute_kardex_wallet_and_inventory_costs(
     ref_bcv = float(bcv_rate or 0.0)
     if init_cost <= 0.0 and init_u > 0.0 and ref_bcv > 0.0:
         init_cost = round(init_u * ref_bcv, 2)
-    init_lots = (
-        [TaxLot(crypto_amount=init_u, total_cost_fiat=init_cost, unit_cost_fiat=(init_cost / init_u) if init_u > 0 else 0.0)]
-        if init_u > 0.0
-        else []
-    )
+    if prior_lots:
+        init_lots = [
+            TaxLot(
+                crypto_amount=float(lot.crypto_amount),
+                total_cost_fiat=float(lot.total_cost_fiat),
+                unit_cost_fiat=float(lot.unit_cost_fiat),
+            )
+            for lot in prior_lots
+            if float(lot.crypto_amount or 0.0) > 1e-9
+        ]
+    else:
+        init_lots = (
+            [TaxLot(crypto_amount=init_u, total_cost_fiat=init_cost, unit_cost_fiat=(init_cost / init_u) if init_u > 0 else 0.0)]
+            if init_u > 0.0
+            else []
+        )
     norm_m = str(cost_method or "FIFO").strip().upper()
     calc: FIFOCostMethod | WeightedAverageCostMethod = (
         WeightedAverageCostMethod(initial_inventory=init_lots, fallback_bcv_rate=ref_bcv or None)

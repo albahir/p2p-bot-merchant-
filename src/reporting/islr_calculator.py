@@ -418,6 +418,7 @@ class SpeBiweeklyMetrics:
     net_margin_pct: float = 0.0
     spe_advance_exceeds_margin: bool = False
     spe_regime_warning: str = ""
+    igtf_unvalued_count: int = 0
 
 
 def extract_wallet_transfer_scope(note: str | None) -> str:
@@ -565,6 +566,7 @@ def compute_spe_biweekly_metrics(
     spe_advance_applicable = (taxpayer_type == "JURIDICA") if spe_qualified is None else bool(spe_qualified)
     eff_q1 = float(q1_adv) if spe_advance_applicable else 0.0
     eff_q2 = float(q2_adv) if spe_advance_applicable else 0.0
+    eff_adv_total = float(_d2(Decimal(str(eff_q1)) + Decimal(str(eff_q2))))
 
     total_gross_f = float(_d2(q1_gross_q + q2_gross_q))
     total_adv_f = float(_d2(q1_adv + q2_adv))
@@ -572,13 +574,13 @@ def compute_spe_biweekly_metrics(
     exceeds_margin = False
     if net_profit_ves is not None and total_gross_f > 0.0:
         net_margin_pct = round((float(net_profit_ves) / total_gross_f) * 100.0, 4)
-        if net_profit_ves < total_adv_f:
+        if spe_advance_applicable and eff_adv_total > 0.0 and float(net_profit_ves) < eff_adv_total:
             exceeds_margin = True
 
     warnings_parts: list[str] = []
     if spe_qualified is False:
         warnings_parts.append(
-            f"Referencial: contribuyente ({form_code}) sin calificación SPE activa; no entera anticipo quincenal SPE 1%."
+            f"Referencial: contribuyente ({form_code}) sin calificación SPE activa; no entera anticipo quincenal SPE 1% (anticipo efectivo Bs. 0,00)."
         )
     elif not spe_advance_applicable:
         warnings_parts.append(
@@ -586,14 +588,15 @@ def compute_spe_biweekly_metrics(
             "salvo calificación expresa del SENIAT."
         )
     else:
+        taxpayer_label = "Persona Jurídica" if taxpayer_type == "JURIDICA" else "Persona Natural"
         qual_note = " (sujeto a calificación SPE)" if spe_qualified is None else ""
         warnings_parts.append(
-            f"Contribuyente Persona Jurídica SPE ({form_code}){qual_note}: sujeto a declaración/enteramiento quincenal del 1% "
+            f"Contribuyente {taxpayer_label} SPE ({form_code}){qual_note}: sujeto a declaración/enteramiento quincenal del 1% "
             "sobre ventas brutas."
         )
     if exceeds_margin and total_gross_f > 0.0:
         warnings_parts.append(
-            f"Alerta de flujo de caja: el anticipo 1% bruto (Bs. {total_adv_f:,.2f}) supera la utilidad neta del "
+            f"Alerta de flujo de caja: el anticipo 1% bruto (Bs. {eff_adv_total:,.2f}) supera la utilidad neta del "
             f"período (margen {net_margin_pct:.2f}%), absorbiendo >100% del resultado y acumulando crédito fiscal ISLR."
         )
     if unvalued_igtf_cnt > 0:
@@ -624,4 +627,5 @@ def compute_spe_biweekly_metrics(
         net_margin_pct=net_margin_pct,
         spe_advance_exceeds_margin=exceeds_margin,
         spe_regime_warning=" ".join(warnings_parts),
+        igtf_unvalued_count=unvalued_igtf_cnt,
     )

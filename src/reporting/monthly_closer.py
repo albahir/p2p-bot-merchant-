@@ -67,9 +67,10 @@ class MonthlyFiscalCloser:
         try:
             repo = OrderRepository(db)
             prior_orders = repo.list_completed(end_date=start_dt - timedelta(microseconds=1))
+            prior_lots: list[Any] = []
             if prior_orders:
                 self.cost_method.process_orders(prior_orders)
-            prior_lots = list(getattr(self.cost_method, "open_lots", []) or [])
+                prior_lots = list(getattr(self.cost_method, "open_lots", []) or [])
 
             orders = repo.list_completed(start_date=start_dt, end_date=end_dt)
             if not orders:

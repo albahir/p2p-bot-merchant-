@@ -866,9 +866,10 @@ def _build_accounting_export_context(
 
     bcv_map: dict[date, float] = {}
     for m in wallet_movements:
-        if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT" or not getattr(m, "timestamp", None):
+        if not getattr(m, "timestamp", None):
             continue
-        if extract_wallet_unit_cost_ves(cast(str | None, m.note)) is not None:
+        m_type = str(getattr(m, "movement_type", "") or "").upper()
+        if m_type == "DEPOSIT" and extract_wallet_unit_cost_ves(cast(str | None, m.note)) is not None:
             continue
         try:
             vet_d = bcv_hist.to_venezuela_time(cast(datetime, m.timestamp)).date()
@@ -879,6 +880,7 @@ def _build_accounting_export_context(
         except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
             pass
 
+    prior_lots: list[TaxLot] = []
     if initial_usdt > 0.0 or cutoff_date is not None or period_cfg.source == "saved":
         period_tax_results = calc.process_orders(
             period_orders,
@@ -888,9 +890,10 @@ def _build_accounting_export_context(
     else:
         all_wm = wallet_repo.list_by_period(start_date=datetime(2020, 1, 1), end_date=end_dt, user_id=uid)
         for m in all_wm:
-            if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT" or not getattr(m, "timestamp", None):
+            if not getattr(m, "timestamp", None):
                 continue
-            if extract_wallet_unit_cost_ves(cast(str | None, m.note)) is not None:
+            m_type = str(getattr(m, "movement_type", "") or "").upper()
+            if m_type == "DEPOSIT" and extract_wallet_unit_cost_ves(cast(str | None, m.note)) is not None:
                 continue
             try:
                 vet_d = bcv_hist.to_venezuela_time(cast(datetime, m.timestamp)).date()
@@ -900,6 +903,29 @@ def _build_accounting_export_context(
                         bcv_map[vet_d] = float(day_r)
             except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
                 pass
+        def _is_before_period(dt: datetime | None) -> bool:
+            if not dt:
+                return False
+            naive_utc = dt.astimezone(UTC).replace(tzinfo=None) if dt.tzinfo is not None else dt
+            return naive_utc < start_dt
+
+        prior_orders = [o for o in all_orders if _is_before_period(cast(datetime | None, o.created_at))]
+        prior_wm = [m for m in all_wm if _is_before_period(cast(datetime | None, m.timestamp))]
+        if prior_orders or prior_wm:
+            prior_calc = (
+                WeightedAverageCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
+                if normalized_method == "AVG"
+                else FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=fallback_bcv)
+            )
+            prior_calc.process_orders(
+                prior_orders,
+                wallet_movements=prior_wm or None,
+                bcv_rate_by_date=bcv_map or None,
+            )
+            prior_lots = list(prior_calc.open_lots)
+            initial_usdt = round(float(prior_calc.open_crypto_total), 4)
+            eff_init_cost = round(float(prior_calc.open_cost_total_ves), 2)
+
         all_tax_results = calc.process_orders(
             all_orders,
             wallet_movements=all_wm or None,
@@ -926,6 +952,7 @@ def _build_accounting_export_context(
         "period": f"{year}-{month:02d}",
         "initial_usdt": initial_usdt,
         "initial_usdt_cost_ves": eff_init_cost,
+        "prior_lots": prior_lots,
         "initial_ves": initial_ves,
         "actual_final_usdt": actual_final_usdt,
         "actual_final_ves": actual_final_ves,
@@ -965,6 +992,7 @@ def export_accounting_excel(
         cost_method=ctx["cost_method"],
         tcmv_rate=ctx["tcmv_rate"],
         bcv_rate_by_date=ctx.get("bcv_rate_by_date"),
+        prior_lots=ctx.get("prior_lots"),
     )
 
     return FileResponse(
@@ -1008,6 +1036,7 @@ def export_accounting_pdf(
         actual_final_ves=ctx["actual_final_ves"],
         cost_method=ctx["cost_method"],
         bcv_rate_by_date=ctx.get("bcv_rate_by_date"),
+        prior_lots=ctx.get("prior_lots"),
     )
 
     return FileResponse(
@@ -1792,8 +1821,14 @@ def create_wallet_movement(
     eng = AccountingEngine(db=db, user_id=uid)
     dt_vet_saved = ts_utc.replace(tzinfo=UTC).astimezone(vet_tz)
     try:
+        BCVHistoryService(db).seed_historical_rates_if_missing()
+    except (RuntimeError, ValueError, OSError):
+        pass
+    try:
         saved = repo.create(mov, auto_commit=False)
+        db.flush()
         eng.record_wallet_movement(saved, unit_cost_ves=payload.unit_cost_ves, auto_commit=False)
+        db.flush()
         eng.reconcile_retroactive_sell_adjustments(dt_vet_saved.year, dt_vet_saved.month, auto_commit=False)
         db.commit()
         db.refresh(saved)
@@ -1967,6 +2002,11 @@ def sync_binance_pay_movements(
             except (BinanceAuthError, BinanceTransientError, httpx.HTTPError, RuntimeError, ValueError, OSError):
                 sync_warnings.append("Retiros/Salidas Binance no disponibles o sin permiso de lectura en la API Key.")
 
+    try:
+        BCVHistoryService(db).seed_historical_rates_if_missing()
+    except (RuntimeError, ValueError, OSError):
+        pass
+
     repo = WalletMovementRepository(db, user_id=uid or None)
     inserted = 0
     inserted_movs: list[WalletMovement] = []
@@ -1977,13 +2017,17 @@ def sync_binance_pay_movements(
     withdrawals_count = 0
 
     def _extract_pay_currency_and_amount(pay_item: dict[str, Any]) -> tuple[str, float] | None:
+        from decimal import Decimal, InvalidOperation
+
         raw_cur = str(pay_item.get("currency") or "").strip().upper()
         try:
-            top_amt = float(pay_item.get("amount") or 0.0)
-        except (ValueError, TypeError):
-            top_amt = 0.0
-        if raw_cur == "USDT" and abs(top_amt) > 0.0:
-            return raw_cur, top_amt
+            top_dec = Decimal(str(pay_item.get("amount") or "0"))
+        except (InvalidOperation, ValueError, TypeError):
+            top_dec = Decimal(0)
+        if not top_dec.is_finite():
+            top_dec = Decimal(0)
+        if raw_cur == "USDT" and abs(top_dec) > Decimal(0):
+            return raw_cur, float(top_dec)
 
         funds = pay_item.get("fundsDetail")
         if isinstance(funds, list):
@@ -1993,24 +2037,25 @@ def sync_binance_pay_movements(
                 if isinstance(leg, dict) and str(leg.get("currency") or "").strip().upper() == "USDT"
             ]
             if usdt_legs:
-                leg_sum = 0.0
+                leg_sum = Decimal(0)
                 for leg in usdt_legs:
                     try:
-                        leg_amt = float(leg.get("amount") or 0.0)
-                    except (ValueError, TypeError):
-                        leg_amt = 0.0
-                    leg_sum += leg_amt
-                if top_amt < 0.0 and leg_sum > 0.0:
+                        leg_amt = Decimal(str(leg.get("amount") or "0"))
+                        if leg_amt.is_finite():
+                            leg_sum += leg_amt
+                    except (InvalidOperation, ValueError, TypeError):
+                        pass
+                if top_dec < Decimal(0) and leg_sum > Decimal(0):
                     leg_sum = -leg_sum
-                elif top_amt > 0.0 and leg_sum < 0.0:
+                elif top_dec > Decimal(0) and leg_sum < Decimal(0):
                     leg_sum = abs(leg_sum)
-                elif abs(leg_sum) <= 0.0 and abs(top_amt) > 0.0:
-                    leg_sum = top_amt
-                if abs(leg_sum) > 0.0:
-                    return "USDT", leg_sum
+                elif abs(leg_sum) <= Decimal(0) and abs(top_dec) > Decimal(0):
+                    leg_sum = top_dec
+                if abs(leg_sum) > Decimal(0):
+                    return "USDT", float(leg_sum)
 
-        if raw_cur and abs(top_amt) > 0.0:
-            return raw_cur, top_amt
+        if raw_cur and abs(top_dec) > Decimal(0):
+            return raw_cur, float(top_dec)
         return None
 
     for item in raw_items:
@@ -2025,6 +2070,13 @@ def sync_binance_pay_movements(
         scoped_txid = f"u{uid}:PAY:{raw_txid}"[:128]
         if repo.get_by_txid(scoped_txid, user_id=uid or None) is not None:
             existing += 1
+            continue
+
+        amt_8 = round(abs(signed_amt), 8)
+        if amt_8 <= 0.0:
+            sync_warnings.append(
+                f"Movimiento Binance Pay {raw_txid} con importe positivo inferior a 1e-8 {currency}; omitido sin marcar."
+            )
             continue
 
         mov_type = "DEPOSIT" if signed_amt > 0 else "WITHDRAWAL"
@@ -2053,7 +2105,7 @@ def sync_binance_pay_movements(
             user_id=uid or None,
             movement_type=mov_type,
             asset=currency[:20],
-            amount=round(abs(signed_amt), 4),
+            amount=amt_8,
             fee=0.0,
             network="BINANCE_PAY",
             txid=scoped_txid,
@@ -2079,7 +2131,8 @@ def sync_binance_pay_movements(
             amt = float(dep.get("amount") or 0.0)
         except (ValueError, TypeError):
             continue
-        if amt <= 0.0:
+        amt_8 = round(amt, 8)
+        if amt_8 <= 0.0:
             continue
         raw_id = str(dep.get("id") or dep.get("txId") or "").strip()
         if not raw_id:
@@ -2104,7 +2157,7 @@ def sync_binance_pay_movements(
             user_id=uid or None,
             movement_type="DEPOSIT",
             asset=coin[:20],
-            amount=round(amt, 4),
+            amount=amt_8,
             fee=0.0,
             network=net_name,
             txid=scoped_txid,
@@ -2128,7 +2181,8 @@ def sync_binance_pay_movements(
             fee_amt = float(wdr.get("transactionFee") or 0.0)
         except (ValueError, TypeError):
             continue
-        if amt <= 0.0:
+        amt_8 = round(amt, 8)
+        if amt_8 <= 0.0:
             continue
         raw_id = str(wdr.get("id") or wdr.get("txId") or "").strip()
         if not raw_id:
@@ -2152,8 +2206,8 @@ def sync_binance_pay_movements(
             user_id=uid or None,
             movement_type="WITHDRAWAL",
             asset=coin[:20],
-            amount=round(amt, 4),
-            fee=round(max(0.0, fee_amt), 4),
+            amount=amt_8,
+            fee=round(max(0.0, fee_amt), 8),
             network=net_name,
             txid=scoped_txid,
             address=addr,
@@ -2178,6 +2232,7 @@ def sync_binance_pay_movements(
             all_to_post, key=lambda x: cast(datetime, x.timestamp or datetime.now(UTC))
         ):
             eng.record_wallet_movement(m_ins, auto_commit=False)
+            db.flush()
         eng.reconcile_retroactive_sell_adjustments(payload.year, payload.month, auto_commit=False)
         db.commit()
     except Exception:

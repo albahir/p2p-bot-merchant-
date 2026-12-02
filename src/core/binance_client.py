@@ -456,13 +456,19 @@ class BinanceP2PClient:
                     except (ValueError, TypeError):
                         pass
 
-            if len(batch) < eff_limit or new_in_batch == 0 or max_tx_ms is None:
+            if len(batch) < eff_limit:
                 completed_cleanly = True
                 break
+            if new_in_batch == 0 or max_tx_ms is None:
+                raise RuntimeError(
+                    "FAIL-CLOSED: Paginación de Binance Pay estancada sin registros nuevos o sin cursor temporal."
+                )
             next_start = max_tx_ms + 1
-            if (curr_start is not None and next_start <= curr_start) or (
-                end_timestamp is not None and next_start > int(end_timestamp)
-            ):
+            if curr_start is not None and next_start <= curr_start:
+                raise RuntimeError(
+                    "FAIL-CLOSED: El cursor temporal de Binance Pay no avanzó tras una página completa."
+                )
+            if end_timestamp is not None and next_start > int(end_timestamp):
                 completed_cleanly = True
                 break
             curr_start = next_start
@@ -551,9 +557,13 @@ class BinanceP2PClient:
                     seen_ids.add(key)
                 all_items.append(item)
                 new_in_batch += 1
-            if len(batch) < eff_limit or new_in_batch == 0:
+            if len(batch) < eff_limit:
                 completed_cleanly = True
                 break
+            if new_in_batch == 0:
+                raise RuntimeError(
+                    "FAIL-CLOSED: Paginación de depósitos Binance estancada sin nuevos registros."
+                )
             offset += len(batch)
 
         if not completed_cleanly:
@@ -640,9 +650,13 @@ class BinanceP2PClient:
                     seen_ids.add(key)
                 all_items.append(item)
                 new_in_batch += 1
-            if len(batch) < eff_limit or new_in_batch == 0:
+            if len(batch) < eff_limit:
                 completed_cleanly = True
                 break
+            if new_in_batch == 0:
+                raise RuntimeError(
+                    "FAIL-CLOSED: Paginación de depósitos Binance estancada sin nuevos registros."
+                )
             offset += len(batch)
 
         if not completed_cleanly:

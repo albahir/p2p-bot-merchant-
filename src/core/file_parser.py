@@ -10,6 +10,7 @@ import logging
 import os
 import re
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_EVEN, Decimal
 from typing import Any
 
 import pandas as pd
@@ -18,6 +19,10 @@ from sqlalchemy.orm import Session
 from src.data.models import Order, WalletMovement
 
 logger = logging.getLogger("binance_file_parser")
+
+
+class _OrderValidationError(ValueError):
+    """Error de validación de fila en archivo P2P reconocido (no reintentar como depósitos/retiros)."""
 
 
 class BinanceFileParser:
@@ -149,12 +154,21 @@ class BinanceFileParser:
             )
             if fee_crypto > 0.0:
                 if eff_price <= 0.0:
-                    raise ValueError(
+                    raise _OrderValidationError(
                         f"FAIL-CLOSED: Orden '{order_num}' sin precio unitario válido para convertir fee_crypto a VES."
                     )
-                fee_fiat = round(fee_crypto * eff_price, 2)
+                dec_fee_crypto = Decimal(str(fee_crypto))
+                dec_price = Decimal(str(eff_price))
+                if not (dec_fee_crypto.is_finite() and dec_price.is_finite()):
+                    raise _OrderValidationError(
+                        f"FAIL-CLOSED: Valores numéricos no finitos para calcular comisión en orden '{order_num}'."
+                    )
+                fee_fiat = float(
+                    (dec_fee_crypto * dec_price).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+                )
             else:
                 fee_fiat = 0.0
+            persisted_unit_price = eff_price if (unit_price <= 0.0 and eff_price > 0.0) else unit_price
 
             created_at = self._parse_datetime(row[col_date]) if col_date else datetime.now(UTC)
             counterparty = (
@@ -171,7 +185,7 @@ class BinanceFileParser:
                     fiat=fiat,
                     fiat_amount=fiat_amount,
                     crypto_amount=crypto_amount,
-                    unit_price=unit_price,
+                    unit_price=persisted_unit_price,
                     fee_fiat=fee_fiat,
                     fee_crypto=fee_crypto,
                     bcv_rate=0.0,
@@ -376,6 +390,8 @@ class BinanceFileParser:
                 try:
                     orders = parser.parse_c2c_file(tmp_path)
                     orders_imported = parser.import_orders_to_db(orders, db)
+                except _OrderValidationError:
+                    raise
                 except (ValueError, KeyError, OSError, RuntimeError):
                     try:
                         deps = parser.parse_deposits_file(tmp_path)

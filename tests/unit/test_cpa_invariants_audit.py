@@ -440,3 +440,92 @@ def test_spe_biweekly_advance_1pct_and_igtf_wallet_scope(db):
     )
     assert wm_res.status_code == 200
     assert wm_res.json()["transfer_scope"] == "THIRD_PARTY_PAYMENT"
+
+
+def test_non_usdt_asset_peps_and_unvalued_igtf_counter():
+    from datetime import UTC, datetime
+
+    from src.data.models import Order, WalletMovement
+    from src.reporting.islr_calculator import compute_spe_biweekly_metrics
+    from src.reporting.tax_engine import FIFOCostMethod
+
+    orders = [
+        Order(
+            order_number="BTC-BUY-1",
+            trade_type="BUY",
+            asset="BTC",
+            fiat="VES",
+            fiat_amount=100_000.0,
+            crypto_amount=1.0,
+            unit_price=100_000.0,
+            bcv_rate=900.0,
+            order_status="COMPLETED",
+            created_at=datetime(2026, 11, 2, 15, 0, tzinfo=UTC),
+        ),
+        Order(
+            order_number="USDT-BUY-1",
+            trade_type="BUY",
+            asset="USDT",
+            fiat="VES",
+            fiat_amount=1_000.0,
+            crypto_amount=1.0,
+            unit_price=1_000.0,
+            bcv_rate=900.0,
+            order_status="COMPLETED",
+            created_at=datetime(2026, 11, 2, 16, 0, tzinfo=UTC),
+        ),
+        Order(
+            order_number="BTC-SELL-1",
+            trade_type="SELL",
+            asset="BTC",
+            fiat="VES",
+            fiat_amount=60_000.0,
+            crypto_amount=0.5,
+            unit_price=120_000.0,
+            bcv_rate=900.0,
+            order_status="COMPLETED",
+            created_at=datetime(2026, 11, 3, 15, 0, tzinfo=UTC),
+        ),
+    ]
+    fifo_btc = FIFOCostMethod()
+    btc_res = fifo_btc.process_orders(orders, asset="BTC")
+    assert len(btc_res) == 1
+    assert btc_res[0].order_number == "BTC-SELL-1"
+    assert btc_res[0].acquisition_cost_fiat == pytest.approx(50_000.0, abs=0.01)
+
+    unvalued_wd = WalletMovement(
+        txid="TP-UNVAL-1",
+        movement_type="WITHDRAWAL",
+        asset="USDT",
+        amount=25.0,
+        fee=0.0,
+        status="COMPLETED",
+        note="[Tercero · IGTF 3%] Pago sin tasa",
+        timestamp=datetime(2026, 11, 10, 15, 0, tzinfo=UTC),
+    )
+    nat_spe = compute_spe_biweekly_metrics(
+        orders=[orders[2]],
+        wallet_movements=[unvalued_wd],
+        year=2026,
+        month=11,
+        bcv_rate=0.0,
+        tax_id="V-18500123-4",
+        spe_qualified=True,
+        net_profit_ves=100.0,
+    )
+    assert nat_spe.igtf_unvalued_count == 1
+    assert "Persona Natural SPE" in nat_spe.spe_regime_warning
+    assert "Persona Jurídica" not in nat_spe.spe_regime_warning
+
+    non_spe = compute_spe_biweekly_metrics(
+        orders=[orders[2]],
+        year=2026,
+        month=11,
+        bcv_rate=900.0,
+        tax_id="J-50732610-1",
+        spe_qualified=False,
+        net_profit_ves=10.0,
+    )
+    assert non_spe.spe_advance_applicable is False
+    assert non_spe.spe_advance_exceeds_margin is False
+    assert "Alerta de flujo de caja" not in non_spe.spe_regime_warning

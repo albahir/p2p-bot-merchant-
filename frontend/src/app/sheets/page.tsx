@@ -42,14 +42,11 @@ export default function SheetsSyncPage() {
   const [syncMonth, setSyncMonth] = useState<number>(0);
   const [syncYear, setSyncYear] = useState<number>(() => new Date().getFullYear());
   const currentYear = new Date().getFullYear();
+  const maxSelectableYear = Math.min(2100, Math.max(2028, currentYear + 2, syncYear));
   const yearOptions = Array.from(
-    new Set([
-      ...Array.from({ length: 5 }, (_, idx) => currentYear - 2 + idx),
-      syncYear,
-    ])
-  )
-    .filter((y) => y >= 2020 && y <= 2100)
-    .sort((a, b) => a - b);
+    { length: maxSelectableYear - 2020 + 1 },
+    (_, idx) => 2020 + idx
+  );
   const [syncCostMethod, setSyncCostMethod] = useState<"FIFO" | "AVG">("FIFO");
   const [config, setConfig] = useState<GoogleSheetsConfigResponse | null>(initialConfig);
   const [sheetInput, setSheetInput] = useState<string>(initialConfig?.google_sheet_id || initialUser?.google_sheet_id || "");

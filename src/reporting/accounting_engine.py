@@ -85,6 +85,7 @@ class AccountingEngine:
     ACCOUNT_BANK_FEE = "5.2.01"
     ACCOUNT_BINANCE_FEE = "5.1.02"
     ACCOUNT_UNMATCHED_DEBIT = "5.2.02"
+    ACCOUNT_PENDING_CRYPTO_FEE = "2.1.08"
     ACCOUNT_UNMATCHED_CREDIT = "2.1.09"
     ACCOUNT_COGS_P2P = "6.1.01"
 
@@ -215,7 +216,7 @@ class AccountingEngine:
         ]
 
         bcv_map: dict[date, float] = {}
-        hist_svc = BCVHistoryService(self.db)
+        hist_svc = BCVHistoryService(self.db, auto_commit=False)
         for m in wm_list:
             if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT":
                 continue
@@ -256,8 +257,12 @@ class AccountingEngine:
                 refs.append(legacy_ref)
         return refs
 
-    def _resolve_sell_cost_and_fee(self, order: Order, eff_uid: int | None) -> tuple[float, float]:
-        """Calcula el Costo de Ventas PEPS (6.1.01) y costo de comisión (5.1.02) para una orden SELL."""
+    def _resolve_sell_cost_and_fee_breakdown(
+        self,
+        order: Order,
+        eff_uid: int | None,
+    ) -> tuple[float, float, float]:
+        """Calcula (cogs_6101_ves, fee_matched_1105_ves, fee_uncovered_ves) para una orden SELL."""
         vet_tz = timezone(timedelta(hours=-4))
         raw_dt = cast(datetime | None, order.created_at) or datetime.now(UTC)
         aware_dt = raw_dt.replace(tzinfo=UTC) if raw_dt.tzinfo is None else raw_dt
@@ -302,15 +307,28 @@ class AccountingEngine:
                         target_num,
                         res.inventory_shortfall_crypto,
                     )
-                return round(float(res.acquisition_cost_fiat), 2), round(float(res.fee_fiat), 2)
+                cogs_ves = round(float(res.acquisition_cost_fiat), 2)
+                total_fee_ves = round(float(res.fee_fiat), 2)
+                if res.sell_fee_from_crypto:
+                    matched_fee = min(total_fee_ves, max(0.0, round(float(res.fee_matched_cost_fiat), 2)))
+                    uncovered_fee = max(0.0, round(total_fee_ves - matched_fee, 2))
+                    return cogs_ves, matched_fee, uncovered_fee
+                return cogs_ves, total_fee_ves, 0.0
 
         raw_fee = round(float(getattr(order, "fee_fiat", 0.0) or 0.0), 2)
+        fc = float(getattr(order, "fee_crypto", 0.0) or 0.0)
         if raw_fee <= 0.0:
-            fc = float(getattr(order, "fee_crypto", 0.0) or 0.0)
             up = float(getattr(order, "unit_price", 0.0) or 0.0)
             if fc > 0.0 and up > 0.0:
                 raw_fee = round(fc * up, 2)
-        return 0.0, raw_fee
+        if fc > 0.0:
+            return 0.0, 0.0, raw_fee
+        return 0.0, raw_fee, 0.0
+
+    def _resolve_sell_cost_and_fee(self, order: Order, eff_uid: int | None) -> tuple[float, float]:
+        """Calcula el Costo de Ventas PEPS (6.1.01) y costo de comisión (5.1.02) para una orden SELL."""
+        cogs_ves, matched_fee, uncovered_fee = self._resolve_sell_cost_and_fee_breakdown(order, eff_uid)
+        return cogs_ves, round(matched_fee + uncovered_fee, 2)
 
     def record_wallet_movement(
         self,
@@ -360,7 +378,7 @@ class AccountingEngine:
                 eff_rate = float(bcv_rate_by_date.get(dt_vet.date(), 0.0) or 0.0)
             if eff_rate <= 0.0:
                 try:
-                    day_r = BCVHistoryService(self.db).get_rate_for_date(dt_vet.date())
+                    day_r = BCVHistoryService(self.db, auto_commit=auto_commit).get_rate_for_date(dt_vet.date())
                     if day_r and float(day_r) > 0.0:
                         eff_rate = float(day_r)
                 except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
@@ -368,21 +386,37 @@ class AccountingEngine:
             if eff_rate <= 0.0:
                 eff_rate = float(fallback_bcv_rate or 0.0)
             if eff_rate <= 0.0:
-                _, orders_prior, _, _, period_eff_bcv = self._load_period_fifo_inputs(
+                _, orders_prior, wm_prior, bcv_map_prior, period_eff_bcv = self._load_period_fifo_inputs(
                     dt_vet.year,
                     dt_vet.month,
                     eff_uid,
                     up_to_utc=mov_naive_utc,
                     fallback_bcv=fallback_bcv_rate,
                 )
-                if period_eff_bcv > 0.0:
-                    eff_rate = float(period_eff_bcv)
-                else:
-                    for prior_ord in reversed(orders_prior):
-                        obcv = float(getattr(prior_ord, "bcv_rate", 0.0) or 0.0)
-                        if obcv > 0.0:
-                            eff_rate = obcv
-                            break
+                last_valid = float(period_eff_bcv or 0.0)
+                hist_bcv = BCVHistoryService(self.db, auto_commit=False)
+                dated_rates: list[tuple[datetime, float]] = []
+                for prior_ord in orders_prior:
+                    obcv = float(getattr(prior_ord, "bcv_rate", 0.0) or 0.0)
+                    ts_o = cast(datetime | None, getattr(prior_ord, "created_at", None))
+                    if obcv > 0.0 and ts_o is not None:
+                        aware_o = ts_o.replace(tzinfo=UTC) if ts_o.tzinfo is None else ts_o.astimezone(UTC)
+                        dated_rates.append((aware_o, obcv))
+                for prior_m in wm_prior:
+                    if str(getattr(prior_m, "movement_type", "") or "").upper() != "DEPOSIT":
+                        continue
+                    ts_m = cast(datetime | None, getattr(prior_m, "timestamp", None))
+                    if ts_m is None:
+                        continue
+                    aware_m = ts_m.replace(tzinfo=UTC) if ts_m.tzinfo is None else ts_m.astimezone(UTC)
+                    m_vet_d = hist_bcv.to_venezuela_time(aware_m).date()
+                    mr = float(bcv_map_prior.get(m_vet_d, 0.0) or 0.0)
+                    if mr > 0.0:
+                        dated_rates.append((aware_m, mr))
+                if dated_rates:
+                    dated_rates.sort(key=lambda item: item[0])
+                    last_valid = dated_rates[-1][1]
+                eff_rate = last_valid
             cost_ves = round(amt * eff_rate, 2)
             if cost_ves <= 0.0:
                 logger.warning(
@@ -419,6 +453,7 @@ class AccountingEngine:
                     up_to_utc=mov_naive_utc,
                     fallback_bcv=fallback_bcv_rate,
                 )
+                merged_bcv_map = {**bcv_map, **(bcv_rate_by_date or {})}
                 wm_without = [
                     m
                     for m in wm_list
@@ -431,13 +466,13 @@ class AccountingEngine:
                 fifo_before.process_orders(
                     orders_list,
                     wallet_movements=wm_without or None,
-                    bcv_rate_by_date=bcv_map or None,
+                    bcv_rate_by_date=merged_bcv_map or None,
                 )
                 fifo_after = FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=eff_bcv or None)
                 fifo_after.process_orders(
                     orders_list,
                     wallet_movements=[*wm_without, movement],
-                    bcv_rate_by_date=bcv_map or None,
+                    bcv_rate_by_date=merged_bcv_map or None,
                 )
                 cost_ves = round(max(0.0, fifo_after.withdrawal_cost_total_ves - fifo_before.withdrawal_cost_total_ves), 2)
             if cost_ves <= 0.0:
@@ -581,6 +616,12 @@ class AccountingEngine:
             settled_orders = {str(e.order_number) for e in settled_entries if e.order_number}
             posted_cogs_by_order: dict[str, float] = {}
             posted_fee_by_order: dict[str, float] = {}
+            posted_fee_contra_by_order: dict[str, dict[str, float]] = {}
+            fee_contra_accounts = (
+                self.ACCOUNT_USDT_ASSET,
+                self.ACCOUNT_BANCO_VES,
+                self.ACCOUNT_PENDING_CRYPTO_FEE,
+            )
             for e in settled_entries:
                 onum = str(e.order_number or "")
                 if not onum:
@@ -590,14 +631,62 @@ class AccountingEngine:
                     posted_cogs_by_order[onum] = posted_cogs_by_order.get(onum, 0.0) + net
                 elif e.account_code == self.ACCOUNT_BINANCE_FEE:
                     posted_fee_by_order[onum] = posted_fee_by_order.get(onum, 0.0) + net
+                elif e.account_code in fee_contra_accounts:
+                    desc_l = str(e.description or "").lower()
+                    if (
+                        "comisión binance p2p" in desc_l
+                        or "comision binance p2p" in desc_l
+                        or "comisión venta" in desc_l
+                        or "comision venta" in desc_l
+                        or "retención comisión" in desc_l
+                        or "retencion comision" in desc_l
+                    ):
+                        contra_bucket = posted_fee_contra_by_order.setdefault(onum, {})
+                        acc_k = str(e.account_code)
+                        contra_bucket[acc_k] = contra_bucket.get(acc_k, 0.0) + (
+                            float(e.credit or 0.0) - float(e.debit or 0.0)
+                        )
 
             for res in results:
                 if res.order_number not in settled_orders:
                     continue
                 target_cogs = round(float(res.acquisition_cost_fiat), 2)
                 target_fee = round(float(res.fee_fiat), 2)
-                delta_cogs = round(target_cogs - posted_cogs_by_order.get(res.order_number, 0.0), 2)
-                delta_fee = round(target_fee - posted_fee_by_order.get(res.order_number, 0.0), 2)
+                posted_cogs = round(posted_cogs_by_order.get(res.order_number, 0.0), 2)
+                posted_fee = round(posted_fee_by_order.get(res.order_number, 0.0), 2)
+                delta_cogs = round(target_cogs - posted_cogs, 2)
+                delta_fee = round(target_fee - posted_fee, 2)
+
+                if res.sell_fee_from_crypto:
+                    target_1105 = min(target_fee, max(0.0, round(float(res.fee_matched_cost_fiat), 2)))
+                    target_contra = {
+                        self.ACCOUNT_USDT_ASSET: target_1105,
+                        self.ACCOUNT_BANCO_VES: 0.0,
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: max(0.0, round(target_fee - target_1105, 2)),
+                    }
+                else:
+                    target_contra = {
+                        self.ACCOUNT_USDT_ASSET: 0.0,
+                        self.ACCOUNT_BANCO_VES: target_fee,
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: 0.0,
+                    }
+
+                posted_contra_map = {
+                    k: round(v, 2)
+                    for k, v in posted_fee_contra_by_order.get(res.order_number, {}).items()
+                }
+                posted_contra_total = round(sum(posted_contra_map.values()), 2)
+                if abs(posted_contra_total - posted_fee) > 0.01:
+                    posted_contra_map = {
+                        self.ACCOUNT_USDT_ASSET: posted_fee if res.sell_fee_from_crypto else 0.0,
+                        self.ACCOUNT_BANCO_VES: 0.0 if res.sell_fee_from_crypto else posted_fee,
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: 0.0,
+                    }
+
+                contra_deltas = {
+                    acc: round(target_contra[acc] - posted_contra_map.get(acc, 0.0), 2)
+                    for acc in fee_contra_accounts
+                }
 
                 lines: list[dict[str, Any]] = []
                 if delta_cogs != 0.0:
@@ -637,48 +726,53 @@ class AccountingEngine:
                             "description": f"Ajuste retroactivo PEPS menor costo ventas - Orden {res.order_number}",
                         })
 
-                if delta_fee != 0.0:
-                    amt_f = round(abs(delta_fee), 2)
-                    fee_contra_code = self.ACCOUNT_USDT_ASSET if res.sell_fee_from_crypto else self.ACCOUNT_BANCO_VES
-                    fee_contra_name = (
-                        "Activos Criptográficos - USDT"
-                        if res.sell_fee_from_crypto
-                        else "Banco Nacional VES (Comisión Fiat)"
-                    )
+                if delta_fee != 0.0 or any(v != 0.0 for v in contra_deltas.values()):
                     if delta_fee > 0.0:
                         lines.append({
                             "account_code": self.ACCOUNT_BINANCE_FEE,
                             "account_name": "Gastos Operativos - Comisiones Binance P2P",
-                            "debit": amt_f,
+                            "debit": round(delta_fee, 2),
                             "credit": 0.0,
                             "reference": res.order_number,
                             "description": f"Ajuste retroactivo comisión Binance P2P - Orden {res.order_number}",
                         })
-                        lines.append({
-                            "account_code": fee_contra_code,
-                            "account_name": fee_contra_name,
-                            "debit": 0.0,
-                            "credit": amt_f,
-                            "reference": res.order_number,
-                            "description": f"Ajuste contrapartida comisión venta - Orden {res.order_number}",
-                        })
-                    else:
-                        lines.append({
-                            "account_code": fee_contra_code,
-                            "account_name": fee_contra_name,
-                            "debit": amt_f,
-                            "credit": 0.0,
-                            "reference": res.order_number,
-                            "description": f"Reclasificación contrapartida comisión venta retroactiva - Orden {res.order_number}",
-                        })
+                    elif delta_fee < 0.0:
                         lines.append({
                             "account_code": self.ACCOUNT_BINANCE_FEE,
                             "account_name": "Gastos Operativos - Comisiones Binance P2P",
                             "debit": 0.0,
-                            "credit": amt_f,
+                            "credit": round(abs(delta_fee), 2),
                             "reference": res.order_number,
                             "description": f"Ajuste retroactivo menor gasto comisión venta - Orden {res.order_number}",
                         })
+
+                    contra_names = {
+                        self.ACCOUNT_USDT_ASSET: "Activos Criptográficos - USDT",
+                        self.ACCOUNT_BANCO_VES: "Banco Nacional VES (Comisión Fiat)",
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: "Pasivo / Costo Comisión Pendiente por Inventario",
+                    }
+                    for acc_code in fee_contra_accounts:
+                        d_acc = contra_deltas[acc_code]
+                        if d_acc == 0.0:
+                            continue
+                        if d_acc > 0.0:
+                            lines.append({
+                                "account_code": acc_code,
+                                "account_name": contra_names[acc_code],
+                                "debit": 0.0,
+                                "credit": round(d_acc, 2),
+                                "reference": res.order_number,
+                                "description": f"Ajuste contrapartida comisión venta - Orden {res.order_number}",
+                            })
+                        else:
+                            lines.append({
+                                "account_code": acc_code,
+                                "account_name": contra_names[acc_code],
+                                "debit": round(abs(d_acc), 2),
+                                "credit": 0.0,
+                                "reference": res.order_number,
+                                "description": f"Reclasificación contrapartida comisión venta retroactiva - Orden {res.order_number}",
+                            })
 
                 if lines:
                     raw_dt = cast(datetime | None, res.created_at) or datetime.now(UTC)
@@ -704,19 +798,25 @@ class AccountingEngine:
             )
             wm_entries = list(_apply_user_scope(self.db, wm_entries_q, JournalEntry, eff_uid).all())
             posted_wdr_by_ref: dict[str, float] = {}
+            reversed_refs: set[str] = set()
             for je in wm_entries:
                 ref_k = str(je.reference or "")
+                if "reverso" in str(je.description or "").lower():
+                    reversed_refs.add(ref_k)
                 posted_wdr_by_ref[ref_k] = posted_wdr_by_ref.get(ref_k, 0.0) + (
                     float(je.credit or 0.0) - float(je.debit or 0.0)
                 )
 
             for wm in wdr_movs:
                 candidates = self._wallet_movement_ref_candidates(wm)
-                if not any(c in posted_wdr_by_ref for c in candidates):
+                if any(c in reversed_refs for c in candidates):
                     continue
+                has_posted = any(c in posted_wdr_by_ref for c in candidates)
                 safe_ref = self._wallet_movement_ref(wm)
-                posted_wdr = round(sum(posted_wdr_by_ref.get(c, 0.0) for c in candidates), 2)
+                posted_wdr = round(sum(posted_wdr_by_ref.get(c, 0.0) for c in candidates), 2) if has_posted else 0.0
                 target_wdr = round(float(fifo.withdrawal_cost_by_item_id.get(id(wm), posted_wdr)), 2)
+                if not has_posted and target_wdr <= 0.0:
+                    continue
                 delta_wdr = round(target_wdr - posted_wdr, 2)
                 if delta_wdr == 0.0:
                     continue
@@ -848,14 +948,21 @@ class AccountingEngine:
         )
         eff_cogs_ves = 0.0
         eff_sell_fee_ves = 0.0
+        eff_fee_matched_ves = 0.0
         if trade_type == "SELL":
             if cost_of_sales_ves is not None and sell_fee_cost_ves is not None:
                 eff_cogs_ves = round(max(0.0, float(cost_of_sales_ves)), 2)
                 eff_sell_fee_ves = round(max(0.0, float(sell_fee_cost_ves)), 2)
+                eff_fee_matched_ves = eff_sell_fee_ves
             else:
-                calc_cogs, calc_fee = self._resolve_sell_cost_and_fee(order, eff_uid)
+                calc_cogs, calc_matched, calc_uncovered = self._resolve_sell_cost_and_fee_breakdown(order, eff_uid)
                 eff_cogs_ves = round(float(cost_of_sales_ves), 2) if cost_of_sales_ves is not None else calc_cogs
-                eff_sell_fee_ves = round(float(sell_fee_cost_ves), 2) if sell_fee_cost_ves is not None else calc_fee
+                if sell_fee_cost_ves is not None:
+                    eff_sell_fee_ves = round(float(sell_fee_cost_ves), 2)
+                    eff_fee_matched_ves = eff_sell_fee_ves
+                else:
+                    eff_fee_matched_ves = calc_matched
+                    eff_sell_fee_ves = round(calc_matched + calc_uncovered, 2)
         dt = cast(datetime | None, voucher.voucher_date) or cast(datetime | None, order.created_at) or datetime.now(UTC)
         if dt.tzinfo is not None:
             dt = dt.astimezone(UTC).replace(tzinfo=None)
@@ -1061,19 +1168,9 @@ class AccountingEngine:
                 })
 
         if trade_type == "SELL" and eff_sell_fee_ves > 0.0:
-            fee_crypto_note = round(float(getattr(order, "fee_crypto", 0.0) or 0.0), 4)
-            sell_fee_is_crypto = fee_crypto_note > 0.0
-            contra_code = self.ACCOUNT_USDT_ASSET if sell_fee_is_crypto else self.ACCOUNT_BANCO_VES
-            contra_name = (
-                "Activos Criptográficos - USDT"
-                if sell_fee_is_crypto
-                else f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}"
-            )
-            contra_desc = (
-                f"Retención comisión Binance P2P ({fee_crypto_note:.4f} USDT) - Orden {order.order_number}"
-                if sell_fee_is_crypto
-                else f"Débito comisión Binance P2P fiat - Orden {order.order_number}"
-            )
+            raw_fee_crypto = float(getattr(order, "fee_crypto", 0.0) or 0.0)
+            sell_fee_is_crypto = raw_fee_crypto > 0.0
+            fee_crypto_str = f"{raw_fee_crypto:.4f}" if raw_fee_crypto >= 0.0001 else f"{raw_fee_crypto:.8f}"
             lines.append({
                 "account_code": self.ACCOUNT_BINANCE_FEE,
                 "account_name": "Gastos Operativos - Comisiones Binance P2P",
@@ -1081,19 +1178,45 @@ class AccountingEngine:
                 "credit": 0.0,
                 "reference": str(order.order_number),
                 "description": (
-                    f"Comisión Binance P2P ({fee_crypto_note:.4f} USDT) - Orden {order.order_number}"
+                    f"Comisión Binance P2P ({fee_crypto_str} USDT) - Orden {order.order_number}"
                     if sell_fee_is_crypto
                     else f"Comisión Binance P2P fiat - Orden {order.order_number}"
                 ),
             })
-            lines.append({
-                "account_code": contra_code,
-                "account_name": contra_name,
-                "debit": 0.0,
-                "credit": eff_sell_fee_ves,
-                "reference": str(order.order_number),
-                "description": contra_desc,
-            })
+            if sell_fee_is_crypto:
+                matched_fee_ves = min(eff_sell_fee_ves, max(0.0, round(eff_fee_matched_ves, 2)))
+                uncovered_fee_ves = max(0.0, round(eff_sell_fee_ves - matched_fee_ves, 2))
+                if matched_fee_ves > 0.0:
+                    lines.append({
+                        "account_code": self.ACCOUNT_USDT_ASSET,
+                        "account_name": "Activos Criptográficos - USDT",
+                        "debit": 0.0,
+                        "credit": matched_fee_ves,
+                        "reference": str(order.order_number),
+                        "description": (
+                            f"Retención comisión Binance P2P ({fee_crypto_str} USDT) - Orden {order.order_number}"
+                        ),
+                    })
+                if uncovered_fee_ves > 0.0:
+                    lines.append({
+                        "account_code": self.ACCOUNT_PENDING_CRYPTO_FEE,
+                        "account_name": "Pasivo / Costo Comisión Pendiente por Inventario",
+                        "debit": 0.0,
+                        "credit": uncovered_fee_ves,
+                        "reference": str(order.order_number),
+                        "description": (
+                            f"Comisión Binance P2P pendiente por inventario ({fee_crypto_str} USDT) - Orden {order.order_number}"
+                        ),
+                    })
+            else:
+                lines.append({
+                    "account_code": self.ACCOUNT_BANCO_VES,
+                    "account_name": f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}",
+                    "debit": 0.0,
+                    "credit": eff_sell_fee_ves,
+                    "reference": str(order.order_number),
+                    "description": f"Débito comisión Binance P2P fiat - Orden {order.order_number}",
+                })
 
         created_entries: list[JournalEntry] = []
         eff_uid = (

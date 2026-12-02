@@ -1398,6 +1398,7 @@ export interface FiscalSummary {
   q2_advance_1pct_ves?: number;
   igtf_taxable_usdt?: number;
   igtf_3pct_estimated_ves?: number;
+  igtf_unvalued_count?: number;
   fee_valuation_policy?: string;
   ledger_cost_drift_ves?: number;
   ledger_drift_warning?: string | null;

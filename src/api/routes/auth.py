@@ -36,7 +36,7 @@ from src.api.security import (
     verify_telegram_auth_data,
     verify_telegram_webapp_data,
 )
-from src.data.models import User
+from src.data.models import SystemState, User
 from src.data.repositories import UserRepository
 from src.integrations.google_oauth import (
     GoogleOAuthError,
@@ -1269,6 +1269,7 @@ def complete_google_login(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     clean_email = str(profile.get("email") or "").strip().lower()
+    clean_sub = str(profile.get("sub") or "").strip()
     google_name = str(profile.get("name") or "").strip() or None
 
     user_repo = UserRepository(db)
@@ -1283,18 +1284,36 @@ def complete_google_login(
             role="INVITADO",
             full_name=google_name,
             email=clean_email,
+            email_verified=True,
             is_active=True,
         )
-        user.email_verified = True  # type: ignore[assignment]
-        db.commit()
-        db.refresh(user)
+        if clean_sub:
+            db.add(SystemState(key=f"google_sub:{user.id}", value=clean_sub[:255]))
+            db.commit()
+            db.refresh(user)
     else:
         if not bool(user.email_verified):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Este correo pertenece a una cuenta sin verificar. Verifícalo por OTP antes de usar Google Sign-In.",
             )
+        sub_key = f"google_sub:{user.id}"
+        sub_state = db.query(SystemState).filter(SystemState.key == sub_key).first()
+        if sub_state is not None:
+            if clean_sub and str(sub_state.value or "").strip() != clean_sub:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="El identificador de cuenta Google no coincide con la identidad vinculada a este usuario.",
+                )
+        elif str(user.role or "").upper() == "ADMIN":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Las cuentas de administrador requieren vinculación explícita previa para iniciar sesión con Google.",
+            )
         changed = False
+        if clean_sub and sub_state is None:
+            db.add(SystemState(key=sub_key, value=clean_sub[:255]))
+            changed = True
         if google_name and not str(user.full_name or "").strip():
             user.full_name = google_name  # type: ignore[assignment]
             changed = True
@@ -1342,6 +1361,14 @@ def update_recovery_profile(
     user_repo = UserRepository(db)
     effective_settings = settings or get_settings()
 
+    initial_google_onboarding = (
+        not str(current_user.telegram_id or "").strip()
+        and not bool(current_user.recovery_key_hash)
+        and not bool(current_user.security_question)
+        and bool(str(current_user.email or "").strip())
+        and bool(current_user.email_verified)
+    )
+
     if req.full_name is not None and req.full_name.strip():
         current_user.full_name = req.full_name.strip()  # type: ignore[assignment]
 
@@ -1380,10 +1407,24 @@ def update_recovery_profile(
                     )
             elif email_changed:
                 current_user.email_verified = False  # type: ignore[assignment]
-    elif req.email_verification_token and not (req.telegram_id and req.telegram_id.strip()):
+    elif req.email_verification_token and not (req.telegram_id and req.telegram_id.strip()) and not (req.password and req.password.strip()):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Debes especificar el correo electrónico a verificar.",
+        )
+
+    def _has_valid_email_otp_token(owner_addr: str) -> bool:
+        if not req.email_verification_token or not owner_addr or not bool(current_user.email_verified):
+            return False
+        payload = decode_access_token(
+            token=req.email_verification_token,
+            secret_key=effective_settings.jwt_secret,
+            algorithm=effective_settings.JWT_ALGORITHM,
+        )
+        return bool(
+            payload
+            and payload.get("purpose") == "email_verified"
+            and str(payload.get("sub") or "").strip().lower() == owner_addr
         )
 
     if req.telegram_id is not None and req.telegram_id.strip():
@@ -1396,8 +1437,7 @@ def update_recovery_profile(
         current_tg = str(current_user.telegram_id or "").strip()
         if clean_tg != current_tg:
             owner_email = str(current_user.email or "").strip().lower()
-            is_initial_google_verified_link = (not current_tg) and bool(owner_email) and bool(current_user.email_verified)
-            if not is_initial_google_verified_link:
+            if not initial_google_onboarding:
                 if not owner_email or not bool(current_user.email_verified):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
@@ -1408,16 +1448,7 @@ def update_recovery_profile(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="Se requiere código OTP verificado en tu correo para cambiar el ID de Telegram.",
                     )
-                tg_ver_payload = decode_access_token(
-                    token=req.email_verification_token,
-                    secret_key=effective_settings.jwt_secret,
-                    algorithm=effective_settings.JWT_ALGORITHM,
-                )
-                if (
-                    not tg_ver_payload
-                    or tg_ver_payload.get("purpose") != "email_verified"
-                    or str(tg_ver_payload.get("sub") or "").strip().lower() != owner_email
-                ):
+                if not _has_valid_email_otp_token(owner_email):
                     raise HTTPException(
                         status_code=status.HTTP_400_BAD_REQUEST,
                         detail="El código OTP de verificación de correo es inválido o expiró.",
@@ -1437,6 +1468,16 @@ def update_recovery_profile(
         current_user.preferred_banks_json = _json.dumps(cleaned_banks, ensure_ascii=False)  # type: ignore[assignment]
 
     if req.password is not None and req.password.strip():
+        owner_email_pw = str(current_user.email or "").strip().lower()
+        has_valid_curr_pw = bool(
+            req.current_password
+            and AuthService.verify_password(req.current_password, str(current_user.password_hash))
+        )
+        if not initial_google_onboarding and not has_valid_curr_pw and not _has_valid_email_otp_token(owner_email_pw):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Para cambiar tu contraseña debes confirmar tu contraseña actual o verificar un código OTP por correo.",
+            )
         current_user.password_hash = AuthService.hash_password(req.password.strip())  # type: ignore[assignment]
 
     clean_q = req.security_question.strip() if req.security_question and req.security_question.strip() else None

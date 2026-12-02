@@ -13,7 +13,7 @@ from typing import Any, cast
 from src.data.models import BankVoucher, JournalEntry, Order
 from src.reporting.accounting_engine import LedgerSummary
 from src.reporting.islr_calculator import build_seniat_casillas, compute_islr_estimation
-from src.reporting.tax_engine import TradeResult, compute_kardex_wallet_and_inventory_costs
+from src.reporting.tax_engine import TaxLot, TradeResult, compute_kardex_wallet_and_inventory_costs
 
 VET_TZ = timezone(timedelta(hours=-4))
 
@@ -85,6 +85,7 @@ class PDFReporter:
         actual_final_ves: float | None = None,
         cost_method: str = "FIFO",
         bcv_rate_by_date: dict[date, float] | None = None,
+        prior_lots: list[TaxLot] | None = None,
     ) -> str:
         """Construye un informe contable PDF 1.4 multipágina estructurado sin truncar asientos."""
         now_vet = datetime.now(VET_TZ).strftime("%Y-%m-%d %H:%M:%S VET")
@@ -333,10 +334,17 @@ class PDFReporter:
         )
         init_usdt_dec = Decimal(str(float(initial_usdt or 0.0))).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
         init_cost_dec = Decimal(str(float(initial_usdt_cost_ves or 0.0))).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        if init_usdt_dec <= Decimal(0) and prior_lots:
+            init_usdt_dec = sum(
+                (Decimal(str(float(lot.crypto_amount or 0.0))) for lot in prior_lots), Decimal(0)
+            ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+            init_cost_dec = sum(
+                (Decimal(str(float(lot.total_cost_fiat or 0.0))) for lot in prior_lots), Decimal(0)
+            ).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
         if init_cost_dec <= Decimal("0.00") and init_usdt_dec > Decimal(0) and ref_bcv > 0.0:
             init_cost_dec = (init_usdt_dec * Decimal(str(ref_bcv))).quantize(Decimal("0.01"), rounding=ROUND_HALF_EVEN)
-        init_usdt_tmp = float(init_usdt_dec)
-        init_cost_tmp = float(init_cost_dec)
+        init_usdt_tmp = _d4_val(init_usdt_dec)
+        init_cost_tmp = _d2_val(init_cost_dec)
         wm_usdt_tmp = [
             m
             for m in (wallet_movements or [])
@@ -357,7 +365,7 @@ class PDFReporter:
         )
         otros_ing_usdt_tmp = _d4_val(otros_ing_usdt_dec)
         otros_egr_usdt_tmp = _d4_val(otros_egr_usdt_dec)
-        if usdt_orders or wm_usdt_tmp:
+        if usdt_orders or wm_usdt_tmp or prior_lots:
             otros_ing_ves_tmp, otros_egr_ves_tmp, fin_inv_tmp = compute_kardex_wallet_and_inventory_costs(
                 orders=usdt_orders,
                 wallet_movements=wm_usdt_tmp,
@@ -366,6 +374,7 @@ class PDFReporter:
                 bcv_rate=ref_bcv,
                 cost_method=cost_method,
                 bcv_rate_by_date=bcv_rate_by_date,
+                prior_lots=prior_lots,
             )
             if not usdt_orders and results:
                 adj_fin = Decimal(str(fin_inv_tmp)) - Decimal(str(costo_peps)) - Decimal(str(sell_crypto_fees_ves_tmp))
@@ -390,8 +399,26 @@ class PDFReporter:
             (f"CASILLAS FORMA {islr_est.form_code} (UT Bs. 43,00)", left_x + 56, "left"),
             ("MONTO (VES)", right_x - 6, "right"),
         ])
+
+        def _wrap_pdf_lines(text: str, max_width: float, font_size: float) -> list[str]:
+            words = (text or "").strip().split()
+            if not words:
+                return []
+            wrapped: list[str] = []
+            current = words[0]
+            for word in words[1:]:
+                candidate = f"{current} {word}"
+                if self._estimate_width(candidate, font_size) <= max_width:
+                    current = candidate
+                else:
+                    wrapped.append(current)
+                    current = word
+            wrapped.append(current)
+            return wrapped
+
         for idx, c_row in enumerate(casillas):
-            ensure_space(15.0)
+            note_lines = _wrap_pdf_lines(c_row.note, (right_x - 6) - (left_x + 58) - 8.0, 6.2) if c_row.note else []
+            ensure_space(14.5 + (len(note_lines) * 8.5))
             draw_table_row(
                 [
                     (c_row.item, left_x + 6, "left"),
@@ -404,19 +431,33 @@ class PDFReporter:
                 font_size=7.2,
                 row_h=13.5,
             )
+            if note_lines:
+                for n_line in note_lines:
+                    ensure_space(10.0)
+                    draw_text(left_x + 58, y + 3.0, n_line, "F1", 6.2, "0.35 0.42 0.52")
+                    y -= 8.5
+                draw_line(left_x, y + 1.0, right_x, y + 1.0, "0.92 0.94 0.96", 0.25)
 
         # =====================================================================
         # SECCION 2: ESTADO DE SITUACION FINANCIERA (BALANCE GENERAL BA VEN-NIF 12)
         # =====================================================================
-        compras_usdt = round(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "BUY"), 4)
-        compras_ves = compras_bs_tmp
-        p2p_crypto_fees = round(sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in usdt_orders), 4)
-        ventas_usdt = round(
-            sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "SELL")
-            if usdt_orders
-            else sum(float(r.crypto_amount) for r in results),
-            4,
+        compras_usdt_dec = sum(
+            (Decimal(str(float(o.crypto_amount or 0.0))) for o in usdt_orders if o.trade_type == "BUY"),
+            Decimal(0),
         )
+        p2p_crypto_fees_dec = sum(
+            (Decimal(str(float(getattr(o, "fee_crypto", 0.0) or 0.0))) for o in usdt_orders),
+            Decimal(0),
+        )
+        ventas_usdt_dec = (
+            sum((Decimal(str(float(o.crypto_amount or 0.0))) for o in usdt_orders if o.trade_type == "SELL"), Decimal(0))
+            if usdt_orders
+            else sum((Decimal(str(float(r.crypto_amount or 0.0))) for r in results), Decimal(0))
+        )
+        compras_usdt = _d4_val(compras_usdt_dec)
+        compras_ves = compras_bs_tmp
+        p2p_crypto_fees = _d4_val(p2p_crypto_fees_dec)
+        ventas_usdt = _d4_val(ventas_usdt_dec)
         init_usdt_val = init_usdt_tmp
         init_usdt_cost = init_cost_tmp
         otros_ing_usdt = otros_ing_usdt_tmp
@@ -426,15 +467,11 @@ class PDFReporter:
 
         inv_final_usdt = _d4_val(
             init_usdt_dec
-            + Decimal(str(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "BUY")))
+            + compras_usdt_dec
             + otros_ing_usdt_dec
-            - (
-                Decimal(str(sum(float(o.crypto_amount) for o in usdt_orders if o.trade_type == "SELL")))
-                if usdt_orders
-                else Decimal(str(sum(float(r.crypto_amount) for r in results)))
-            )
+            - ventas_usdt_dec
             - otros_egr_usdt_dec
-            - Decimal(str(sum(float(getattr(o, "fee_crypto", 0.0) or 0.0) for o in usdt_orders)))
+            - p2p_crypto_fees_dec
         )
         inv_final_ves = fin_inv_tmp
 

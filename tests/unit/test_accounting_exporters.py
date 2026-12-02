@@ -179,3 +179,91 @@ def test_sheets_exporter_accounting():
 
     assert success is True
     assert mock_client.open_by_key.called
+
+
+def test_excel_pdf_decimal_usdt_sums_and_pdf_casilla_notes(tmp_path):
+    import openpyxl
+
+    from src.data.models import Order
+    from src.reporting.tax_engine import TradeResult
+
+    now = datetime(2026, 11, 3, 14, 0, 0, tzinfo=UTC)
+    entries, ledgers, vouchers = sample_accounting_data()
+    orders = [
+        Order(
+            order_number="DEC-BUY-1",
+            trade_type="BUY",
+            asset="USDT",
+            fiat="VES",
+            fiat_amount=100.0,
+            crypto_amount=0.1,
+            unit_price=1000.0,
+            fee_crypto=0.01,
+            fee_fiat=10.0,
+            bcv_rate=900.0,
+            order_status="COMPLETED",
+            created_at=now,
+        ),
+        Order(
+            order_number="DEC-BUY-2",
+            trade_type="BUY",
+            asset="USDT",
+            fiat="VES",
+            fiat_amount=200.0,
+            crypto_amount=0.2,
+            unit_price=1000.0,
+            fee_crypto=0.02,
+            fee_fiat=20.0,
+            bcv_rate=900.0,
+            order_status="COMPLETED",
+            created_at=now,
+        ),
+    ]
+    tax_results = [
+        TradeResult(
+            order_number="DEC-SELL-1",
+            trade_type="SELL",
+            crypto_amount=0.1,
+            sell_price_fiat=1100.0,
+            total_revenue_fiat=110.0,
+            acquisition_cost_fiat=100.0,
+            fee_fiat=0.0,
+            net_profit_fiat=10.0,
+            bcv_rate=900.0,
+            net_profit_usd=0.01,
+            created_at=now,
+        )
+    ]
+
+    xlsx_path = str(tmp_path / "decimal_kardex.xlsx")
+    ExcelReporter.generate_accounting_report(
+        journal_entries=entries,
+        ledger_summaries=ledgers,
+        vouchers=vouchers,
+        output_path=xlsx_path,
+        tax_results=tax_results,
+        orders=orders,
+        period="2026-11",
+        bcv_rate=900.0,
+    )
+    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    ws_kardex = wb["Kardex Inventario USDT"]
+    kardex_map = {ws_kardex.cell(r, 1).value: ws_kardex.cell(r, 2).value for r in range(2, ws_kardex.max_row + 1)}
+    assert kardex_map["(+) Compras P2P USDT"] == 0.3
+    assert kardex_map["(-) Comisiones P2P Binance (USDT)"] == 0.03
+
+    pdf_path = str(tmp_path / "notes_casillas.pdf")
+    PDFReporter(rif="V-18500123-4").generate_accounting_pdf(
+        journal_entries=entries,
+        ledger_summaries=ledgers,
+        vouchers=vouchers,
+        output_path=pdf_path,
+        tax_results=tax_results,
+        orders=orders,
+        period="2026-11",
+        bcv_rate=900.0,
+    )
+    with open(pdf_path, "rb") as pdf_f:
+        pdf_bytes = pdf_f.read().decode("latin1", errors="ignore")
+    assert "Bs. 33.282,00 con UT Bs. 43" in pdf_bytes
+    assert "Papel de trabajo referencial" in pdf_bytes

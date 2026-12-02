@@ -170,15 +170,28 @@ def sync_binance_orders(
             detail=result.error_message or "Error sincronizando con Binance API.",
         )
 
+    import json as _json
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from src.data.models import FiscalPeriodSnapshot, SystemState
+    from src.reporting.accounting_engine import AccountingEngine
+
+    vet_tz = timezone(timedelta(hours=-4))
+    vet_now = datetime.now(UTC).astimezone(vet_tz)
+    pending_key = f"pending_retro_adj:{uid if uid is not None else 0}"
+    pending_row = db.query(SystemState).filter(SystemState.key == pending_key).first()
+    pending_periods: set[tuple[int, int]] = set()
+    if pending_row and pending_row.value:
+        try:
+            for item_p in _json.loads(str(pending_row.value)):
+                if isinstance(item_p, str) and "-" in item_p:
+                    py, pm = item_p.split("-", 1)
+                    pending_periods.add((int(py), int(pm)))
+        except (ValueError, TypeError):
+            pass
+
+    affected_months: set[tuple[int, int]] = set(pending_periods)
     if result.orders_inserted > 0 or result.orders_updated > 0 or result.reconciled_vouchers > 0:
-        from datetime import UTC, datetime, timedelta, timezone
-
-        from src.data.models import FiscalPeriodSnapshot
-        from src.reporting.accounting_engine import AccountingEngine
-
-        vet_tz = timezone(timedelta(hours=-4))
-        vet_now = datetime.now(UTC).astimezone(vet_tz)
-        affected_months: set[tuple[int, int]] = set()
         if req.year is not None and req.month is not None:
             affected_months.add((int(req.year), int(req.month)))
         for ord_item in result.orders or []:
@@ -190,15 +203,25 @@ def sync_binance_orders(
         if not affected_months:
             affected_months.add((vet_now.year, vet_now.month))
 
+    if affected_months:
         eng = AccountingEngine(db=db, user_id=uid)
-        for target_y, target_m in sorted(affected_months):
-            per_str = f"{target_y}-{target_m:02d}"
-            snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == per_str)
-            if uid is not None:
-                snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == uid)
-            if snap_q.first() is not None:
-                continue
-            eng.reconcile_retroactive_sell_adjustments(target_y, target_m)
+        remaining_pending: set[tuple[int, int]] = set(affected_months)
+        try:
+            for target_y, target_m in sorted(affected_months):
+                per_str = f"{target_y:04d}-{target_m:02d}"
+                snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == per_str)
+                if uid is not None:
+                    snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == uid)
+                if snap_q.first() is None:
+                    eng.reconcile_retroactive_sell_adjustments(target_y, target_m)
+                remaining_pending.discard((target_y, target_m))
+        finally:
+            if pending_row is not None:
+                if remaining_pending:
+                    pending_row.value = _json.dumps(sorted(f"{y:04d}-{m:02d}" for y, m in remaining_pending))  # type: ignore[assignment]
+                else:
+                    db.delete(pending_row)
+                db.commit()
 
     parts = [f"Sincronización completada ({result.effective_days}d): {result.orders_inserted} nuevas órdenes"]
     if result.orders_updated > 0:

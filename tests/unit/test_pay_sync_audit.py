@@ -221,3 +221,22 @@ def test_sync_binance_pay_syncs_time_extracts_pay_out_and_surfaces_warnings(db_s
     )
     assert len(saved_wds) == 2
     assert sorted(float(w.amount) for w in saved_wds) == [8.0, 12.5]
+
+
+def test_binance_client_full_page_stall_raises_runtime_error():
+    client = BinanceP2PClient(api_key="k", private_key_pem="")
+    client.sync_time = MagicMock(return_value=0)  # type: ignore[method-assign]
+
+    stalled_batch = [
+        {
+            "transactionId": "SAME-TX",
+            "transactionTime": 1791000000000,
+            "currency": "USDT",
+            "amount": "1.00",
+        }
+        for _ in range(100)
+    ]
+    client._fetch_pay_transactions_page = MagicMock(return_value=stalled_batch)  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="FAIL-CLOSED"):
+        client.get_pay_transactions(limit=100)
