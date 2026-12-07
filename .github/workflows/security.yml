@@ -22,7 +22,7 @@ jobs:
     name: Gitleaks Secret Detection (Fail-Closed)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -47,7 +47,7 @@ jobs:
     env:
       CODEQL_EXTRACTOR_PYTHON_ANALYSIS_VERSION: "3.12"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -73,7 +73,7 @@ jobs:
     name: Pip-Audit Vulnerability Scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v7
@@ -115,7 +115,7 @@ jobs:
     name: Trivy Dependencies (Node/Python) & Docker Config
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Setup Trivy (GPG-Signed Official Repo)
         uses: ./.github/actions/setup-trivy
@@ -183,7 +183,7 @@ jobs:
           - service: dashboard
             dockerfile: docker/Dockerfile.dashboard
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
