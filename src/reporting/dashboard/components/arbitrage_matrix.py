@@ -227,9 +227,9 @@ def render_maker_calculator(st_module: Any = None) -> None:
 
         with col_bank:
             include_pago_movil = st.checkbox(
-                "Incluir Comisión Bancaria (0.30% Pago Móvil en ambas patas)",
+                "Incluir Comisión Bancaria (0.30% Pago Móvil solo al comprar)",
                 value=True,
-                help="Los bancos en Venezuela cobran 0.30% por Pago Móvil interbancario tanto al fondear como al transferir.",
+                help="La banca venezolana cobra hasta 0.30% al enviar bolívares (compra); recibir bolívares al vender es 0%.",
             )
             bank_fee_pct = 0.003 if include_pago_movil else 0.0
 

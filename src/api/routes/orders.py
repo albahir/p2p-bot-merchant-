@@ -15,7 +15,7 @@ from src.api.schemas.orders import (
 )
 from src.core.binance_history_syncer import BinanceHistorySyncer
 from src.data.models import User
-from src.data.repositories import OrderRepository
+from src.data.repositories import OrderRepository, parse_vet_date_bounds
 from src.security.file_guards import MAX_ORDERS_UPLOAD_BYTES, read_upload_bounded
 
 router = APIRouter(prefix="/api/orders", tags=["Órdenes P2P"])
@@ -42,32 +42,13 @@ def list_orders(
     search: Annotated[str | None, Query(description="Búsqueda por número de orden, contraparte o banco")] = None,
 ) -> OrderListResponse:
     """Retorna el listado paginado y filtrado de órdenes registradas por el operador autenticado."""
-    from datetime import UTC, datetime, timedelta, timezone
-    from datetime import date as date_cls
-
-    vet_tz = timezone(timedelta(hours=-4))
-    start_dt: datetime | None = None
-    end_dt: datetime | None = None
-
-    if date_from and date_from.strip():
-        try:
-            d_from = date_cls.fromisoformat(date_from.strip())
-            start_dt = datetime(d_from.year, d_from.month, d_from.day, 0, 0, 0, tzinfo=vet_tz).astimezone(UTC).replace(tzinfo=None)
-        except ValueError as err:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Formato inválido para date_from (use YYYY-MM-DD).",
-            ) from err
-
-    if date_to and date_to.strip():
-        try:
-            d_to = date_cls.fromisoformat(date_to.strip())
-            end_dt = datetime(d_to.year, d_to.month, d_to.day, 23, 59, 59, 999999, tzinfo=vet_tz).astimezone(UTC).replace(tzinfo=None)
-        except ValueError as err:
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail="Formato inválido para date_to (use YYYY-MM-DD).",
-            ) from err
+    try:
+        start_dt, end_dt = parse_vet_date_bounds(date_from, date_to)
+    except ValueError as err:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(err),
+        ) from err
 
     uid = int(current_user.id) if current_user and current_user.id is not None else None
     repo = OrderRepository(db, user_id=uid)
@@ -86,11 +67,26 @@ def list_orders(
         max_amount=max_amount,
         sort_by=sort_by,
     )
+    comp_count, vol_usdt, vol_ves, avg_px = repo.get_completed_aggregates(
+        trade_type=trade_type,
+        order_status=order_status,
+        start_date=start_dt,
+        end_date=end_dt,
+        search=search,
+        user_id=uid,
+        payment_method=payment_method,
+        min_amount=min_amount,
+        max_amount=max_amount,
+    )
 
     return OrderListResponse(
         total=total,
         page=page,
         page_size=page_size,
+        filtered_completed_count=comp_count,
+        filtered_volume_usdt=vol_usdt,
+        filtered_volume_ves=vol_ves,
+        filtered_avg_unit_price=avg_px,
         items=[OrderItemResponse.model_validate(o) for o in items],
     )
 
@@ -173,6 +169,59 @@ def sync_binance_orders(
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail=result.error_message or "Error sincronizando con Binance API.",
         )
+
+    import json as _json
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from src.data.models import FiscalPeriodSnapshot, SystemState
+    from src.reporting.accounting_engine import AccountingEngine
+
+    vet_tz = timezone(timedelta(hours=-4))
+    vet_now = datetime.now(UTC).astimezone(vet_tz)
+    pending_key = f"pending_retro_adj:{uid if uid is not None else 0}"
+    pending_row = db.query(SystemState).filter(SystemState.key == pending_key).first()
+    pending_periods: set[tuple[int, int]] = set()
+    if pending_row and pending_row.value:
+        try:
+            for item_p in _json.loads(str(pending_row.value)):
+                if isinstance(item_p, str) and "-" in item_p:
+                    py, pm = item_p.split("-", 1)
+                    pending_periods.add((int(py), int(pm)))
+        except (ValueError, TypeError):
+            pass
+
+    affected_months: set[tuple[int, int]] = set(pending_periods)
+    if result.orders_inserted > 0 or result.orders_updated > 0 or result.reconciled_vouchers > 0:
+        if req.year is not None and req.month is not None:
+            affected_months.add((int(req.year), int(req.month)))
+        for ord_item in result.orders or []:
+            dt_ord = getattr(ord_item, "created_at", None)
+            if dt_ord is not None:
+                aware = dt_ord.replace(tzinfo=UTC) if dt_ord.tzinfo is None else dt_ord
+                vet_dt = aware.astimezone(vet_tz)
+                affected_months.add((vet_dt.year, vet_dt.month))
+        if not affected_months:
+            affected_months.add((vet_now.year, vet_now.month))
+
+    if affected_months:
+        eng = AccountingEngine(db=db, user_id=uid)
+        remaining_pending: set[tuple[int, int]] = set(affected_months)
+        try:
+            for target_y, target_m in sorted(affected_months):
+                per_str = f"{target_y:04d}-{target_m:02d}"
+                snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == per_str)
+                if uid is not None:
+                    snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == uid)
+                if snap_q.first() is None:
+                    eng.reconcile_retroactive_sell_adjustments(target_y, target_m)
+                remaining_pending.discard((target_y, target_m))
+        finally:
+            if pending_row is not None:
+                if remaining_pending:
+                    pending_row.value = _json.dumps(sorted(f"{y:04d}-{m:02d}" for y, m in remaining_pending))  # type: ignore[assignment]
+                else:
+                    db.delete(pending_row)
+                db.commit()
 
     parts = [f"Sincronización completada ({result.effective_days}d): {result.orders_inserted} nuevas órdenes"]
     if result.orders_updated > 0:

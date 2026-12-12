@@ -10,11 +10,14 @@ from sqlalchemy.orm import Session
 from src.api.deps import get_db
 from src.api.schemas.spreads import (
     ArbitrageMatrixResponse,
+    BatchPanelsRequest,
+    BatchPanelsResponse,
     BCVHistoryItemResponse,
     BCVRateResponse,
     BestArbitrageItem,
     FilteredOrderbookResponse,
     OrderbookAdItem,
+    PanelOrderbookResponse,
     RateQuoteItem,
 )
 from src.core.spread_monitor import SpreadMonitor
@@ -281,6 +284,59 @@ def get_filtered_orderbook(
         sell_ads=[OrderbookAdItem(**ad) for ad in data["sell_ads"]],
         source=data["source"],
         timestamp=data["timestamp"],
+    )
+
+
+@router.post("/panels", response_model=BatchPanelsResponse)
+def get_batch_orderbook_panels(
+    payload: BatchPanelsRequest,
+) -> BatchPanelsResponse:
+    """Consulta en lote (con deduplicación y concurrencia controlada) múltiples paneles P2P independientes."""
+    spread_mon = SpreadMonitor()
+    raw_panels = [
+        {
+            "panel_id": item.panel_id,
+            "asset": item.asset,
+            "fiat": item.fiat,
+            "trade_type": item.trade_type,
+            "bank": item.bank,
+            "banks": item.banks,
+            "amount_ves": item.amount_ves,
+            "amount_usdt": item.amount_usdt,
+            "merchant_only": item.merchant_only,
+            "hide_promoted": item.hide_promoted,
+            "sort_by": item.sort_by,
+            "rows": item.rows,
+        }
+        for item in payload.panels
+    ]
+    results = spread_mon.fetch_multi_panels(raw_panels)
+    return BatchPanelsResponse(
+        panels=[
+            PanelOrderbookResponse(
+                panel_id=res["panel_id"],
+                asset=res["asset"],
+                fiat=res["fiat"],
+                trade_type=res["trade_type"],
+                bank_filter=res["bank_filter"],
+                pay_types=res["pay_types"],
+                trans_amount_ves=res["trans_amount_ves"],
+                merchant_only=res["merchant_only"],
+                hide_promoted=res["hide_promoted"],
+                sort_by=res["sort_by"],
+                total_ads=res["total_ads"],
+                best_price=res["best_price"],
+                vwap_price=res["vwap_price"],
+                visible_liquidity_crypto=res["visible_liquidity_crypto"],
+                verified_count=res["verified_count"],
+                unverified_count=res["unverified_count"],
+                ads=[OrderbookAdItem(**ad) for ad in res["ads"]],
+                source=res["source"],
+                timestamp=res["timestamp"],
+            )
+            for res in results
+        ],
+        timestamp=datetime.now(UTC),
     )
 
 

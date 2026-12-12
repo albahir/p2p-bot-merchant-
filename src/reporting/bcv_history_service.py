@@ -30,11 +30,14 @@ class BCVHistoryService:
         self,
         db_session: Session,
         bcv_live_service: BCVService | None = None,
+        *,
+        auto_commit: bool = True,
     ):
         self.db = db_session
         self.repo = BCVHistoryRepository(self.db)
         self.live_service = bcv_live_service or BCVService()
         self._seed_checked = False
+        self.auto_commit = auto_commit
 
     def seed_historical_rates_if_missing(self) -> int:
         """Siembra las tasas históricas oficiales del BCV desde el JSON local sin sobrescribir registros existentes."""
@@ -81,10 +84,14 @@ class BCVHistoryService:
 
         if inserted > 0:
             try:
-                self.db.commit()
+                if self.auto_commit:
+                    self.db.commit()
+                else:
+                    self.db.flush()
                 logger.info("Seed BCV histórico completado: %d fechas valor oficiales cargadas.", inserted)
             except SQLAlchemyError as exc:
-                self.db.rollback()
+                if self.auto_commit:
+                    self.db.rollback()
                 logger.warning("Error persistiendo seed histórico BCV: %s", exc)
                 return 0
         return inserted
@@ -148,7 +155,9 @@ class BCVHistoryService:
 
             is_future_fecha_valor = parsed_fv is not None and parsed_fv > effective_date
             try:
-                if is_future_fecha_valor and parsed_fv is not None:
+                if not self.auto_commit:
+                    pass
+                elif is_future_fecha_valor and parsed_fv is not None:
                     # Regla legal BCV: la tasa publicada por la tarde con Fecha Valor futura
                     # se persiste únicamente bajo su fecha futura sin sobrescribir la tasa vigente de hoy.
                     self.repo.upsert_rate(

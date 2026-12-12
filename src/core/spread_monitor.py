@@ -10,10 +10,13 @@ import httpx
 logger = logging.getLogger("spread_monitor")
 
 _ORDERBOOK_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+_PANEL_ADS_CACHE: dict[tuple[Any, ...], tuple[float, tuple[int, list[dict[str, Any]], str]]] = {}
 _VOLUME_QUOTES_CACHE: dict[tuple[Any, ...], tuple[float, list["BankRateQuote"]]] = {}
 _REF_RATE_CACHE: dict[str, tuple[float, float]] = {}
 CACHE_TTL_SECONDS: float = 12.0
 REF_RATE_TTL_SECONDS: float = 30.0
+ALLOWED_P2P_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", "BNB", "ETH"})
+ALLOWED_P2P_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
 
 
 @dataclass
@@ -76,21 +79,21 @@ class SpreadMonitor:
         crypto_amount: float,
         buy_price: float,
         sell_price: float,
-        binance_maker_fee_pct: float = 0.0035,  # 0.35% estándar Maker
-        bank_fee_pct: float = 0.003,            # 0.30% comisión interbancaria Pago Móvil
+        binance_maker_fee_pct: float = 0.0025,  # 0.25% base oficial VES Maker
+        bank_fee_pct: float = 0.003,            # 0.30% comisión interbancaria al enviar Bs (BUY)
     ) -> NetProfitCalculation:
-        """Calcula la ganancia neta real descontando comisiones de Binance y comisiones bancarias."""
+        """Calcula la ganancia neta real descontando comisiones de Binance y comisión bancaria saliente (BUY)."""
         gross_buy = crypto_amount * buy_price
         gross_sell = crypto_amount * sell_price
 
         # Comisión de Binance (en VES equivalente sobre la venta o por anuncio)
         binance_fee = gross_sell * binance_maker_fee_pct
 
-        # Comisiones bancarias (0.3% al enviar Bs en compra y 0.3% al recibir o transferir)
+        # Banca venezolana: 0.30% solo al enviar bolívares en compra (BUY); recepción en venta (SELL) es 0%.
         bank_fee_buy = gross_buy * bank_fee_pct
-        bank_fee_sell = gross_sell * bank_fee_pct
+        bank_fee_sell = 0.0
 
-        total_costs_ves = gross_buy + binance_fee + bank_fee_buy + bank_fee_sell
+        total_costs_ves = gross_buy + binance_fee + bank_fee_buy
         net_profit_ves = round(gross_sell - total_costs_ves, 2)
 
         # Retorno equivalente en USDT (recomprando a la tasa de compra)
@@ -344,6 +347,9 @@ class SpreadMonitor:
             "tesoro": "Banco del Tesoro",
             "bfc": "BFC",
             "bfc banco fondo común": "BFC",
+            "bfc banco fondo comun": "BFC",
+            "banco fondo comun": "BFC",
+            "banco fondo común": "BFC",
             "banco activo": "Banco Activo",
             "banco plaza": "Banco Plaza",
             "venezolano de crédito": "Banco Venezolano de Crédito",
@@ -1004,60 +1010,24 @@ class SpreadMonitor:
             raw_sell_total = int(getattr(sell_resp, "total", 0) or 0)
 
             for item in buy_resp.data:
-                price_f = float(item.adv.price or 0.0)
-                if price_f <= 0:
-                    continue
-                min_ves = float(item.adv.minSingleTransAmount or 0.0)
-                max_ves = float(item.adv.maxSingleTransAmount or 0.0)
-                surplus = float(item.adv.surplusAmount or 0.0)
-                norm_banks = [self._normalize_bank_name(b) for b in item.bank_names]
-                buy_ads.append({
-                    "adv_no": item.adv.advNo,
-                    "trade_type": "BUY",
-                    "price": round(price_f, 2),
-                    "surplus_usdt": round(surplus, 2),
-                    "min_ves": round(min_ves, 2),
-                    "max_ves": round(max_ves, 2),
-                    "min_usdt": round(min_ves / price_f, 2) if price_f > 0 else 0.0,
-                    "max_usdt": round(max_ves / price_f, 2) if price_f > 0 else 0.0,
-                    "nick_name": item.advertiser.nickName,
-                    "month_orders": int(item.advertiser.monthOrderCount or 0),
-                    "finish_rate_pct": round(float(item.advertiser.monthFinishRate or 0.0) * 100, 1),
-                    "is_merchant": (
-                        item.advertiser.userType == "merchant"
-                        or int(item.advertiser.monthOrderCount or 0) >= 300
-                        or merchant_only
-                    ),
-                    "banks": norm_banks,
-                })
+                serialized_buy = self._serialize_orderbook_ad(
+                    item=item,
+                    trade_type="BUY",
+                    asset="USDT",
+                    fiat="VES",
+                )
+                if serialized_buy is not None:
+                    buy_ads.append(serialized_buy)
 
             for item in sell_resp.data:
-                price_f = float(item.adv.price or 0.0)
-                if price_f <= 0:
-                    continue
-                min_ves = float(item.adv.minSingleTransAmount or 0.0)
-                max_ves = float(item.adv.maxSingleTransAmount or 0.0)
-                surplus = float(item.adv.surplusAmount or 0.0)
-                norm_banks = [self._normalize_bank_name(b) for b in item.bank_names]
-                sell_ads.append({
-                    "adv_no": item.adv.advNo,
-                    "trade_type": "SELL",
-                    "price": round(price_f, 2),
-                    "surplus_usdt": round(surplus, 2),
-                    "min_ves": round(min_ves, 2),
-                    "max_ves": round(max_ves, 2),
-                    "min_usdt": round(min_ves / price_f, 2) if price_f > 0 else 0.0,
-                    "max_usdt": round(max_ves / price_f, 2) if price_f > 0 else 0.0,
-                    "nick_name": item.advertiser.nickName,
-                    "month_orders": int(item.advertiser.monthOrderCount or 0),
-                    "finish_rate_pct": round(float(item.advertiser.monthFinishRate or 0.0) * 100, 1),
-                    "is_merchant": (
-                        item.advertiser.userType == "merchant"
-                        or int(item.advertiser.monthOrderCount or 0) >= 300
-                        or merchant_only
-                    ),
-                    "banks": norm_banks,
-                })
+                serialized_sell = self._serialize_orderbook_ad(
+                    item=item,
+                    trade_type="SELL",
+                    asset="USDT",
+                    fiat="VES",
+                )
+                if serialized_sell is not None:
+                    sell_ads.append(serialized_sell)
         except (httpx.RequestError, RuntimeError, ValueError, KeyError, OSError, TypeError) as e:
             logger.warning(f"Fallo consultando orderbook filtrado Binance P2P ({e})")
             source_label = "error_fallback"
@@ -1105,7 +1075,7 @@ class SpreadMonitor:
                 crypto_amount=safe_usdt,
                 buy_price=best_sell_price,
                 sell_price=best_buy_price,
-                binance_maker_fee_pct=0.0035,
+                binance_maker_fee_pct=0.0025,
                 bank_fee_pct=0.0,
             )
             effective_spread_ves = maker_spread_ves
@@ -1190,6 +1160,435 @@ class SpreadMonitor:
             _ORDERBOOK_CACHE[fast_cache_key] = (now_ts, result)
 
         return result
+
+    def _serialize_orderbook_ad(
+        self,
+        item: Any,
+        trade_type: str,
+        asset: str = "USDT",
+        fiat: str = "VES",
+    ) -> dict[str, Any] | None:
+        """Convierte un BinanceSearchOrderItem validado a diccionario tipado sin falsos positivos de verificación."""
+        price_f = float(item.adv.price or 0.0)
+        if price_f <= 0:
+            return None
+        min_ves = float(item.adv.minSingleTransAmount or 0.0)
+        max_ves = float(item.adv.maxSingleTransAmount or 0.0)
+        surplus = float(item.adv.surplusAmount or 0.0)
+        norm_banks = [self._normalize_bank_name(b) for b in item.bank_names]
+
+        user_type = str(getattr(item.advertiser, "userType", "") or "").strip().lower()
+        user_identity = str(getattr(item.advertiser, "userIdentity", "") or "").strip().upper()
+        adv_classify = str(getattr(item.adv, "classify", "") or "").strip().lower()
+
+        is_pro_merchant = (
+            user_type in ("promerchant", "pro_merchant")
+            or user_identity in ("PRO_MERCHANT", "SHIELD_MERCHANT", "BLOCK_MERCHANT")
+            or adv_classify == "profession"
+        )
+        is_verified_merchant = (
+            is_pro_merchant
+            or user_type == "merchant"
+            or "MERCHANT" in user_identity
+        )
+
+        priv_desc = getattr(item.adv, "privilegeDesc", None)
+        priv_type = getattr(item.adv, "privilegeType", None)
+        is_promoted = bool((isinstance(priv_desc, str) and priv_desc.strip()) or priv_type is not None)
+
+        raw_pos = getattr(item.advertiser, "positiveRate", None)
+        pos_pct = round(float(raw_pos) * 100.0, 1) if raw_pos is not None else None
+
+        raw_pay_limit = getattr(item.adv, "payTimeLimit", None)
+        pay_limit_min = int(raw_pay_limit) if raw_pay_limit is not None else None
+
+        raw_tradable = getattr(item.adv, "isTradable", None)
+        is_tradable = True if raw_tradable is None else bool(raw_tradable)
+
+        return {
+            "adv_no": str(item.adv.advNo),
+            "trade_type": trade_type,
+            "asset": asset,
+            "fiat": fiat,
+            "price": round(price_f, 2),
+            "surplus_usdt": round(surplus, 2),
+            "min_ves": round(min_ves, 2),
+            "max_ves": round(max_ves, 2),
+            "min_usdt": round(min_ves / price_f, 2) if price_f > 0 else 0.0,
+            "max_usdt": round(max_ves / price_f, 2) if price_f > 0 else 0.0,
+            "nick_name": str(item.advertiser.nickName),
+            "month_orders": int(item.advertiser.monthOrderCount or 0),
+            "finish_rate_pct": round(float(item.advertiser.monthFinishRate or 0.0) * 100, 1),
+            "is_merchant": is_verified_merchant,
+            "is_pro_merchant": is_pro_merchant,
+            "is_promoted": is_promoted,
+            "positive_rate_pct": pos_pct,
+            "pay_time_limit_min": pay_limit_min,
+            "is_tradable": is_tradable,
+            "banks": norm_banks,
+        }
+
+    def _resolve_panel_pay_types(self, bank: str | None, banks: list[str] | None) -> tuple[str, list[str]]:
+        """Resuelve filtro único o múltiple de métodos de pago a códigos oficiales Binance P2P."""
+        if banks:
+            resolved: list[str] = []
+            labels: list[str] = []
+            for raw_b in banks:
+                clean_b = (raw_b or "").strip()
+                if not clean_b or clean_b.lower() == "todos":
+                    continue
+                labels.append(clean_b)
+                for code in self.resolve_binance_pay_types(clean_b):
+                    if code not in resolved:
+                        resolved.append(code)
+            label_str = ", ".join(labels) if labels else "Todos"
+            return label_str, resolved
+
+        clean_bank = bank.strip() if bank and bank.strip() else "Todos"
+        return clean_bank, self.resolve_binance_pay_types(clean_bank)
+
+    def _fetch_raw_panel_upstream(
+        self,
+        *,
+        asset: str,
+        fiat: str,
+        trade_type: str,
+        pay_types: list[str],
+        trans_amount_ves: float,
+        merchant_only: bool,
+        rows: int,
+        client: Any | None = None,
+    ) -> tuple[int, list[dict[str, Any]], str]:
+        """Ejecuta (o recupera de caché TTL) una consulta de un solo lado en Binance P2P."""
+        now_ts = time.monotonic()
+        cache_key = (
+            asset,
+            fiat,
+            trade_type,
+            tuple(sorted(pay_types)),
+            round(trans_amount_ves, -1),
+            bool(merchant_only),
+            rows,
+        )
+        if client is None:
+            cached = _PANEL_ADS_CACHE.get(cache_key)
+            if cached and (now_ts - cached[0]) < CACHE_TTL_SECONDS:
+                return cached[1]
+
+        from src.core.binance_client import BinanceP2PClient
+
+        owns_client = client is None
+        active_client: Any = BinanceP2PClient() if client is None else client
+        ads: list[dict[str, Any]] = []
+        raw_total = 0
+        source_label = "binance_bapi"
+        trans_arg: float | None = trans_amount_ves if trans_amount_ves > 0 else None
+
+        try:
+            resp = active_client.search_p2p_ads(
+                asset=asset,
+                fiat=fiat,
+                trade_type=trade_type,
+                rows=rows,
+                pay_types=pay_types,
+                trans_amount=trans_arg,
+                merchant_check=merchant_only,
+                use_public_bapi=True,
+            )
+            raw_total = int(getattr(resp, "total", 0) or 0)
+            for item in resp.data:
+                serialized = self._serialize_orderbook_ad(
+                    item=item,
+                    trade_type=trade_type,
+                    asset=asset,
+                    fiat=fiat,
+                )
+                if serialized is not None:
+                    ads.append(serialized)
+        except (httpx.RequestError, RuntimeError, ValueError, KeyError, OSError, TypeError) as e:
+            logger.warning(f"Fallo consultando panel P2P ({asset}/{fiat} {trade_type}): {e}")
+            source_label = "error_fallback"
+        finally:
+            if owns_client and isinstance(active_client, BinanceP2PClient):
+                active_client.close()
+
+        payload = (raw_total, ads, source_label)
+        if client is None and ads:
+            _PANEL_ADS_CACHE[cache_key] = (now_ts, payload)
+        return payload
+
+    def _build_panel_response(
+        self,
+        *,
+        panel_id: str,
+        asset: str,
+        fiat: str,
+        trade_type: str,
+        bank_filter: str,
+        pay_types: list[str],
+        trans_amount_ves: float,
+        merchant_only: bool,
+        hide_promoted: bool,
+        sort_by: str,
+        raw_total: int,
+        raw_ads: list[dict[str, Any]],
+        source_label: str,
+    ) -> dict[str, Any]:
+        """Aplica filtros locales (promocionados, ordenamiento) y calcula liquidez y métricas del panel."""
+        working = [dict(ad) for ad in raw_ads]
+        if hide_promoted:
+            working = [ad for ad in working if not ad.get("is_promoted")]
+
+        norm_sort = (sort_by or "PRICE").strip().upper()
+        if norm_sort == "ORDERS":
+            working.sort(key=lambda a: (int(a.get("month_orders") or 0), float(a.get("finish_rate_pct") or 0.0)), reverse=True)
+        elif norm_sort == "COMPLETION":
+            working.sort(key=lambda a: (float(a.get("finish_rate_pct") or 0.0), int(a.get("month_orders") or 0)), reverse=True)
+        else:
+            norm_sort = "PRICE"
+            # Preservar anuncios promocionados arriba si existen (tal cual Binance), ordenando orgánicos por punta
+            promo = [a for a in working if a.get("is_promoted")]
+            organic = [a for a in working if not a.get("is_promoted")]
+            organic.sort(key=lambda a: float(a["price"]), reverse=(trade_type == "SELL"))
+            working = [*promo, *organic]
+
+        organic_candidates = [a for a in working if not a.get("is_promoted")]
+        if organic_candidates:
+            best_price = (
+                min(float(a["price"]) for a in organic_candidates)
+                if trade_type == "BUY"
+                else max(float(a["price"]) for a in organic_candidates)
+            )
+        elif working:
+            best_price = float(working[0]["price"])
+        else:
+            best_price = 0.0
+
+        total_liq = round(sum(float(a.get("surplus_usdt") or 0.0) for a in working), 2)
+        weighted_sum = sum(float(a["price"]) * float(a.get("surplus_usdt") or 0.0) for a in working)
+        vwap_price = round(weighted_sum / total_liq, 2) if total_liq > 0 else round(best_price, 2)
+        verified_count = sum(1 for a in working if a.get("is_merchant"))
+        unverified_count = len(working) - verified_count
+
+        return {
+            "panel_id": panel_id,
+            "asset": asset,
+            "fiat": fiat,
+            "trade_type": trade_type,
+            "bank_filter": bank_filter,
+            "pay_types": pay_types,
+            "trans_amount_ves": round(trans_amount_ves, 2),
+            "merchant_only": bool(merchant_only),
+            "hide_promoted": bool(hide_promoted),
+            "sort_by": norm_sort,
+            "total_ads": max(raw_total, len(working)),
+            "best_price": round(best_price, 2),
+            "vwap_price": vwap_price,
+            "visible_liquidity_crypto": total_liq,
+            "verified_count": verified_count,
+            "unverified_count": unverified_count,
+            "ads": working,
+            "source": source_label,
+            "timestamp": datetime.now(UTC),
+        }
+
+    def fetch_single_panel_ads(
+        self,
+        panel_id: str = "panel-1",
+        asset: str = "USDT",
+        fiat: str = "VES",
+        trade_type: str = "BUY",
+        bank: str = "Todos",
+        banks: list[str] | None = None,
+        amount_ves: float | None = None,
+        amount_usdt: float | None = None,
+        merchant_only: bool = False,
+        hide_promoted: bool = False,
+        sort_by: str = "PRICE",
+        rows: int = 10,
+        client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Consulta un panel individual estilo Binance P2P con filtros independientes y métricas de liquidez."""
+        norm_asset = (asset or "USDT").strip().upper()
+        if norm_asset not in ALLOWED_P2P_ASSETS:
+            norm_asset = "USDT"
+        norm_fiat = (fiat or "VES").strip().upper()
+        if norm_fiat not in ALLOWED_P2P_FIATS:
+            norm_fiat = "VES"
+        norm_side = "SELL" if str(trade_type or "").strip().upper() == "SELL" else "BUY"
+        safe_rows = max(1, min(int(rows or 10), 20))
+        bank_label, pay_types = self._resolve_panel_pay_types(bank, banks)
+
+        trans_ves = float(amount_ves) if (amount_ves is not None and float(amount_ves) > 0) else 0.0
+        if trans_ves <= 0 and amount_usdt is not None and float(amount_usdt) > 0:
+            now_ts = time.monotonic()
+            base_quotes = _VOLUME_QUOTES_CACHE.get(("binance", 0.0, False))
+            ref_cached = _REF_RATE_CACHE.get(norm_fiat)
+            ref_rate = 0.0
+            if base_quotes and base_quotes[1]:
+                ref_rate = float(base_quotes[1][0].buy_rate or 0.0)
+            elif ref_cached and (now_ts - ref_cached[0]) < REF_RATE_TTL_SECONDS:
+                ref_rate = float(ref_cached[1] or 0.0)
+            if ref_rate > 0:
+                trans_ves = round(float(amount_usdt) * ref_rate, 2)
+
+        raw_total, raw_ads, source_label = self._fetch_raw_panel_upstream(
+            asset=norm_asset,
+            fiat=norm_fiat,
+            trade_type=norm_side,
+            pay_types=pay_types,
+            trans_amount_ves=trans_ves,
+            merchant_only=bool(merchant_only),
+            rows=safe_rows,
+            client=client,
+        )
+        return self._build_panel_response(
+            panel_id=str(panel_id or "panel-1"),
+            asset=norm_asset,
+            fiat=norm_fiat,
+            trade_type=norm_side,
+            bank_filter=bank_label,
+            pay_types=pay_types,
+            trans_amount_ves=trans_ves,
+            merchant_only=bool(merchant_only),
+            hide_promoted=bool(hide_promoted),
+            sort_by=sort_by,
+            raw_total=raw_total,
+            raw_ads=raw_ads,
+            source_label=source_label,
+        )
+
+    def fetch_multi_panels(
+        self,
+        panels: list[dict[str, Any]],
+        client: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        """Hidrata múltiples paneles independientes (7 por defecto o más) deduplicando consultas idénticas."""
+        if not panels:
+            return []
+
+        from src.core.binance_client import BinanceP2PClient
+
+        prepared: list[dict[str, Any]] = []
+        unique_keys: dict[tuple[Any, ...], dict[str, Any]] = {}
+
+        for idx, cfg in enumerate(panels[:16]):
+            norm_asset = str(cfg.get("asset") or "USDT").strip().upper()
+            if norm_asset not in ALLOWED_P2P_ASSETS:
+                norm_asset = "USDT"
+            norm_fiat = str(cfg.get("fiat") or "VES").strip().upper()
+            if norm_fiat not in ALLOWED_P2P_FIATS:
+                norm_fiat = "VES"
+            norm_side = "SELL" if str(cfg.get("trade_type") or "BUY").strip().upper() == "SELL" else "BUY"
+            safe_rows = max(1, min(int(cfg.get("rows") or 10), 20))
+            bank_label, pay_types = self._resolve_panel_pay_types(
+                cfg.get("bank"),
+                cfg.get("banks"),
+            )
+            raw_amt_ves = cfg.get("amount_ves")
+            trans_ves = float(raw_amt_ves) if (raw_amt_ves is not None and float(raw_amt_ves) > 0) else 0.0
+            merch_only = bool(cfg.get("merchant_only", False))
+            hide_promo = bool(cfg.get("hide_promoted", False))
+            sort_by = str(cfg.get("sort_by") or "PRICE")
+            panel_id = str(cfg.get("panel_id") or f"panel-{idx + 1}")
+
+            upstream_key = (
+                norm_asset,
+                norm_fiat,
+                norm_side,
+                tuple(sorted(pay_types)),
+                round(trans_ves, -1),
+                merch_only,
+                safe_rows,
+            )
+            unique_keys.setdefault(
+                upstream_key,
+                {
+                    "asset": norm_asset,
+                    "fiat": norm_fiat,
+                    "trade_type": norm_side,
+                    "pay_types": pay_types,
+                    "trans_amount_ves": trans_ves,
+                    "merchant_only": merch_only,
+                    "rows": safe_rows,
+                },
+            )
+            prepared.append(
+                {
+                    "panel_id": panel_id,
+                    "asset": norm_asset,
+                    "fiat": norm_fiat,
+                    "trade_type": norm_side,
+                    "bank_filter": bank_label,
+                    "pay_types": pay_types,
+                    "trans_amount_ves": trans_ves,
+                    "merchant_only": merch_only,
+                    "hide_promoted": hide_promo,
+                    "sort_by": sort_by,
+                    "upstream_key": upstream_key,
+                }
+            )
+
+        owns_client = client is None
+        shared_client = BinanceP2PClient() if owns_client else client
+        upstream_results: dict[tuple[Any, ...], tuple[int, list[dict[str, Any]], str]] = {}
+
+        try:
+            if owns_client and len(unique_keys) > 1:
+                with ThreadPoolExecutor(max_workers=min(4, len(unique_keys))) as pool:
+                    fut_map = {
+                        u_key: pool.submit(
+                            self._fetch_raw_panel_upstream,
+                            asset=u_params["asset"],
+                            fiat=u_params["fiat"],
+                            trade_type=u_params["trade_type"],
+                            pay_types=u_params["pay_types"],
+                            trans_amount_ves=u_params["trans_amount_ves"],
+                            merchant_only=u_params["merchant_only"],
+                            rows=u_params["rows"],
+                            client=None,
+                        )
+                        for u_key, u_params in unique_keys.items()
+                    }
+                    for u_key, fut in fut_map.items():
+                        upstream_results[u_key] = fut.result()
+            else:
+                for u_key, u_params in unique_keys.items():
+                    upstream_results[u_key] = self._fetch_raw_panel_upstream(
+                        asset=u_params["asset"],
+                        fiat=u_params["fiat"],
+                        trade_type=u_params["trade_type"],
+                        pay_types=u_params["pay_types"],
+                        trans_amount_ves=u_params["trans_amount_ves"],
+                        merchant_only=u_params["merchant_only"],
+                        rows=u_params["rows"],
+                        client=shared_client if not owns_client else None,
+                    )
+        finally:
+            if owns_client and isinstance(shared_client, BinanceP2PClient):
+                shared_client.close()
+
+        output: list[dict[str, Any]] = []
+        for item in prepared:
+            raw_total, raw_ads, source_label = upstream_results[item["upstream_key"]]
+            output.append(
+                self._build_panel_response(
+                    panel_id=item["panel_id"],
+                    asset=item["asset"],
+                    fiat=item["fiat"],
+                    trade_type=item["trade_type"],
+                    bank_filter=item["bank_filter"],
+                    pay_types=item["pay_types"],
+                    trans_amount_ves=item["trans_amount_ves"],
+                    merchant_only=item["merchant_only"],
+                    hide_promoted=item["hide_promoted"],
+                    sort_by=item["sort_by"],
+                    raw_total=raw_total,
+                    raw_ads=raw_ads,
+                    source_label=source_label,
+                )
+            )
+        return output
 
     def get_market_quotes(self, client: Any | None = None, use_sandbox: bool = True) -> list[BankRateQuote]:
         """Obtiene cotizaciones de mercado en tiempo real o genera instantáneas calibradas."""

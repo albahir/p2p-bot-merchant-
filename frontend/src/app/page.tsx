@@ -6,20 +6,20 @@ import { AppShell } from "@/components/app-shell";
 import { BankAmountInput } from "@/components/bank-amount-input";
 import { BankLogo } from "@/components/bank-logo";
 import { BinanceTierBadge } from "@/components/binance-tier-badge";
+import { P2PWatchBoard } from "@/components/p2p-watch-board";
 import { PerspectiveToggle } from "@/components/perspective-toggle";
 import { usePerspective } from "@/lib/perspective-context";
 import {
   DEFAULT_VES_BASE_MAKER_FEE_PCT,
   MERCHANT_TIERS,
   MerchantTier,
+  OrderRole,
   calculateP2PCycle,
   formatFeePct,
 } from "@/lib/p2p-calculator";
-import { computeBookFlowSummary, dedupeCanonicalBanks } from "@/lib/matrix-utils";
 import {
   ArbitrageMatrix,
   BCVRates,
-  FilteredOrderbook,
   RateQuote,
   VENEZUELAN_BANK_CATALOG,
   bankMatchesProfile,
@@ -30,7 +30,6 @@ import {
   getCachedApiResponse,
   getCachedUserBanks,
   getCurrentUser,
-  getFilteredOrderbook,
   getUserBanksSettings,
   resolveUserBankBalance,
   saveUserBanksSettings,
@@ -57,6 +56,48 @@ interface ComputedRoute {
   availableBuyVes: number;
   capitalRequiredVes: number;
   hasSufficientBalance: boolean;
+}
+
+function resolveBestExitRoute(params: {
+  sourceQuote: RateQuote;
+  candidates: RateQuote[];
+  amountUsdt: number;
+  perspective: OrderRole;
+  merchantTier: MerchantTier;
+  customMakerFeePct: number;
+}): { bestTargetBank: string; bestTargetSellRate: number; bestNetVes: number } {
+  const { sourceQuote, candidates, amountUsdt, perspective, merchantTier, customMakerFeePct } = params;
+  let bestTargetBank = sourceQuote.bank_name;
+  let bestTargetSellRate = sourceQuote.sell_rate;
+  let bestNetVes = Number.NEGATIVE_INFINITY;
+
+  if (sourceQuote.buy_rate <= 0) {
+    return { bestTargetBank, bestTargetSellRate, bestNetVes };
+  }
+
+  for (const candidate of candidates) {
+    if (candidate.sell_rate <= 0) continue;
+    const same = candidate.bank_name === sourceQuote.bank_name;
+    const candidateSim = calculateP2PCycle({
+      capitalUsdt: amountUsdt,
+      buyRate: sourceQuote.buy_rate,
+      sellRate: candidate.sell_rate,
+      buyRole: perspective,
+      sellRole: perspective,
+      cycleDirection: "VES_USDT_VES",
+      bankTransferType: same ? "SAME_BANK" : "INTERBANK_PM",
+      merchantTier,
+      baseMakerFeePct: DEFAULT_VES_BASE_MAKER_FEE_PCT,
+      customMakerFeePct,
+      cyclesPerDay: 1,
+    });
+    if (candidateSim.netProfitVes > bestNetVes) {
+      bestNetVes = candidateSim.netProfitVes;
+      bestTargetBank = candidate.bank_name;
+      bestTargetSellRate = candidate.sell_rate;
+    }
+  }
+  return { bestTargetBank, bestTargetSellRate, bestNetVes };
 }
 
 const BANK_FILTERS = [
@@ -99,10 +140,9 @@ export default function SpreadMatrixPage() {
   const [showMobileFilters, setShowMobileFilters] = useState<boolean>(false);
 
   const [matrix, setMatrix] = useState<ArbitrageMatrix | null>(initialMatrix);
-  const [orderbook, setOrderbook] = useState<FilteredOrderbook | null>(null);
   const [bcv, setBcv] = useState<BCVRates | null>(initialBcv);
   const [loading, setLoading] = useState<boolean>(!initialMatrix);
-  const [orderbookLoading, setOrderbookLoading] = useState<boolean>(true);
+  const [boardRefreshKey, setBoardRefreshKey] = useState<number>(0);
   const [error, setError] = useState<string | null>(null);
   const [pinnedBanks, setPinnedBanks] = useState<string[]>([]);
   const [merchantTier, setMerchantTier] = useState<MerchantTier>("STANDARD");
@@ -237,25 +277,10 @@ export default function SpreadMatrixPage() {
     }
   }, [debouncedUsdt, merchantOnly]);
 
-  const fetchOrderbookData = useCallback(async () => {
-    try {
-      const orderbookData = await getFilteredOrderbook({
-        amount_usdt: debouncedUsdt,
-        bank: selectedBankChip,
-        merchant_only: merchantOnly,
-        rows: 8,
-      });
-      if (orderbookData) setOrderbook(orderbookData);
-    } catch {
-      // Silencioso en fallo parcial de libro de órdenes
-    } finally {
-      setOrderbookLoading(false);
-    }
-  }, [debouncedUsdt, merchantOnly, selectedBankChip]);
-
   const fetchMarketData = useCallback(async () => {
-    await Promise.all([fetchMatrixData(), fetchOrderbookData()]);
-  }, [fetchMatrixData, fetchOrderbookData]);
+    setBoardRefreshKey((k) => k + 1);
+    await fetchMatrixData();
+  }, [fetchMatrixData]);
 
   useEffect(() => {
     setLoading(true);
@@ -263,13 +288,6 @@ export default function SpreadMatrixPage() {
     const interval = setInterval(() => fetchMatrixData(), 20000);
     return () => clearInterval(interval);
   }, [fetchMatrixData]);
-
-  useEffect(() => {
-    setOrderbookLoading(true);
-    fetchOrderbookData();
-    const interval = setInterval(() => fetchOrderbookData(), 20000);
-    return () => clearInterval(interval);
-  }, [fetchOrderbookData]);
 
   useWebSocket((msg) => {
     if (msg.type === "spread_update" && msg.data) {
@@ -954,428 +972,19 @@ export default function SpreadMatrixPage() {
           </div>
         </section>
 
-        {/* SECCIÓN 1: LIBRO DE ANUNCIOS EN VIVO ADAPTADO A LA PERSPECTIVA ACTIVA (MAKER vs TAKER) */}
-        {(spreadViewMode === "AMBOS" || spreadViewMode === "PRECIO") && (() => {
-          // En Binance P2P:
-          // - orderbook.sell_ads (pestaña Vender) = Comerciantes COMPRANDO USDT (Tu Compra Maker / Tu Venta Taker)
-          // - orderbook.buy_ads (pestaña Comprar) = Comerciantes VENDIENDO USDT (Tu Venta Maker / Tu Compra Taker)
-          const entryAds = isMaker ? orderbook?.sell_ads || [] : orderbook?.buy_ads || [];
-          const exitAds = isMaker ? orderbook?.buy_ads || [] : orderbook?.sell_ads || [];
-          const entryBestPrice = isMaker
-            ? orderbook?.best_sell_price || 0
-            : orderbook?.best_buy_price || 0;
-          const exitBestPrice = isMaker
-            ? orderbook?.best_buy_price || 0
-            : orderbook?.best_sell_price || 0;
-          const totalEntryAds = isMaker
-            ? orderbook?.total_sell_ads ?? entryAds.length
-            : orderbook?.total_buy_ads ?? entryAds.length;
-          const totalExitAds = isMaker
-            ? orderbook?.total_buy_ads ?? exitAds.length
-            : orderbook?.total_sell_ads ?? exitAds.length;
-          const primarySpreadPct = isMaker
-            ? orderbook?.maker_spread_pct ?? 0
-            : orderbook?.taker_spread_pct ?? 0;
-          const primarySpreadVes = isMaker
-            ? orderbook?.maker_spread_ves ?? 0
-            : orderbook?.taker_spread_ves ?? 0;
-          const secondarySpreadPct = isMaker
-            ? orderbook?.taker_spread_pct ?? 0
-            : orderbook?.maker_spread_pct ?? 0;
-          const secondarySpreadVes = isMaker
-            ? orderbook?.taker_spread_ves ?? 0
-            : orderbook?.maker_spread_ves ?? 0;
-
-          return (
-          <section className="rounded-xl bg-surface-container-low border border-[#1e2430] overflow-hidden space-y-4 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#1e2430]">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="material-symbols-outlined text-[19px] text-primary">
-                  candlestick_chart
-                </span>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
-                  <span>Libro de anuncios</span>
-                  <span className="px-2 py-0.5 rounded bg-primary-container/20 text-primary text-[10px] font-mono inline-flex items-center gap-1.5">
-                    {selectedBankChip !== "Todos" && (
-                      <BankLogo bankName={selectedBankChip} size={14} />
-                    )}
-                    <span>
-                      {selectedBankChip} • {amountUsdt} USDT
-                    </span>
-                  </span>
-                </h2>
-              </div>
-
-              {orderbook && entryBestPrice > 0 && exitBestPrice > 0 && (
-                <Link
-                  href={`/calculator?buyBank=${encodeURIComponent(
-                    selectedBankChip === "Todos" ? "Pago Móvil" : selectedBankChip
-                  )}&buyRate=${entryBestPrice.toFixed(2)}&sellBank=${encodeURIComponent(
-                    selectedBankChip === "Todos" ? "Pago Móvil" : selectedBankChip
-                  )}&sellRate=${exitBestPrice.toFixed(2)}&amount=${amountUsdt}&role=${perspective}`}
-                  className="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-mono font-bold flex items-center gap-1.5 hover:brightness-110 transition-[filter] duration-150"
-                >
-                  <span>Simular</span>
-                  <span className="material-symbols-outlined text-[15px]">calculate</span>
-                </Link>
-              )}
-            </div>
-
-            {/* Tarjetas de Puntas y Spread por Precio según perspectiva */}
-            {orderbook && (
-              <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 sm:gap-3">
-                <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
-                  <div className="text-[10px] font-mono uppercase text-slate-400 truncate">
-                    {isMaker ? "Tu compra" : "Compra directa"}
-                  </div>
-                  <div className="mt-1 text-base sm:text-lg font-mono font-bold text-tertiary tabular-nums truncate">
-                    {entryBestPrice > 0 ? `Bs. ${entryBestPrice.toFixed(2)}` : "--"}
-                  </div>
-                  <div className="text-[10px] sm:text-[11px] font-mono text-slate-400 truncate">
-                    {entryAds[0]
-                      ? `${isMaker ? "Comp: " : ""}${entryAds[0].nick_name} (${entryAds[0].finish_rate_pct}%)`
-                      : "Sin anuncios"}
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
-                  <div className="text-[10px] font-mono uppercase text-slate-400 truncate">
-                    {isMaker ? "Tu venta" : "Venta directa"}
-                  </div>
-                  <div className="mt-1 text-base sm:text-lg font-mono font-bold text-primary tabular-nums truncate">
-                    {exitBestPrice > 0 ? `Bs. ${exitBestPrice.toFixed(2)}` : "--"}
-                  </div>
-                  <div className="text-[10px] sm:text-[11px] font-mono text-slate-400 truncate">
-                    {exitAds[0]
-                      ? `${isMaker ? "Comp: " : ""}${exitAds[0].nick_name} (${exitAds[0].finish_rate_pct}%)`
-                      : "Sin anuncios"}
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-lg bg-surface-container border border-primary-container/35 min-w-0">
-                  <div className="text-[10px] font-mono uppercase text-primary truncate">
-                    {isMaker ? "Margen Maker" : "Margen Taker"}
-                  </div>
-                  <div
-                    className={`mt-1 text-sm sm:text-lg font-mono font-bold tabular-nums truncate ${
-                      primarySpreadPct > 0 ? "text-tertiary" : "text-error"
-                    }`}
-                  >
-                    {primarySpreadPct >= 0 ? "+" : ""}
-                    {primarySpreadPct.toFixed(2)}% (
-                    {primarySpreadVes >= 0 ? "+" : ""}Bs.{" "}
-                    {primarySpreadVes.toFixed(2)})
-                  </div>
-                  <div className="text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-                    C: {entryBestPrice.toFixed(2)} → V: {exitBestPrice.toFixed(2)}
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
-                  <div className="text-[10px] font-mono uppercase text-slate-400 truncate">
-                    {isMaker ? "Ref. Taker" : "Ref. Maker"}
-                  </div>
-                  <div
-                    className={`mt-1 text-sm sm:text-lg font-mono font-bold tabular-nums truncate ${
-                      secondarySpreadPct > 0 ? "text-tertiary" : "text-error"
-                    }`}
-                  >
-                    {secondarySpreadPct >= 0 ? "+" : ""}
-                    {secondarySpreadPct.toFixed(2)}% (
-                    {secondarySpreadVes >= 0 ? "+" : ""}Bs.{" "}
-                    {secondarySpreadVes.toFixed(2)})
-                  </div>
-                  <div className="text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-                    Óptimo:{" "}
-                    <strong className={orderbook.net_profit_ves >= 0 ? "text-tertiary" : "text-error"}>
-                      {orderbook.net_profit_ves >= 0 ? "+" : ""}Bs.{" "}
-                      {orderbook.net_profit_ves.toFixed(2)}
-                    </strong>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {/* Comportamiento del Mercado por Banco: Conteo de Órdenes Compra vs Venta */}
-            {orderbook && (() => {
-              const totalBuy = orderbook.total_buy_ads ?? orderbook.buy_ads.length;
-              const totalSell = orderbook.total_sell_ads ?? orderbook.sell_ads.length;
-              const flow = computeBookFlowSummary({
-                totalBuyAds: totalBuy,
-                totalSellAds: totalSell,
-                isMaker,
-              });
-              const pressureBadgeClass =
-                flow.tone === "buy"
-                  ? "bg-tertiary/15 text-tertiary border-tertiary/30"
-                  : flow.tone === "sell"
-                  ? "bg-primary-container/15 text-primary border-primary-container/30"
-                  : "bg-surface-container text-slate-300 border-[#263042]";
-
-              return (
-                <div className="p-3 rounded-lg bg-surface-container-lowest border border-[#1e2430] space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="material-symbols-outlined text-[16px] text-secondary">
-                        stacked_bar_chart
-                      </span>
-                      <span className="font-semibold text-white">
-                        Flujo en {selectedBankChip}:
-                      </span>
-                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                        {flow.totalAds.toLocaleString("es-VE")} anuncios
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <span className="text-[11px] font-mono tabular-nums text-tertiary font-semibold">
-                        {isMaker ? "Comprando" : "Ofertas compra"}:{" "}
-                        {flow.totalAds > 0
-                          ? `${flow.leftCount.toLocaleString("es-VE")} (${flow.leftPct.toFixed(1)}%)`
-                          : "—"}
-                      </span>
-                      <span className="text-slate-600">•</span>
-                      <span className="text-[11px] font-mono tabular-nums text-primary font-semibold">
-                        {isMaker ? "Vendiendo" : "Demandas venta"}:{" "}
-                        {flow.totalAds > 0
-                          ? `${flow.rightCount.toLocaleString("es-VE")} (${flow.rightPct.toFixed(1)}%)`
-                          : "—"}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded border text-[10px] font-mono font-semibold ${pressureBadgeClass}`}
-                      >
-                        {flow.badgeLabel}
-                      </span>
-                    </div>
-                  </div>
-                  {flow.totalAds > 0 && (
-                    <div
-                      className="w-full h-2 rounded-full bg-surface-container overflow-hidden flex"
-                      aria-label="Proporción de anuncios en el libro"
-                    >
-                      <div
-                        className="h-full bg-tertiary transition-[width] duration-300"
-                        style={{
-                          width: `${Math.min(100, Math.max(0, flow.leftPct))}%`,
-                        }}
-                      />
-                      <div
-                        className="h-full bg-primary-container transition-[width] duration-300"
-                        style={{
-                          width: `${Math.min(100, Math.max(0, flow.rightPct))}%`,
-                        }}
-                      />
-                    </div>
-                  )}
-                  {(orderbook.buy_month_orders_sum !== undefined ||
-                    orderbook.sell_month_orders_sum !== undefined) && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-400 tabular-nums">
-                      <span>
-                        {isMaker ? "Comp. compra:" : "Top ofertas:"}{" "}
-                        {(isMaker ? orderbook.sell_merchants_count : orderbook.buy_merchants_count) ?? 0} verif. •{" "}
-                        {((isMaker ? orderbook.sell_month_orders_sum : orderbook.buy_month_orders_sum) ?? 0).toLocaleString("es-VE")} órds/mes
-                      </span>
-                      <span>
-                        {isMaker ? "Comp. venta:" : "Top demandas:"}{" "}
-                        {(isMaker ? orderbook.buy_merchants_count : orderbook.sell_merchants_count) ?? 0} verif. •{" "}
-                        {((isMaker ? orderbook.buy_month_orders_sum : orderbook.sell_month_orders_sum) ?? 0).toLocaleString("es-VE")} órds/mes
-                      </span>
-                    </div>
-                  )}
-                </div>
-              );
-            })()}
-
-            {/* Dos Columnas adaptadas a Maker (competencia) o Taker (directo) */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              {/* Columna Izquierda: ENTRADA (COMPRA DE USDT) */}
-              <div className="rounded-lg bg-surface-container-lowest border border-[#1e2430] overflow-hidden">
-                <div className="px-3.5 py-2.5 bg-tertiary/10 border-b border-[#1e2430] flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="w-2 h-2 rounded-full bg-tertiary shrink-0" />
-                    <span className="text-xs font-bold text-white truncate">
-                      {isMaker
-                        ? "Compra · Competencia"
-                        : "Comprar USDT (Ofertas)"}
-                    </span>
-                  </div>
-                  <span className="text-[10px] font-mono text-tertiary tabular-nums shrink-0">
-                    {totalEntryAds > entryAds.length
-                      ? `${entryAds.length} de ${totalEntryAds.toLocaleString("es-VE")}`
-                      : `${totalEntryAds} anunc.`}
-                  </span>
-                </div>
-
-                <div className="divide-y divide-[#1e2430]/70 max-h-80 overflow-y-auto">
-                  {orderbookLoading && !orderbook ? (
-                    <div className="p-6 text-center text-xs font-mono text-slate-400">
-                      Filtrando libro en Binance P2P...
-                    </div>
-                  ) : !entryAds.length ? (
-                    <div className="p-6 text-center text-xs font-mono text-slate-400">
-                      No hay anuncios para {amountUsdt} USDT en {selectedBankChip}.
-                    </div>
-                  ) : (
-                    entryAds.map((ad, i) => (
-                      <div
-                        key={`entry-${ad.adv_no}-${i}`}
-                        className="p-3 hover:bg-surface-container/60 transition-colors flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-semibold text-white truncate">
-                              {ad.nick_name}
-                            </span>
-                            {ad.is_merchant && (
-                              <span
-                                className="material-symbols-outlined text-[14px] text-amber-400"
-                                title="Comerciante Verificado Binance P2P"
-                              >
-                                verified
-                              </span>
-                            )}
-                            <span className="text-[10px] font-mono text-slate-400">
-                              {ad.month_orders} órds • {ad.finish_rate_pct}%
-                            </span>
-                          </div>
-                          <div className="mt-1 text-[11px] font-mono text-slate-400 tabular-nums">
-                            Disp: <strong className="text-slate-200">{ad.surplus_usdt.toFixed(2)} USDT</strong> • Límite:{" "}
-                            <span className="text-slate-300">
-                              Bs. {ad.min_ves.toLocaleString("es-VE")} – Bs.{" "}
-                              {ad.max_ves.toLocaleString("es-VE")}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex items-center gap-1 flex-wrap">
-                            {dedupeCanonicalBanks(ad.banks).map((b) => (
-                              <span
-                                key={`entry-${ad.adv_no}-${b}`}
-                                className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-300 inline-flex items-center gap-1"
-                              >
-                                <BankLogo bankName={b} size={13} />
-                                <span>{b}</span>
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="text-right shrink-0">
-                          <div className="text-sm font-mono font-bold text-tertiary tabular-nums">
-                            Bs. {ad.price.toFixed(2)}
-                          </div>
-                          <Link
-                            href={`/calculator?buyBank=${encodeURIComponent(
-                              ad.banks[0] || selectedBankChip
-                            )}&buyRate=${ad.price.toFixed(2)}&sellBank=${encodeURIComponent(
-                              exitAds[0]?.banks[0] || ad.banks[0] || selectedBankChip
-                            )}&sellRate=${(exitBestPrice || ad.price).toFixed(
-                              2
-                            )}&amount=${amountUsdt}&role=${perspective}`}
-                            className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-tertiary/15 hover:bg-tertiary/25 text-tertiary text-[10px] font-mono font-semibold"
-                          >
-                            {isMaker ? "Fijar compra" : "Comprar"}
-                          </Link>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-
-              {/* Columna Derecha: SALIDA (VENTA DE USDT) */}
-              <div className="rounded-lg bg-surface-container-lowest border border-[#1e2430] overflow-hidden">
-                <div className="px-3.5 py-2.5 bg-primary-container/10 border-b border-[#1e2430] flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <span className="w-2 h-2 rounded-full bg-primary shrink-0" />
-                    <span className="text-xs font-bold text-white truncate">
-                      {isMaker
-                        ? "Venta · Competencia"
-                        : "Vender USDT (Demandas)"}
-                    </span>
-                  </div>
-                  <span className="text-[10px] font-mono text-primary tabular-nums shrink-0">
-                    {totalExitAds > exitAds.length
-                      ? `${exitAds.length} de ${totalExitAds.toLocaleString("es-VE")}`
-                      : `${totalExitAds} anunc.`}
-                  </span>
-                </div>
-
-                <div className="divide-y divide-[#1e2430]/70 max-h-80 overflow-y-auto">
-                  {orderbookLoading && !orderbook ? (
-                    <div className="p-6 text-center text-xs font-mono text-slate-400">
-                      Filtrando libro en Binance P2P...
-                    </div>
-                  ) : !exitAds.length ? (
-                    <div className="p-6 text-center text-xs font-mono text-slate-400">
-                      No hay anuncios para {amountUsdt} USDT en {selectedBankChip}.
-                    </div>
-                  ) : (
-                    exitAds.map((ad, i) => (
-                      <div
-                        key={`exit-${ad.adv_no}-${i}`}
-                        className="p-3 hover:bg-surface-container/60 transition-colors flex items-center justify-between gap-3 text-xs"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="font-semibold text-white truncate">
-                              {ad.nick_name}
-                            </span>
-                            {ad.is_merchant && (
-                              <span
-                                className="material-symbols-outlined text-[14px] text-amber-400"
-                                title="Comerciante Verificado Binance P2P"
-                              >
-                                verified
-                              </span>
-                            )}
-                            <span className="text-[10px] font-mono text-slate-400">
-                              {ad.month_orders} órds • {ad.finish_rate_pct}%
-                            </span>
-                          </div>
-                          <div className="mt-1 text-[11px] font-mono text-slate-400 tabular-nums">
-                            Disp: <strong className="text-slate-200">{ad.surplus_usdt.toFixed(2)} USDT</strong> • Límite:{" "}
-                            <span className="text-slate-300">
-                              Bs. {ad.min_ves.toLocaleString("es-VE")} – Bs.{" "}
-                              {ad.max_ves.toLocaleString("es-VE")}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex items-center gap-1 flex-wrap">
-                            {dedupeCanonicalBanks(ad.banks).map((b) => (
-                              <span
-                                key={`exit-${ad.adv_no}-${b}`}
-                                className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-300 inline-flex items-center gap-1"
-                              >
-                                <BankLogo bankName={b} size={13} />
-                                <span>{b}</span>
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="text-right shrink-0">
-                          <div className="text-sm font-mono font-bold text-primary tabular-nums">
-                            Bs. {ad.price.toFixed(2)}
-                          </div>
-                          <Link
-                            href={`/calculator?buyBank=${encodeURIComponent(
-                              dedupeCanonicalBanks(entryAds[0]?.banks || ad.banks)[0] || selectedBankChip
-                            )}&buyRate=${(entryBestPrice || ad.price).toFixed(
-                              2
-                            )}&sellBank=${encodeURIComponent(
-                              dedupeCanonicalBanks(ad.banks)[0] || selectedBankChip
-                            )}&sellRate=${ad.price.toFixed(2)}&amount=${amountUsdt}&role=${perspective}`}
-                            className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded bg-primary-container/20 hover:bg-primary-container/30 text-primary text-[10px] font-mono font-semibold"
-                          >
-                            {isMaker ? "Fijar venta" : "Vender"}
-                          </Link>
-                        </div>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </div>
-          </section>
-          );
-        })()}
+        {/* SECCIÓN 1: TABLERO MULTI-PANEL BINANCE P2P (7 PANELES POR DEFECTO + FILTROS INDEPENDIENTES) */}
+        {(spreadViewMode === "AMBOS" || spreadViewMode === "PRECIO") && (
+          <P2PWatchBoard
+            perspective={perspective === "MAKER" ? "MAKER" : "TAKER"}
+            isMaker={isMaker}
+            amountUsdt={amountUsdt}
+            externalRefreshKey={boardRefreshKey}
+            fallbackBuyBank={optimalRoute?.buyBank}
+            fallbackBuyRate={optimalRoute?.buyRate}
+            fallbackSellBank={optimalRoute?.sellBank}
+            fallbackSellRate={optimalRoute?.sellRate}
+          />
+        )}
 
         {/* SECCIÓN 2: SPREAD POR BANCO (MATRIZ INTERBANCARIA) */}
         {(spreadViewMode === "AMBOS" || spreadViewMode === "BANCO") && (
@@ -1443,26 +1052,14 @@ export default function SpreadMatrixPage() {
                     : uniqueQuotes.length
                     ? uniqueQuotes
                     : [q];
-                  let bestTargetBank = q.bank_name;
-                  let bestTargetSellRate = q.sell_rate;
-                  let bestNetVes = hasBothSides ? intraProfitVes : Number.NEGATIVE_INFINITY;
-
-                  if (q.buy_rate > 0) {
-                    for (const candidate of allQuotes) {
-                      if (candidate.sell_rate <= 0) continue;
-                      const same = candidate.bank_name === q.bank_name;
-                      const feeVes = same ? 0 : amountUsdt * q.buy_rate * 0.003;
-                      const netCandidate =
-                        amountUsdt * candidate.sell_rate -
-                        amountUsdt * q.buy_rate -
-                        feeVes;
-                      if (netCandidate > bestNetVes) {
-                        bestNetVes = netCandidate;
-                        bestTargetBank = candidate.bank_name;
-                        bestTargetSellRate = candidate.sell_rate;
-                      }
-                    }
-                  }
+                  const { bestTargetBank, bestTargetSellRate } = resolveBestExitRoute({
+                    sourceQuote: q,
+                    candidates: allQuotes,
+                    amountUsdt,
+                    perspective: perspective as OrderRole,
+                    merchantTier,
+                    customMakerFeePct,
+                  });
 
                   const simHref = `/calculator?buyBank=${encodeURIComponent(
                     q.bank_name
@@ -1627,26 +1224,14 @@ export default function SpreadMatrixPage() {
                       : uniqueQuotes.length
                       ? uniqueQuotes
                       : [q];
-                    let bestTargetBank = q.bank_name;
-                    let bestTargetSellRate = q.sell_rate;
-                    let bestNetVes = hasBothSides ? intraProfitVes : Number.NEGATIVE_INFINITY;
-
-                    if (q.buy_rate > 0) {
-                      for (const candidate of allQuotes) {
-                        if (candidate.sell_rate <= 0) continue;
-                        const same = candidate.bank_name === q.bank_name;
-                        const feeVes = same ? 0 : amountUsdt * q.buy_rate * 0.003;
-                        const netCandidate =
-                          amountUsdt * candidate.sell_rate -
-                          amountUsdt * q.buy_rate -
-                          feeVes;
-                        if (netCandidate > bestNetVes) {
-                          bestNetVes = netCandidate;
-                          bestTargetBank = candidate.bank_name;
-                          bestTargetSellRate = candidate.sell_rate;
-                        }
-                      }
-                    }
+                    const { bestTargetBank, bestTargetSellRate } = resolveBestExitRoute({
+                      sourceQuote: q,
+                      candidates: allQuotes,
+                      amountUsdt,
+                      perspective: perspective as OrderRole,
+                      merchantTier,
+                      customMakerFeePct,
+                    });
 
                     const simHref = `/calculator?buyBank=${encodeURIComponent(
                       q.bank_name

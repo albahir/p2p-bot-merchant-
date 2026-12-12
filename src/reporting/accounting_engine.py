@@ -7,14 +7,26 @@ así como la consolidación mensual del Libro Mayor con saldos iniciales y final
 
 import calendar
 import hashlib
+import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any, cast
 
 from sqlalchemy.orm import Session
 
-from src.data.models import BankVoucher, JournalEntry, Order, WalletMovement
+from src.data.models import (
+    AccountingPeriodBalance,
+    BankVoucher,
+    JournalEntry,
+    Order,
+    WalletMovement,
+)
 from src.data.repositories import JournalEntryRepository, _apply_user_scope
+from src.reporting.bcv_history_service import BCVHistoryService
+from src.reporting.islr_calculator import extract_wallet_unit_cost_ves
+from src.reporting.tax_engine import FIFOCostMethod, TaxLot
+
+logger = logging.getLogger("accounting_engine")
 
 
 @dataclass
@@ -69,15 +81,799 @@ class AccountingEngine:
 
     ACCOUNT_BANCO_VES = "1.1.01"
     ACCOUNT_USDT_ASSET = "1.1.05"
+    ACCOUNT_REVENUE_P2P = "4.1.01"
     ACCOUNT_BANK_FEE = "5.2.01"
     ACCOUNT_BINANCE_FEE = "5.1.02"
     ACCOUNT_UNMATCHED_DEBIT = "5.2.02"
+    ACCOUNT_PENDING_CRYPTO_FEE = "2.1.08"
     ACCOUNT_UNMATCHED_CREDIT = "2.1.09"
+    ACCOUNT_COGS_P2P = "6.1.01"
 
     def __init__(self, db: Session, user_id: int | None = None):
         self.db = db
         self.user_id = user_id
         self.journal_repo = JournalEntryRepository(db, user_id=user_id)
+        self.last_inventory_warnings: list[str] = []
+
+    def _append_journal_lines(
+        self,
+        lines: list[dict[str, Any]],
+        dt: datetime,
+        default_ref: str,
+        *,
+        eff_uid: int | None,
+        voucher_id: int | None = None,
+        order_number: str | None = None,
+        entry_number: int | None = None,
+        prev_hash: str | None = None,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Persiste líneas balanceadas en el Libro Diario encadenado con SHA-256."""
+        if not lines:
+            return []
+        eff_entry_num = entry_number if entry_number is not None else self.journal_repo.get_next_entry_number()
+        if prev_hash is not None:
+            current_prev_hash = prev_hash
+        else:
+            last_entry = self.journal_repo.get_last_entry()
+            current_prev_hash = str(last_entry.entry_hash) if last_entry else "0" * 64
+
+        created: list[JournalEntry] = []
+        for idx, line in enumerate(lines):
+            safe_ref = str(line.get("reference") or default_ref)[:50]
+            safe_acc_name = str(line["account_name"])[:100]
+            debit_val = round(float(line["debit"]), 2)
+            credit_val = round(float(line["credit"]), 2)
+            entry_hash = self._compute_hash(
+                prev_hash=current_prev_hash,
+                entry_number=eff_entry_num,
+                date_time=dt,
+                account_code=str(line["account_code"]),
+                debit=debit_val,
+                credit=credit_val,
+                reference=safe_ref,
+            )
+            entry = JournalEntry(
+                user_id=eff_uid,
+                entry_number=eff_entry_num,
+                date_time=dt,
+                account_code=str(line["account_code"]),
+                account_name=safe_acc_name,
+                debit=debit_val,
+                credit=credit_val,
+                reference=safe_ref,
+                description=str(line["description"]),
+                voucher_id=voucher_id,
+                order_number=order_number,
+                prev_hash=current_prev_hash,
+                entry_hash=entry_hash,
+            )
+            saved = self.journal_repo.create_entry(
+                entry,
+                auto_commit=(auto_commit and idx == len(lines) - 1),
+            )
+            created.append(saved)
+            current_prev_hash = entry_hash
+        return created
+
+    def _load_period_fifo_inputs(
+        self,
+        year: int,
+        month: int,
+        eff_uid: int | None,
+        *,
+        up_to_utc: datetime | None = None,
+        fallback_bcv: float = 0.0,
+    ) -> tuple[list[TaxLot], list[Order], list[WalletMovement], dict[date, float], float]:
+        """Carga lotes iniciales, órdenes COMPLETED, movimientos USDT y mapa BCV VET del período."""
+        period_str = f"{year:04d}-{month:02d}"
+        cfg_q = self.db.query(AccountingPeriodBalance).filter(AccountingPeriodBalance.period == period_str)
+        if eff_uid is not None:
+            cfg_q = cfg_q.filter(AccountingPeriodBalance.user_id == eff_uid)
+        cfg_row = cfg_q.first()
+
+        cutoff_date = cast(date | None, cfg_row.cutoff_start_date) if cfg_row is not None else None
+        period_start_utc, period_end_utc = self._period_window(year, month, cutoff_date)
+        eff_end_utc = up_to_utc if up_to_utc is not None else period_end_utc
+
+        cfg_bcv = float(getattr(cfg_row, "bcv_day1_rate", 0.0) or 0.0) if cfg_row is not None else 0.0
+        eff_bcv = cfg_bcv if cfg_bcv > 0.0 else float(fallback_bcv or 0.0)
+
+        initial_lots: list[TaxLot] = []
+        if cfg_row is not None:
+            init_u = float(cfg_row.initial_usdt or 0.0)
+            init_cost = float(cfg_row.initial_usdt_cost_ves or 0.0)
+            if init_cost <= 0.0 and init_u > 0.0 and eff_bcv > 0.0:
+                init_cost = round(init_u * eff_bcv, 2)
+            if init_u > 0.0:
+                initial_lots.append(
+                    TaxLot(
+                        crypto_amount=init_u,
+                        total_cost_fiat=init_cost,
+                        unit_cost_fiat=(init_cost / init_u) if init_u > 0.0 else 0.0,
+                    )
+                )
+
+        orders_q = self.db.query(Order).filter(
+            Order.order_status == "COMPLETED",
+            Order.asset == "USDT",
+            cast(Any, Order.created_at) >= period_start_utc,
+            cast(Any, Order.created_at) <= eff_end_utc,
+        )
+        orders_q = _apply_user_scope(self.db, orders_q, Order, eff_uid)
+        orders_list = list(orders_q.order_by(Order.created_at.asc(), Order.id.asc()).all())
+
+        wm_q = self.db.query(WalletMovement).filter(
+            WalletMovement.asset == "USDT",
+            cast(Any, WalletMovement.timestamp) >= period_start_utc,
+            cast(Any, WalletMovement.timestamp) <= eff_end_utc,
+        )
+        wm_q = _apply_user_scope(self.db, wm_q, WalletMovement, eff_uid)
+        wm_list = [
+            m
+            for m in wm_q.order_by(WalletMovement.timestamp.asc(), WalletMovement.id.asc()).all()
+            if str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+        ]
+
+        bcv_map: dict[date, float] = {}
+        hist_svc = BCVHistoryService(self.db, auto_commit=False)
+        for m in wm_list:
+            if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT":
+                continue
+            if extract_wallet_unit_cost_ves(cast(str | None, m.note)) is not None:
+                continue
+            ts_m = cast(datetime | None, m.timestamp)
+            if ts_m is None:
+                continue
+            try:
+                vet_d = hist_svc.to_venezuela_time(ts_m).date()
+                if vet_d not in bcv_map:
+                    day_r = hist_svc.get_rate_for_date(vet_d)
+                    if day_r and float(day_r) > 0.0:
+                        bcv_map[vet_d] = float(day_r)
+            except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                pass
+
+        return initial_lots, orders_list, wm_list, bcv_map, eff_bcv
+
+    @staticmethod
+    def _wallet_movement_ref(movement: WalletMovement) -> str:
+        """Devuelve referencia única <= 50 chars sin riesgo de colisión al truncar TXIDs largos."""
+        raw_txid = str(movement.txid or "").strip()
+        if not raw_txid:
+            return f"WM-{movement.id or 'MAN'}"[:50]
+        if len(raw_txid) <= 50:
+            return raw_txid
+        digest = hashlib.sha256(raw_txid.encode("utf-8")).hexdigest()[:36]
+        return f"WMH-{digest}"
+
+    @classmethod
+    def _wallet_movement_ref_candidates(cls, movement: WalletMovement) -> list[str]:
+        refs = [cls._wallet_movement_ref(movement)]
+        raw_txid = str(movement.txid or "").strip()
+        if raw_txid and len(raw_txid) > 50:
+            legacy_ref = raw_txid[:50]
+            if legacy_ref not in refs:
+                refs.append(legacy_ref)
+        return refs
+
+    def _resolve_sell_cost_and_fee_breakdown(
+        self,
+        order: Order,
+        eff_uid: int | None,
+    ) -> tuple[float, float, float]:
+        """Calcula (cogs_6101_ves, fee_matched_1105_ves, fee_uncovered_ves) para una orden SELL."""
+        vet_tz = timezone(timedelta(hours=-4))
+        raw_dt = cast(datetime | None, order.created_at) or datetime.now(UTC)
+        aware_dt = raw_dt.replace(tzinfo=UTC) if raw_dt.tzinfo is None else raw_dt
+        dt_vet = aware_dt.astimezone(vet_tz)
+        order_naive_utc = aware_dt.astimezone(UTC).replace(tzinfo=None)
+        order_bcv = float(getattr(order, "bcv_rate", 0.0) or 0.0)
+
+        initial_lots, orders_list, wm_list, bcv_map, eff_bcv = self._load_period_fifo_inputs(
+            dt_vet.year,
+            dt_vet.month,
+            eff_uid,
+            up_to_utc=order_naive_utc,
+            fallback_bcv=order_bcv,
+        )
+
+        target_num = str(order.order_number or "")
+        if not any(str(o.order_number or "") == target_num for o in orders_list):
+            orders_list.append(order)
+            orders_list.sort(
+                key=lambda o: (
+                    (
+                        cast(datetime, o.created_at).replace(tzinfo=UTC)
+                        if o.created_at is not None and o.created_at.tzinfo is None
+                        else cast(datetime, o.created_at or aware_dt).astimezone(UTC)
+                    ),
+                    int(cast(int, getattr(o, "id", 0) or 0)),
+                )
+            )
+
+        fifo = FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=eff_bcv or None)
+        results = fifo.process_orders(
+            orders_list,
+            wallet_movements=wm_list or None,
+            bcv_rate_by_date=bcv_map or None,
+        )
+        self.last_inventory_warnings = list(fifo.inventory_warnings)
+        for res in results:
+            if res.order_number == target_num:
+                if res.inventory_shortfall_crypto > 1e-6:
+                    logger.warning(
+                        "Orden SELL %s sin inventario PEPS suficiente (faltante %.4f USDT); costo parcial/pendiente.",
+                        target_num,
+                        res.inventory_shortfall_crypto,
+                    )
+                cogs_ves = round(float(res.acquisition_cost_fiat), 2)
+                total_fee_ves = round(float(res.fee_fiat), 2)
+                if res.sell_fee_from_crypto:
+                    matched_fee = min(total_fee_ves, max(0.0, round(float(res.fee_matched_cost_fiat), 2)))
+                    uncovered_fee = max(0.0, round(total_fee_ves - matched_fee, 2))
+                    return cogs_ves, matched_fee, uncovered_fee
+                return cogs_ves, total_fee_ves, 0.0
+
+        raw_fee = round(float(getattr(order, "fee_fiat", 0.0) or 0.0), 2)
+        fc = float(getattr(order, "fee_crypto", 0.0) or 0.0)
+        if raw_fee <= 0.0:
+            up = float(getattr(order, "unit_price", 0.0) or 0.0)
+            if fc > 0.0 and up > 0.0:
+                raw_fee = round(fc * up, 2)
+        if fc > 0.0:
+            return 0.0, 0.0, raw_fee
+        return 0.0, raw_fee, 0.0
+
+    def _resolve_sell_cost_and_fee(self, order: Order, eff_uid: int | None) -> tuple[float, float]:
+        """Calcula el Costo de Ventas PEPS (6.1.01) y costo de comisión (5.1.02) para una orden SELL."""
+        cogs_ves, matched_fee, uncovered_fee = self._resolve_sell_cost_and_fee_breakdown(order, eff_uid)
+        return cogs_ves, round(matched_fee + uncovered_fee, 2)
+
+    def record_wallet_movement(
+        self,
+        movement: WalletMovement,
+        *,
+        unit_cost_ves: float | None = None,
+        fifo_cost_ves: float | None = None,
+        bcv_rate_by_date: dict[date, float] | None = None,
+        fallback_bcv_rate: float = 0.0,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Asienta en Libro Diario (1.1.05 <-> 3.1.01) los movimientos USDT de billetera (DEPOSIT / WITHDRAWAL)."""
+        if str(getattr(movement, "asset", "") or "").upper() != "USDT":
+            return []
+        if str(getattr(movement, "status", "") or "").upper() not in ("COMPLETED", "SUCCESS"):
+            return []
+
+        eff_uid = self.user_id if self.user_id is not None else cast(int | None, movement.user_id)
+        safe_ref = self._wallet_movement_ref(movement)
+        ref_candidates = self._wallet_movement_ref_candidates(movement)
+
+        existing_q = self.db.query(JournalEntry).filter(
+            JournalEntry.reference.in_(ref_candidates),
+            JournalEntry.account_code == self.ACCOUNT_USDT_ASSET,
+        )
+        existing_rows = list(_apply_user_scope(self.db, existing_q, JournalEntry, eff_uid).all())
+        if existing_rows:
+            return existing_rows
+
+        vet_tz = timezone(timedelta(hours=-4))
+        raw_ts = cast(datetime | None, movement.timestamp) or datetime.now(UTC)
+        aware_ts = raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts
+        dt_vet = aware_ts.astimezone(vet_tz)
+        mov_naive_utc = aware_ts.astimezone(UTC).replace(tzinfo=None)
+
+        m_type = str(movement.movement_type or "").upper()
+        amt = float(movement.amount or 0.0)
+        fee = max(0.0, float(movement.fee or 0.0))
+        channel_lbl = str(movement.network or "WALLET")
+
+        lines: list[dict[str, Any]] = []
+        if m_type == "DEPOSIT" and amt > 0.0:
+            eff_rate = float(unit_cost_ves or 0.0)
+            if eff_rate <= 0.0:
+                eff_rate = float(extract_wallet_unit_cost_ves(cast(str | None, movement.note)) or 0.0)
+            if eff_rate <= 0.0 and bcv_rate_by_date:
+                eff_rate = float(bcv_rate_by_date.get(dt_vet.date(), 0.0) or 0.0)
+            if eff_rate <= 0.0:
+                try:
+                    day_r = BCVHistoryService(self.db, auto_commit=auto_commit).get_rate_for_date(dt_vet.date())
+                    if day_r and float(day_r) > 0.0:
+                        eff_rate = float(day_r)
+                except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                    pass
+            if eff_rate <= 0.0:
+                eff_rate = float(fallback_bcv_rate or 0.0)
+            if eff_rate <= 0.0:
+                _, orders_prior, wm_prior, bcv_map_prior, period_eff_bcv = self._load_period_fifo_inputs(
+                    dt_vet.year,
+                    dt_vet.month,
+                    eff_uid,
+                    up_to_utc=mov_naive_utc,
+                    fallback_bcv=fallback_bcv_rate,
+                )
+                last_valid = float(period_eff_bcv or 0.0)
+                hist_bcv = BCVHistoryService(self.db, auto_commit=False)
+                dated_rates: list[tuple[datetime, float]] = []
+                for prior_ord in orders_prior:
+                    obcv = float(getattr(prior_ord, "bcv_rate", 0.0) or 0.0)
+                    ts_o = cast(datetime | None, getattr(prior_ord, "created_at", None))
+                    if obcv > 0.0 and ts_o is not None:
+                        aware_o = ts_o.replace(tzinfo=UTC) if ts_o.tzinfo is None else ts_o.astimezone(UTC)
+                        dated_rates.append((aware_o, obcv))
+                for prior_m in wm_prior:
+                    if str(getattr(prior_m, "movement_type", "") or "").upper() != "DEPOSIT":
+                        continue
+                    ts_m = cast(datetime | None, getattr(prior_m, "timestamp", None))
+                    if ts_m is None:
+                        continue
+                    aware_m = ts_m.replace(tzinfo=UTC) if ts_m.tzinfo is None else ts_m.astimezone(UTC)
+                    m_vet_d = hist_bcv.to_venezuela_time(aware_m).date()
+                    mr = float(bcv_map_prior.get(m_vet_d, 0.0) or 0.0)
+                    if mr > 0.0:
+                        dated_rates.append((aware_m, mr))
+                if dated_rates:
+                    dated_rates.sort(key=lambda item: item[0])
+                    last_valid = dated_rates[-1][1]
+                eff_rate = last_valid
+            cost_ves = round(amt * eff_rate, 2)
+            if cost_ves <= 0.0:
+                logger.warning(
+                    "Depósito USDT %s sin costo unitario ni tasa BCV válida; pendiente de contabilización en 1.1.05.",
+                    safe_ref,
+                )
+                return []
+            lines = [
+                {
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": "Activos Criptográficos - USDT",
+                    "debit": cost_ves,
+                    "credit": 0.0,
+                    "reference": safe_ref,
+                    "description": f"Depósito / Entrada USDT ({amt:.4f} USDT @ Bs. {eff_rate:,.2f}) [{channel_lbl}]",
+                },
+                {
+                    "account_code": "3.1.01",
+                    "account_name": "Capital Social / Aportes Cripto Propios",
+                    "debit": 0.0,
+                    "credit": cost_ves,
+                    "reference": safe_ref,
+                    "description": f"Contrapartida aporte/entrada cripto propia - Ref {safe_ref}",
+                },
+            ]
+        elif m_type == "WITHDRAWAL" and (amt + fee) > 0.0:
+            if fifo_cost_ves is not None and float(fifo_cost_ves) >= 0.0:
+                cost_ves = round(float(fifo_cost_ves), 2)
+            else:
+                initial_lots, orders_list, wm_list, bcv_map, eff_bcv = self._load_period_fifo_inputs(
+                    dt_vet.year,
+                    dt_vet.month,
+                    eff_uid,
+                    up_to_utc=mov_naive_utc,
+                    fallback_bcv=fallback_bcv_rate,
+                )
+                merged_bcv_map = {**bcv_map, **(bcv_rate_by_date or {})}
+                wm_without = [
+                    m
+                    for m in wm_list
+                    if not (
+                        (movement.id is not None and m.id == movement.id)
+                        or (movement.txid and m.txid == movement.txid)
+                    )
+                ]
+                fifo_before = FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=eff_bcv or None)
+                fifo_before.process_orders(
+                    orders_list,
+                    wallet_movements=wm_without or None,
+                    bcv_rate_by_date=merged_bcv_map or None,
+                )
+                fifo_after = FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=eff_bcv or None)
+                fifo_after.process_orders(
+                    orders_list,
+                    wallet_movements=[*wm_without, movement],
+                    bcv_rate_by_date=merged_bcv_map or None,
+                )
+                cost_ves = round(max(0.0, fifo_after.withdrawal_cost_total_ves - fifo_before.withdrawal_cost_total_ves), 2)
+            if cost_ves <= 0.0:
+                return []
+            total_qty = round(amt + fee, 4)
+            lines = [
+                {
+                    "account_code": "3.1.01",
+                    "account_name": "Capital Social / Retiros y Pagos Cripto",
+                    "debit": cost_ves,
+                    "credit": 0.0,
+                    "reference": safe_ref,
+                    "description": f"Retiro / Salida USDT ({total_qty:.4f} USDT incl. red) [{channel_lbl}]",
+                },
+                {
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": "Activos Criptográficos - USDT",
+                    "debit": 0.0,
+                    "credit": cost_ves,
+                    "reference": safe_ref,
+                    "description": f"Descargo inventario USDT al costo PEPS por salida - Ref {safe_ref}",
+                },
+            ]
+        else:
+            return []
+
+        return self._append_journal_lines(
+            lines,
+            mov_naive_utc,
+            safe_ref,
+            eff_uid=eff_uid,
+            auto_commit=auto_commit,
+        )
+
+    def reverse_wallet_movement_entries(
+        self,
+        movement: WalletMovement,
+        *,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Emite asiento inverso append-only cuando se elimina un movimiento USDT ya contabilizado en 1.1.05."""
+        eff_uid = self.user_id if self.user_id is not None else cast(int | None, movement.user_id)
+        safe_ref = self._wallet_movement_ref(movement)
+        ref_candidates = self._wallet_movement_ref_candidates(movement)
+        q = self.db.query(JournalEntry).filter(
+            JournalEntry.reference.in_(ref_candidates),
+            JournalEntry.account_code == self.ACCOUNT_USDT_ASSET,
+        )
+        rows = list(_apply_user_scope(self.db, q, JournalEntry, eff_uid).all())
+        net_1105 = round(sum(float(r.debit or 0.0) - float(r.credit or 0.0) for r in rows), 2)
+        if net_1105 == 0.0:
+            return []
+
+        raw_ts = cast(datetime | None, movement.timestamp) or datetime.now(UTC)
+        dt_utc = raw_ts.astimezone(UTC).replace(tzinfo=None) if raw_ts.tzinfo is not None else raw_ts
+        amt_rev = round(abs(net_1105), 2)
+        if net_1105 > 0.0:
+            lines = [
+                {
+                    "account_code": "3.1.01",
+                    "account_name": "Capital Social / Reverso Aporte Cripto",
+                    "debit": amt_rev,
+                    "credit": 0.0,
+                    "reference": safe_ref,
+                    "description": f"Reverso depósito USDT eliminado - Ref {safe_ref}",
+                },
+                {
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": "Activos Criptográficos - USDT",
+                    "debit": 0.0,
+                    "credit": amt_rev,
+                    "reference": safe_ref,
+                    "description": f"Reverso inventario 1.1.05 depósito eliminado - Ref {safe_ref}",
+                },
+            ]
+        else:
+            lines = [
+                {
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": "Activos Criptográficos - USDT",
+                    "debit": amt_rev,
+                    "credit": 0.0,
+                    "reference": safe_ref,
+                    "description": f"Reverso descarga inventario salida eliminada - Ref {safe_ref}",
+                },
+                {
+                    "account_code": "3.1.01",
+                    "account_name": "Capital Social / Reverso Retiro Cripto",
+                    "debit": 0.0,
+                    "credit": amt_rev,
+                    "reference": safe_ref,
+                    "description": f"Reverso retiro USDT eliminado - Ref {safe_ref}",
+                },
+            ]
+        return self._append_journal_lines(
+            lines,
+            dt_utc,
+            safe_ref,
+            eff_uid=eff_uid,
+            auto_commit=auto_commit,
+        )
+
+    def reconcile_retroactive_sell_adjustments(
+        self,
+        year: int,
+        month: int,
+        *,
+        fallback_bcv_rate: float = 0.0,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Genera asientos append-only de ajuste (6.1.01/5.1.02/3.1.01 <-> 1.1.05) si cargas retroactivas alteran el costo PEPS."""
+        from src.data.models import FiscalPeriodSnapshot
+
+        eff_uid = self.user_id
+        period_str = f"{year:04d}-{month:02d}"
+        snap_q = self.db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == period_str)
+        if _apply_user_scope(self.db, snap_q, FiscalPeriodSnapshot, eff_uid).first() is not None:
+            return []
+
+        initial_lots, orders_list, wm_list, bcv_map, eff_bcv = self._load_period_fifo_inputs(
+            year,
+            month,
+            eff_uid,
+            fallback_bcv=fallback_bcv_rate,
+        )
+        fifo = FIFOCostMethod(initial_inventory=initial_lots, fallback_bcv_rate=eff_bcv or None)
+        results = fifo.process_orders(
+            orders_list,
+            wallet_movements=wm_list or None,
+            bcv_rate_by_date=bcv_map or None,
+        )
+
+        created_all: list[JournalEntry] = []
+
+        if results:
+            sell_order_nums = list({str(r.order_number) for r in results if r.order_number})
+            settled_q = self.db.query(JournalEntry).filter(
+                JournalEntry.order_number.in_(sell_order_nums),
+            )
+            settled_entries = list(_apply_user_scope(self.db, settled_q, JournalEntry, eff_uid).all())
+            settled_orders = {str(e.order_number) for e in settled_entries if e.order_number}
+            posted_cogs_by_order: dict[str, float] = {}
+            posted_fee_by_order: dict[str, float] = {}
+            posted_fee_contra_by_order: dict[str, dict[str, float]] = {}
+            fee_contra_accounts = (
+                self.ACCOUNT_USDT_ASSET,
+                self.ACCOUNT_BANCO_VES,
+                self.ACCOUNT_PENDING_CRYPTO_FEE,
+            )
+            for e in settled_entries:
+                onum = str(e.order_number or "")
+                if not onum:
+                    continue
+                net = float(e.debit or 0.0) - float(e.credit or 0.0)
+                if e.account_code == self.ACCOUNT_COGS_P2P:
+                    posted_cogs_by_order[onum] = posted_cogs_by_order.get(onum, 0.0) + net
+                elif e.account_code == self.ACCOUNT_BINANCE_FEE:
+                    posted_fee_by_order[onum] = posted_fee_by_order.get(onum, 0.0) + net
+                elif e.account_code in fee_contra_accounts:
+                    desc_l = str(e.description or "").lower()
+                    if (
+                        "comisión binance p2p" in desc_l
+                        or "comision binance p2p" in desc_l
+                        or "comisión venta" in desc_l
+                        or "comision venta" in desc_l
+                        or "retención comisión" in desc_l
+                        or "retencion comision" in desc_l
+                    ):
+                        contra_bucket = posted_fee_contra_by_order.setdefault(onum, {})
+                        acc_k = str(e.account_code)
+                        contra_bucket[acc_k] = contra_bucket.get(acc_k, 0.0) + (
+                            float(e.credit or 0.0) - float(e.debit or 0.0)
+                        )
+
+            for res in results:
+                if res.order_number not in settled_orders:
+                    continue
+                target_cogs = round(float(res.acquisition_cost_fiat), 2)
+                target_fee = round(float(res.fee_fiat), 2)
+                posted_cogs = round(posted_cogs_by_order.get(res.order_number, 0.0), 2)
+                posted_fee = round(posted_fee_by_order.get(res.order_number, 0.0), 2)
+                delta_cogs = round(target_cogs - posted_cogs, 2)
+                delta_fee = round(target_fee - posted_fee, 2)
+
+                if res.sell_fee_from_crypto:
+                    target_1105 = min(target_fee, max(0.0, round(float(res.fee_matched_cost_fiat), 2)))
+                    target_contra = {
+                        self.ACCOUNT_USDT_ASSET: target_1105,
+                        self.ACCOUNT_BANCO_VES: 0.0,
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: max(0.0, round(target_fee - target_1105, 2)),
+                    }
+                else:
+                    target_contra = {
+                        self.ACCOUNT_USDT_ASSET: 0.0,
+                        self.ACCOUNT_BANCO_VES: target_fee,
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: 0.0,
+                    }
+
+                posted_contra_map = {
+                    k: round(v, 2)
+                    for k, v in posted_fee_contra_by_order.get(res.order_number, {}).items()
+                }
+                posted_contra_total = round(sum(posted_contra_map.values()), 2)
+                if abs(posted_contra_total - posted_fee) > 0.01:
+                    posted_contra_map = {
+                        self.ACCOUNT_USDT_ASSET: posted_fee if res.sell_fee_from_crypto else 0.0,
+                        self.ACCOUNT_BANCO_VES: 0.0 if res.sell_fee_from_crypto else posted_fee,
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: 0.0,
+                    }
+
+                contra_deltas = {
+                    acc: round(target_contra[acc] - posted_contra_map.get(acc, 0.0), 2)
+                    for acc in fee_contra_accounts
+                }
+
+                lines: list[dict[str, Any]] = []
+                if delta_cogs != 0.0:
+                    amt_c = round(abs(delta_cogs), 2)
+                    if delta_cogs > 0.0:
+                        lines.append({
+                            "account_code": self.ACCOUNT_COGS_P2P,
+                            "account_name": "Costo de Ventas P2P (PEPS)",
+                            "debit": amt_c,
+                            "credit": 0.0,
+                            "reference": res.order_number,
+                            "description": f"Ajuste retroactivo PEPS costo ventas - Orden {res.order_number}",
+                        })
+                        lines.append({
+                            "account_code": self.ACCOUNT_USDT_ASSET,
+                            "account_name": "Activos Criptográficos - USDT",
+                            "debit": 0.0,
+                            "credit": amt_c,
+                            "reference": res.order_number,
+                            "description": f"Ajuste inventario 1.1.05 por costo retroactivo - Orden {res.order_number}",
+                        })
+                    else:
+                        lines.append({
+                            "account_code": self.ACCOUNT_USDT_ASSET,
+                            "account_name": "Activos Criptográficos - USDT",
+                            "debit": amt_c,
+                            "credit": 0.0,
+                            "reference": res.order_number,
+                            "description": f"Reclasificación inventario 1.1.05 por carga previa - Orden {res.order_number}",
+                        })
+                        lines.append({
+                            "account_code": self.ACCOUNT_COGS_P2P,
+                            "account_name": "Costo de Ventas P2P (PEPS)",
+                            "debit": 0.0,
+                            "credit": amt_c,
+                            "reference": res.order_number,
+                            "description": f"Ajuste retroactivo PEPS menor costo ventas - Orden {res.order_number}",
+                        })
+
+                if delta_fee != 0.0 or any(v != 0.0 for v in contra_deltas.values()):
+                    if delta_fee > 0.0:
+                        lines.append({
+                            "account_code": self.ACCOUNT_BINANCE_FEE,
+                            "account_name": "Gastos Operativos - Comisiones Binance P2P",
+                            "debit": round(delta_fee, 2),
+                            "credit": 0.0,
+                            "reference": res.order_number,
+                            "description": f"Ajuste retroactivo comisión Binance P2P - Orden {res.order_number}",
+                        })
+                    elif delta_fee < 0.0:
+                        lines.append({
+                            "account_code": self.ACCOUNT_BINANCE_FEE,
+                            "account_name": "Gastos Operativos - Comisiones Binance P2P",
+                            "debit": 0.0,
+                            "credit": round(abs(delta_fee), 2),
+                            "reference": res.order_number,
+                            "description": f"Ajuste retroactivo menor gasto comisión venta - Orden {res.order_number}",
+                        })
+
+                    contra_names = {
+                        self.ACCOUNT_USDT_ASSET: "Activos Criptográficos - USDT",
+                        self.ACCOUNT_BANCO_VES: "Banco Nacional VES (Comisión Fiat)",
+                        self.ACCOUNT_PENDING_CRYPTO_FEE: "Pasivo / Costo Comisión Pendiente por Inventario",
+                    }
+                    for acc_code in fee_contra_accounts:
+                        d_acc = contra_deltas[acc_code]
+                        if d_acc == 0.0:
+                            continue
+                        if d_acc > 0.0:
+                            lines.append({
+                                "account_code": acc_code,
+                                "account_name": contra_names[acc_code],
+                                "debit": 0.0,
+                                "credit": round(d_acc, 2),
+                                "reference": res.order_number,
+                                "description": f"Ajuste contrapartida comisión venta - Orden {res.order_number}",
+                            })
+                        else:
+                            lines.append({
+                                "account_code": acc_code,
+                                "account_name": contra_names[acc_code],
+                                "debit": round(abs(d_acc), 2),
+                                "credit": 0.0,
+                                "reference": res.order_number,
+                                "description": f"Reclasificación contrapartida comisión venta retroactiva - Orden {res.order_number}",
+                            })
+
+                if lines:
+                    raw_dt = cast(datetime | None, res.created_at) or datetime.now(UTC)
+                    dt_utc = raw_dt.astimezone(UTC).replace(tzinfo=None) if raw_dt.tzinfo is not None else raw_dt
+                    created = self._append_journal_lines(
+                        lines,
+                        dt_utc,
+                        res.order_number,
+                        eff_uid=eff_uid,
+                        order_number=res.order_number,
+                        auto_commit=False,
+                    )
+                    created_all.extend(created)
+
+        wdr_movs = [m for m in wm_list if str(m.movement_type or "").upper() == "WITHDRAWAL"]
+        if wdr_movs:
+            all_refs: list[str] = []
+            for wm in wdr_movs:
+                all_refs.extend(self._wallet_movement_ref_candidates(wm))
+            wm_entries_q = self.db.query(JournalEntry).filter(
+                JournalEntry.reference.in_(all_refs),
+                JournalEntry.account_code == self.ACCOUNT_USDT_ASSET,
+            )
+            wm_entries = list(_apply_user_scope(self.db, wm_entries_q, JournalEntry, eff_uid).all())
+            posted_wdr_by_ref: dict[str, float] = {}
+            reversed_refs: set[str] = set()
+            for je in wm_entries:
+                ref_k = str(je.reference or "")
+                if "reverso" in str(je.description or "").lower():
+                    reversed_refs.add(ref_k)
+                posted_wdr_by_ref[ref_k] = posted_wdr_by_ref.get(ref_k, 0.0) + (
+                    float(je.credit or 0.0) - float(je.debit or 0.0)
+                )
+
+            for wm in wdr_movs:
+                candidates = self._wallet_movement_ref_candidates(wm)
+                if any(c in reversed_refs for c in candidates):
+                    continue
+                has_posted = any(c in posted_wdr_by_ref for c in candidates)
+                safe_ref = self._wallet_movement_ref(wm)
+                posted_wdr = round(sum(posted_wdr_by_ref.get(c, 0.0) for c in candidates), 2) if has_posted else 0.0
+                target_wdr = round(float(fifo.withdrawal_cost_by_item_id.get(id(wm), posted_wdr)), 2)
+                if not has_posted and target_wdr <= 0.0:
+                    continue
+                delta_wdr = round(target_wdr - posted_wdr, 2)
+                if delta_wdr == 0.0:
+                    continue
+                amt_w = round(abs(delta_wdr), 2)
+                w_lines = (
+                    [
+                        {
+                            "account_code": "3.1.01",
+                            "account_name": "Capital Social / Retiros y Pagos Cripto",
+                            "debit": amt_w,
+                            "credit": 0.0,
+                            "reference": safe_ref,
+                            "description": f"Ajuste retroactivo PEPS costo retiro USDT - Ref {safe_ref}",
+                        },
+                        {
+                            "account_code": self.ACCOUNT_USDT_ASSET,
+                            "account_name": "Activos Criptográficos - USDT",
+                            "debit": 0.0,
+                            "credit": amt_w,
+                            "reference": safe_ref,
+                            "description": f"Ajuste inventario 1.1.05 por retiro retroactivo - Ref {safe_ref}",
+                        },
+                    ]
+                    if delta_wdr > 0.0
+                    else [
+                        {
+                            "account_code": self.ACCOUNT_USDT_ASSET,
+                            "account_name": "Activos Criptográficos - USDT",
+                            "debit": amt_w,
+                            "credit": 0.0,
+                            "reference": safe_ref,
+                            "description": f"Reclasificación 1.1.05 retiro retroactivo - Ref {safe_ref}",
+                        },
+                        {
+                            "account_code": "3.1.01",
+                            "account_name": "Capital Social / Retiros y Pagos Cripto",
+                            "debit": 0.0,
+                            "credit": amt_w,
+                            "reference": safe_ref,
+                            "description": f"Ajuste retroactivo menor descarga retiro - Ref {safe_ref}",
+                        },
+                    ]
+                )
+                raw_ts = cast(datetime | None, wm.timestamp) or datetime.now(UTC)
+                dt_utc = raw_ts.astimezone(UTC).replace(tzinfo=None) if raw_ts.tzinfo is not None else raw_ts
+                created = self._append_journal_lines(
+                    w_lines,
+                    dt_utc,
+                    safe_ref,
+                    eff_uid=eff_uid,
+                    auto_commit=False,
+                )
+                created_all.extend(created)
+
+        if created_all and auto_commit:
+            self.db.commit()
+        return created_all
 
     def _compute_hash(
         self,
@@ -105,22 +901,32 @@ class AccountingEngine:
         auto_commit: bool = True,
         entry_number_override: int | None = None,
         prev_hash_override: str | None = None,
+        cost_of_sales_ves: float | None = None,
+        sell_fee_cost_ves: float | None = None,
     ) -> list[JournalEntry]:
         """Genera el asiento contable formal de partida doble para una orden P2P conciliada con su comprobante."""
         if user_id is not None and self.user_id is None:
             self.user_id = user_id
-        if voucher.id is not None and order.order_number:
-            existing_entries = (
+            self.journal_repo.user_id = user_id
+
+        existing_voucher_entries: list[JournalEntry] = []
+        if voucher.id is not None:
+            existing_voucher_entries = (
                 self.db.query(JournalEntry)
-                .filter(
-                    JournalEntry.voucher_id == voucher.id,
-                    JournalEntry.order_number == order.order_number,
-                )
+                .filter(JournalEntry.voucher_id == voucher.id)
                 .order_by(JournalEntry.id.asc())
                 .all()
             )
-            if existing_entries:
-                return existing_entries
+            if order.order_number:
+                already_linked = [e for e in existing_voucher_entries if e.order_number == order.order_number]
+                if already_linked:
+                    deb_sum = round(sum(float(e.debit or 0.0) for e in already_linked), 2)
+                    cred_sum = round(sum(float(e.credit or 0.0) for e in already_linked), 2)
+                    if deb_sum == cred_sum and len(already_linked) >= 2:
+                        return already_linked
+                    raise ValueError(
+                        f"Asiento previo incompleto o descuadrado para orden {order.order_number}; abortado Fail-closed."
+                    )
 
         if entry_number_override is not None:
             entry_number = entry_number_override
@@ -135,17 +941,128 @@ class AccountingEngine:
         trade_type = str(order.trade_type or "BUY").upper()
         amount_ves = float(voucher.amount_ves)
         bank_fee = float(voucher.bank_fee_ves or 0.0)
+        eff_uid = (
+            self.user_id
+            if self.user_id is not None
+            else (voucher.user_id if voucher.user_id is not None else order.user_id)
+        )
+        eff_cogs_ves = 0.0
+        eff_sell_fee_ves = 0.0
+        eff_fee_matched_ves = 0.0
+        if trade_type == "SELL":
+            if cost_of_sales_ves is not None and sell_fee_cost_ves is not None:
+                eff_cogs_ves = round(max(0.0, float(cost_of_sales_ves)), 2)
+                eff_sell_fee_ves = round(max(0.0, float(sell_fee_cost_ves)), 2)
+                eff_fee_matched_ves = eff_sell_fee_ves
+            else:
+                calc_cogs, calc_matched, calc_uncovered = self._resolve_sell_cost_and_fee_breakdown(order, eff_uid)
+                eff_cogs_ves = round(float(cost_of_sales_ves), 2) if cost_of_sales_ves is not None else calc_cogs
+                if sell_fee_cost_ves is not None:
+                    eff_sell_fee_ves = round(float(sell_fee_cost_ves), 2)
+                    eff_fee_matched_ves = eff_sell_fee_ves
+                else:
+                    eff_fee_matched_ves = calc_matched
+                    eff_sell_fee_ves = round(calc_matched + calc_uncovered, 2)
         dt = cast(datetime | None, voucher.voucher_date) or cast(datetime | None, order.created_at) or datetime.now(UTC)
         if dt.tzinfo is not None:
             dt = dt.astimezone(UTC).replace(tzinfo=None)
 
         lines: list[dict[str, Any]] = []
+        has_provisional_unmatched = any(
+            e.order_number is None
+            and e.account_code in (self.ACCOUNT_UNMATCHED_CREDIT, self.ACCOUNT_UNMATCHED_DEBIT)
+            for e in existing_voucher_entries
+        )
 
-        if trade_type == "BUY":
-            # Compra USDT:
-            # 1. DEBE 1.1.05 Activos Cripto USDT (Entrada de USDT valorada en VES)
-            # 2. DEBE 5.2.01 Comisiones Bancarias (si hubo débito por transferencia interbancaria)
-            # 3. HABER 1.1.01 Bancos Nacionales VES (Egreso total del banco = monto + comisión)
+        if has_provisional_unmatched:
+            # El extracto bancario ya registró el flujo real en 1.1.01 y una cuenta transitoria (2.1.09 / 5.2.02).
+            # En libro diario append-only reclasificamos la cuenta transitoria sin duplicar 1.1.01.
+            already_has_bank_fee = any(e.account_code == self.ACCOUNT_BANK_FEE for e in existing_voucher_entries)
+            if trade_type == "BUY":
+                lines.append({
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": "Activos Criptográficos - USDT",
+                    "debit": amount_ves,
+                    "credit": 0.0,
+                    "reference": str(voucher.reference_number or order.order_number),
+                    "description": (
+                        f"Conciliación Compra P2P {order.crypto_amount} USDT - Orden {order.order_number} "
+                        f"- Ref {voucher.reference_number}"
+                    ),
+                })
+                lines.append({
+                    "account_code": self.ACCOUNT_UNMATCHED_DEBIT,
+                    "account_name": "Gastos / Egresos Bancarios por Conciliar",
+                    "debit": 0.0,
+                    "credit": amount_ves,
+                    "reference": str(voucher.reference_number or order.order_number),
+                    "description": (
+                        f"Reclasificación débito conciliado con Compra P2P - Orden {order.order_number}"
+                    ),
+                })
+                if bank_fee > 0.0 and not already_has_bank_fee:
+                    lines.append({
+                        "account_code": self.ACCOUNT_BANK_FEE,
+                        "account_name": "Gastos Financieros - Comisiones Bancarias",
+                        "debit": bank_fee,
+                        "credit": 0.0,
+                        "reference": str(voucher.reference_number),
+                        "description": f"Comisión bancaria débito P2P - Ref {voucher.reference_number}",
+                    })
+                    lines.append({
+                        "account_code": self.ACCOUNT_BANCO_VES,
+                        "account_name": f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}",
+                        "debit": 0.0,
+                        "credit": bank_fee,
+                        "reference": str(voucher.reference_number or order.order_number),
+                        "description": f"Ajuste comisión bancaria compra P2P - Ref {voucher.reference_number}",
+                    })
+            else:
+                lines.append({
+                    "account_code": self.ACCOUNT_UNMATCHED_CREDIT,
+                    "account_name": "Pasivos / Créditos Bancarios por Conciliar",
+                    "debit": amount_ves,
+                    "credit": 0.0,
+                    "reference": str(voucher.reference_number or order.order_number),
+                    "description": (
+                        f"Reclasificación abono conciliado con Venta P2P - Orden {order.order_number}"
+                    ),
+                })
+                lines.append({
+                    "account_code": self.ACCOUNT_REVENUE_P2P,
+                    "account_name": "Ingresos Brutos P2P (Ventas USDT)",
+                    "debit": 0.0,
+                    "credit": amount_ves,
+                    "reference": str(voucher.reference_number or order.order_number),
+                    "description": (
+                        f"Ingreso venta P2P {order.crypto_amount} USDT - Orden {order.order_number} "
+                        f"- Ref {voucher.reference_number}"
+                    ),
+                })
+                if eff_cogs_ves > 0.0:
+                    lines.append({
+                        "account_code": self.ACCOUNT_COGS_P2P,
+                        "account_name": "Costo de Ventas P2P (PEPS)",
+                        "debit": eff_cogs_ves,
+                        "credit": 0.0,
+                        "reference": str(order.order_number),
+                        "description": (
+                            f"Costo de adquisición PEPS venta P2P ({order.crypto_amount} USDT) - Orden {order.order_number}"
+                        ),
+                    })
+                    lines.append({
+                        "account_code": self.ACCOUNT_USDT_ASSET,
+                        "account_name": "Activos Criptográficos - USDT",
+                        "debit": 0.0,
+                        "credit": eff_cogs_ves,
+                        "reference": str(order.order_number),
+                        "description": (
+                            f"Descargo inventario USDT al costo PEPS - Orden {order.order_number}"
+                        ),
+                    })
+        elif trade_type == "BUY":
+            # Compra USDT: el costo total pagado por el banco (amount_ves) ingresa al inventario 1.1.05
+            # por los USDT netos recibidos (crypto - fee_crypto). La comisión bancaria va a 5.2.01.
             lines.append({
                 "account_code": self.ACCOUNT_USDT_ASSET,
                 "account_name": "Activos Criptográficos - USDT",
@@ -181,9 +1098,11 @@ class AccountingEngine:
             })
 
         else:
-            # Venta USDT:
-            # 1. DEBE 1.1.01 Bancos Nacionales VES (Ingreso de fondos en banco)
-            # 2. HABER 1.1.05 Activos Cripto USDT (Salida de inventario de USDT)
+            # Venta USDT (BA VEN-NIF N° 12):
+            # 1. DEBE 1.1.01 Bancos Nacionales VES / HABER 4.1.01 Ingresos Brutos P2P (precio venta)
+            # 2. DEBE 6.1.01 Costo de Ventas P2P / HABER 1.1.05 Inventario USDT (al costo PEPS real)
+            # 3. DEBE 5.2.01 / HABER 1.1.01 si existiese comisión bancaria asociada
+            # 4. DEBE 5.1.02 / HABER 1.1.05 por retención de comisión Binance P2P al costo histórico
             lines.append({
                 "account_code": self.ACCOUNT_BANCO_VES,
                 "account_name": f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}",
@@ -197,8 +1116,8 @@ class AccountingEngine:
             })
 
             lines.append({
-                "account_code": self.ACCOUNT_USDT_ASSET,
-                "account_name": "Activos Criptográficos - USDT",
+                "account_code": self.ACCOUNT_REVENUE_P2P,
+                "account_name": "Ingresos Brutos P2P (Ventas USDT)",
                 "debit": 0.0,
                 "credit": amount_ves,
                 "reference": str(voucher.reference_number or order.order_number),
@@ -208,44 +1127,145 @@ class AccountingEngine:
                 ),
             })
 
+            if eff_cogs_ves > 0.0:
+                lines.append({
+                    "account_code": self.ACCOUNT_COGS_P2P,
+                    "account_name": "Costo de Ventas P2P (PEPS)",
+                    "debit": eff_cogs_ves,
+                    "credit": 0.0,
+                    "reference": str(order.order_number),
+                    "description": (
+                        f"Costo de adquisición PEPS venta P2P ({order.crypto_amount} USDT) - Orden {order.order_number}"
+                    ),
+                })
+                lines.append({
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": "Activos Criptográficos - USDT",
+                    "debit": 0.0,
+                    "credit": eff_cogs_ves,
+                    "reference": str(order.order_number),
+                    "description": (
+                        f"Descargo inventario USDT al costo PEPS - Orden {order.order_number}"
+                    ),
+                })
+
+            if bank_fee > 0.0:
+                lines.append({
+                    "account_code": self.ACCOUNT_BANK_FEE,
+                    "account_name": "Gastos Financieros - Comisiones Bancarias",
+                    "debit": bank_fee,
+                    "credit": 0.0,
+                    "reference": str(voucher.reference_number or order.order_number),
+                    "description": f"Comisión bancaria en venta P2P - Ref {voucher.reference_number}",
+                })
+                lines.append({
+                    "account_code": self.ACCOUNT_BANCO_VES,
+                    "account_name": f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}",
+                    "debit": 0.0,
+                    "credit": bank_fee,
+                    "reference": str(voucher.reference_number or order.order_number),
+                    "description": f"Débito comisión bancaria venta P2P - Ref {voucher.reference_number}",
+                })
+
+        if trade_type == "SELL" and eff_sell_fee_ves > 0.0:
+            raw_fee_crypto = float(getattr(order, "fee_crypto", 0.0) or 0.0)
+            sell_fee_is_crypto = raw_fee_crypto > 0.0
+            fee_crypto_str = f"{raw_fee_crypto:.4f}" if raw_fee_crypto >= 0.0001 else f"{raw_fee_crypto:.8f}"
+            lines.append({
+                "account_code": self.ACCOUNT_BINANCE_FEE,
+                "account_name": "Gastos Operativos - Comisiones Binance P2P",
+                "debit": eff_sell_fee_ves,
+                "credit": 0.0,
+                "reference": str(order.order_number),
+                "description": (
+                    f"Comisión Binance P2P ({fee_crypto_str} USDT) - Orden {order.order_number}"
+                    if sell_fee_is_crypto
+                    else f"Comisión Binance P2P fiat - Orden {order.order_number}"
+                ),
+            })
+            if sell_fee_is_crypto:
+                matched_fee_ves = min(eff_sell_fee_ves, max(0.0, round(eff_fee_matched_ves, 2)))
+                uncovered_fee_ves = max(0.0, round(eff_sell_fee_ves - matched_fee_ves, 2))
+                if matched_fee_ves > 0.0:
+                    lines.append({
+                        "account_code": self.ACCOUNT_USDT_ASSET,
+                        "account_name": "Activos Criptográficos - USDT",
+                        "debit": 0.0,
+                        "credit": matched_fee_ves,
+                        "reference": str(order.order_number),
+                        "description": (
+                            f"Retención comisión Binance P2P ({fee_crypto_str} USDT) - Orden {order.order_number}"
+                        ),
+                    })
+                if uncovered_fee_ves > 0.0:
+                    lines.append({
+                        "account_code": self.ACCOUNT_PENDING_CRYPTO_FEE,
+                        "account_name": "Pasivo / Costo Comisión Pendiente por Inventario",
+                        "debit": 0.0,
+                        "credit": uncovered_fee_ves,
+                        "reference": str(order.order_number),
+                        "description": (
+                            f"Comisión Binance P2P pendiente por inventario ({fee_crypto_str} USDT) - Orden {order.order_number}"
+                        ),
+                    })
+            else:
+                lines.append({
+                    "account_code": self.ACCOUNT_BANCO_VES,
+                    "account_name": f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}",
+                    "debit": 0.0,
+                    "credit": eff_sell_fee_ves,
+                    "reference": str(order.order_number),
+                    "description": f"Débito comisión Binance P2P fiat - Orden {order.order_number}",
+                })
+
         created_entries: list[JournalEntry] = []
-        for line in lines:
-            safe_ref = str(line["reference"])[:50]
-            safe_acc_name = str(line["account_name"])[:100]
-            entry_hash = self._compute_hash(
-                prev_hash=current_prev_hash,
-                entry_number=entry_number,
-                date_time=dt,
-                account_code=line["account_code"],
-                debit=line["debit"],
-                credit=line["credit"],
-                reference=safe_ref,
-            )
+        eff_uid = (
+            self.user_id
+            if self.user_id is not None
+            else (voucher.user_id if voucher.user_id is not None else order.user_id)
+        )
+        try:
+            for line in lines:
+                safe_ref = str(line["reference"])[:50]
+                safe_acc_name = str(line["account_name"])[:100]
+                entry_hash = self._compute_hash(
+                    prev_hash=current_prev_hash,
+                    entry_number=entry_number,
+                    date_time=dt,
+                    account_code=line["account_code"],
+                    debit=line["debit"],
+                    credit=line["credit"],
+                    reference=safe_ref,
+                )
 
-            eff_uid = (
-                self.user_id
-                if self.user_id is not None
-                else (voucher.user_id if voucher.user_id is not None else order.user_id)
-            )
-            entry = JournalEntry(
-                user_id=eff_uid,
-                entry_number=entry_number,
-                date_time=dt,
-                account_code=line["account_code"],
-                account_name=safe_acc_name,
-                debit=line["debit"],
-                credit=line["credit"],
-                reference=safe_ref,
-                description=line["description"],
-                voucher_id=voucher.id,
-                order_number=order.order_number,
-                prev_hash=current_prev_hash,
-                entry_hash=entry_hash,
-            )
+                entry = JournalEntry(
+                    user_id=eff_uid,
+                    entry_number=entry_number,
+                    date_time=dt,
+                    account_code=line["account_code"],
+                    account_name=safe_acc_name,
+                    debit=line["debit"],
+                    credit=line["credit"],
+                    reference=safe_ref,
+                    description=line["description"],
+                    voucher_id=voucher.id,
+                    order_number=order.order_number,
+                    prev_hash=current_prev_hash,
+                    entry_hash=entry_hash,
+                )
 
-            saved = self.journal_repo.create_entry(entry, auto_commit=auto_commit)
-            created_entries.append(saved)
-            current_prev_hash = entry_hash
+                saved = self.journal_repo.create_entry(entry, auto_commit=False)
+                created_entries.append(saved)
+                current_prev_hash = entry_hash
+
+            if created_entries and auto_commit:
+                self.db.commit()
+                for saved_e in created_entries:
+                    self.db.refresh(saved_e)
+        except Exception:
+            if auto_commit:
+                self.db.rollback()
+            raise
 
         return created_entries
 
@@ -614,10 +1634,13 @@ class AccountingEngine:
         default_names = {
             self.ACCOUNT_BANCO_VES: "Banco Nacional VES",
             self.ACCOUNT_USDT_ASSET: "Activos Criptográficos - USDT",
+            self.ACCOUNT_REVENUE_P2P: "Ingresos Brutos P2P (Ventas USDT)",
             self.ACCOUNT_BANK_FEE: "Gastos Financieros - Comisiones Bancarias",
             self.ACCOUNT_BINANCE_FEE: "Gastos Operativos - Comisiones Binance P2P",
             self.ACCOUNT_UNMATCHED_DEBIT: "Gastos / Egresos Bancarios por Conciliar",
             self.ACCOUNT_UNMATCHED_CREDIT: "Pasivos / Créditos Bancarios por Conciliar",
+            self.ACCOUNT_COGS_P2P: "Costo de Ventas P2P (PEPS)",
+            "3.1.01": "Capital Social / Aportes y Traspasos",
         }
         account_name: str = (
             str(entries[0].account_name)
@@ -644,7 +1667,7 @@ class AccountingEngine:
         initial_balances: dict[str, float] | None = None,
         cutoff_start_date: date | None = None,
     ) -> list[LedgerSummary]:
-        """Genera el reporte consolidado de Libro Mayor para las principales cuentas del negocio."""
+        """Genera el reporte consolidado de Libro Mayor para cuentas base y cualquier cuenta activa del período."""
         balances = initial_balances or {}
         core_accounts = [
             (self.ACCOUNT_BANCO_VES, "Banco Nacional VES"),
@@ -652,9 +1675,24 @@ class AccountingEngine:
             (self.ACCOUNT_BANK_FEE, "Gastos Financieros - Comisiones Bancarias"),
             (self.ACCOUNT_BINANCE_FEE, "Gastos Operativos - Comisiones Binance P2P"),
         ]
+        core_codes = [c for c, _ in core_accounts]
+
+        start_date, end_date = self._period_window(year, month, cutoff_start_date)
+        active_q: Any = self.db.query(JournalEntry.account_code).filter(
+            cast(Any, JournalEntry.date_time) >= start_date,
+            cast(Any, JournalEntry.date_time) <= end_date,
+        )
+        active_rows = _apply_user_scope(self.db, active_q, JournalEntry, self.user_id).distinct().all()
+        extra_codes = sorted(
+            {
+                str(row[0]).strip()
+                for row in active_rows
+                if row and row[0] and str(row[0]).strip() not in core_codes
+            }
+        )
 
         summaries: list[LedgerSummary] = []
-        for code, _ in core_accounts:
+        for code in [*core_codes, *extra_codes]:
             init_bal = balances.get(code, 0.0)
             summary = self.calculate_ledger_for_account(
                 account_code=code,
@@ -700,6 +1738,8 @@ class AccountingEngine:
         outflow_usdt = 0.0
         p2p_crypto_fees = 0.0
         for o in orders:
+            if str(getattr(o, "asset", "USDT") or "USDT").upper() != "USDT":
+                continue
             t_type = getattr(o, "trade_type", getattr(o, "order_type", ""))
             c_amount = float(getattr(o, "crypto_amount", getattr(o, "amount_crypto", 0.0)))
             f_crypto = float(getattr(o, "fee_crypto", 0.0) or 0.0)
@@ -772,15 +1812,19 @@ class AccountingEngine:
                     break
 
             if not matched_bank:
-                if has_explicit_banks and len(explicit_banks_cfg) == 1:
+                if extracted_bank and extracted_bank.lower() not in (
+                    "comercial",
+                    "desconocido",
+                    "pago móvil",
+                    "pago movil",
+                ):
+                    matched_bank = SpreadMonitor.canonical_user_bank_name(extracted_bank) or extracted_bank
+                elif has_explicit_banks and len(explicit_banks_cfg) == 1:
                     matched_bank = next(iter(explicit_banks_cfg.keys()))
+                elif not has_explicit_banks and "Banco Principal" in bank_stats:
+                    matched_bank = "Banco Principal"
                 else:
-                    if extracted_bank and extracted_bank.lower() not in ("comercial", "desconocido"):
-                        matched_bank = SpreadMonitor.canonical_user_bank_name(extracted_bank) or extracted_bank
-                    elif not has_explicit_banks and "Banco Principal" in bank_stats:
-                        matched_bank = "Banco Principal"
-                    else:
-                        matched_bank = "Otros / No Especificado"
+                    matched_bank = "Otros / No Especificado"
 
                 if matched_bank not in bank_stats:
                     bank_stats[matched_bank] = {"initial": 0.0, "inflows": 0.0, "outflows": 0.0}

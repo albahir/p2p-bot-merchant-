@@ -129,6 +129,7 @@ def test_manual_sheets_sync_endpoint():
     with (
         patch("src.reporting.sheets_exporter.SheetsExporter.export", return_value=True),
         patch("src.reporting.sheets_exporter.SheetsExporter.export_accounting", return_value=True),
+        patch("src.reporting.sheets_exporter.SheetsExporter.export_period_supplements", return_value=True),
     ):
         sync_res = sync_user_sheets_now(current_user=admin_user, settings=settings, db=db)
 

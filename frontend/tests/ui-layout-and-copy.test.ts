@@ -148,24 +148,39 @@ test("/ Matriz simplifies labels, fixes 3-routes mobile grid, integrates 4 KPIs,
     "Route cards should use concise Compras en / Vendes en labels"
   );
 
-  // Orderbook concise labels that fit 390px without ellipsis truncation
+  // Multi-panel P2P WatchBoard replaces the legacy 2-box fixed orderbook
+  assert.ok(
+    src.includes("<P2PWatchBoard"),
+    "Matriz must mount the multi-panel P2PWatchBoard component"
+  );
+  assert.ok(
+    !src.includes("Compra · Competencia") && !src.includes("Venta · Competencia"),
+    "Matriz must remove the legacy fixed 2-column Compra/Venta orderbook boxes"
+  );
+
+  const watchBoardSrc = readSource("src/components/p2p-watch-board.tsx");
   for (const expected of [
+    "Libro de anuncios",
     "Tu compra",
     "Tu venta",
     "Margen Maker",
     "Ref. Taker",
-    "Compra · Competencia",
-    "Venta · Competencia",
-    "Libro de anuncios",
-    "computeBookFlowSummary",
+    "Comprar",
+    "Vender",
+    "No verif.",
+    "Anuncio promocionado",
     "dedupeCanonicalBanks",
+    "p2p-panel-container",
+    "DEFAULT_P2P_PANEL_COUNT",
   ]) {
-    assert.ok(src.includes(expected), `Matriz should use simplified/fixed element: ${expected}`);
+    assert.ok(
+      watchBoardSrc.includes(expected),
+      `P2PWatchBoard should include element: ${expected}`
+    );
   }
-
   assert.ok(
-    src.includes("flow.totalAds > 0"),
-    "Matriz empty book flow must hide proportional bar and show explicit empty indicator instead of 50%"
+    !watchBoardSrc.includes("transition-all"),
+    "P2PWatchBoard must avoid transition-all"
   );
 
   for (const verbose of [
@@ -467,4 +482,91 @@ test("/accounting renders mobile cards below md and dense tables on desktop for 
     assert.ok(chunk.includes("md:hidden"), `${name} tab must render compact mobile cards below md`);
     assert.ok(chunk.includes("hidden md:block"), `${name} tab must keep desktop table at md+`);
   }
+});
+
+test("/accounting supports Pay sync/manual controls, USDT completed filter, auto-period switch, and quick Sheets sync", () => {
+  const src = readSource("src/app/accounting/page.tsx");
+  const bankSrc = readSource("src/lib/bank-names.ts");
+  const marketSrc = readSource("src/app/page.tsx");
+  const sheetsSrc = readSource("src/app/sheets/page.tsx");
+
+  for (const expected of [
+    "+ Manual Pay",
+    "Sync Pay / Retiros",
+    "periods_affected",
+    "bankBoxes",
+    '"warning"',
+    "COMPLETED",
+    "SUCCESS",
+    "syncSheetsNow",
+    "Sheets",
+  ]) {
+    assert.ok(src.includes(expected), `/accounting must include ${expected}`);
+  }
+
+  assert.ok(bankSrc.includes('"BFC"'), "bank-names must map accentless BFC");
+  assert.ok(
+    marketSrc.includes("calculateP2PCycle("),
+    "Dashboard / optimal-route loop must use calculateP2PCycle for Maker/Taker fee parity"
+  );
+
+  for (const tabName of [
+    "Detalle Fiscal",
+    "Resumen Ejecutivo",
+    "Detalle P2P",
+    "Kardex USDT",
+    "Depósitos y Retiros",
+    "Conciliación Bancaria",
+    "Libro Diario",
+    "Libro Mayor",
+  ]) {
+    assert.ok(sheetsSrc.includes(tabName), `/sheets must document tab ${tabName}`);
+  }
+});
+
+test("/orders syncs filters with fiscal summary and server avg price; /accounting exposes SPE Q1/Q2 and IGTF scope", () => {
+  const ordersSrc = readSource("src/app/orders/page.tsx");
+  const accountingSrc = readSource("src/app/accounting/page.tsx");
+  const apiSrc = readSource("src/lib/api.ts");
+
+  assert.ok(ordersSrc.includes("filteredAvgUnitPrice"));
+  assert.ok(ordersSrc.includes("const sharedFilters = {"));
+  assert.ok(ordersSrc.includes("...sharedFilters,"));
+  assert.ok(ordersSrc.includes("all_time: isAllTime"));
+  assert.ok(ordersSrc.includes("date_from: dateFrom || undefined"));
+  assert.ok(ordersSrc.includes("latestLoadRef"));
+  assert.ok(apiSrc.includes("filtered_avg_unit_price"));
+
+  assert.ok(accountingSrc.includes("wmTransferScope"));
+  assert.ok(accountingSrc.includes("THIRD_PARTY_PAYMENT"));
+  assert.ok(accountingSrc.includes("q1_advance_1pct_ves"));
+  assert.ok(accountingSrc.includes("q2_advance_1pct_ves"));
+  assert.ok(accountingSrc.includes("igtf_3pct_estimated_ves"));
+  assert.ok(accountingSrc.includes("hasSealedJournal"));
+  assert.ok(accountingSrc.includes("wmUnitCostVes"));
+  assert.ok(accountingSrc.includes("adjustRetroactiveSellCosts"));
+  assert.ok(ordersSrc.includes("deductible_fees_ves"));
+  assert.ok(apiSrc.includes("adjustRetroactiveSellCosts"));
+});
+
+test("AppShell supports retractable desktop sidebar rail with persistence and keyboard a11y", () => {
+  const src = readSource("src/components/app-shell.tsx");
+
+  for (const expected of [
+    "sidebarCollapsed",
+    "p2p_sidebar_collapsed",
+    "lg:w-[72px]",
+    "lg:pl-[72px]",
+    "left_panel_close",
+    "left_panel_open",
+    "Retraer menú lateral",
+    "Expandir menú lateral",
+    "lg:sr-only",
+    "motion-reduce:transition-none",
+  ]) {
+    assert.ok(src.includes(expected), `AppShell must include collapsible sidebar token: ${expected}`);
+  }
+
+  assert.ok(src.includes("w-64"), "AppShell must keep w-64 for mobile drawer and expanded desktop sidebar");
+  assert.ok(!src.includes("transition-all"), "AppShell collapsible transitions must avoid transition-all");
 });

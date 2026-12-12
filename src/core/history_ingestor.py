@@ -84,7 +84,17 @@ class HistoryIngestor:
                         u_price = float(item.get("unitPrice", 0.0))
                         raw_status = item.get("orderStatus", "COMPLETED")
                         status_str = raw_status.value if hasattr(raw_status, "value") else str(raw_status)
-                        fee_val = float(item.get("commission") or item.get("takerCommission") or 0.0)
+                        role = str(item.get("advertisementRole") or "").strip().upper()
+                        maker_fee = float(item.get("commission") or 0.0)
+                        taker_fee = float(item.get("takerCommission") or 0.0)
+                        if role == "MAKER":
+                            fee_crypto_val = maker_fee
+                        elif role == "TAKER":
+                            fee_crypto_val = taker_fee
+                        else:
+                            fee_crypto_val = maker_fee + taker_fee
+                        fee_crypto_val = round(fee_crypto_val, 8)
+                        fee_fiat_val = round(fee_crypto_val * u_price, 2)
                         bcv_val = self.bcv_service.fetch_current_rate()
                         order = Order(
                             order_number=order_num,
@@ -94,8 +104,8 @@ class HistoryIngestor:
                             fiat_amount=fiat_amt,
                             crypto_amount=crypto_amt,
                             unit_price=u_price,
-                            fee_fiat=fee_val,
-                            fee_crypto=0.0,
+                            fee_fiat=fee_fiat_val,
+                            fee_crypto=fee_crypto_val,
                             bcv_rate=bcv_val,
                             order_status=status_str,
                             created_at=created_dt,
@@ -117,7 +127,8 @@ class HistoryIngestor:
                         u_price = float(item.unitPrice)
                         raw_status = item.orderStatus
                         status_str = raw_status.value if hasattr(raw_status, "value") else str(raw_status)
-                        fee_val = float(item.fee_decimal if hasattr(item, "fee_decimal") else 0.0)
+                        fee_crypto_val = round(float(item.fee_decimal if hasattr(item, "fee_decimal") else 0.0), 8)
+                        fee_fiat_val = round(fee_crypto_val * u_price, 2)
                         bcv_val = self.bcv_service.fetch_current_rate()
                         order = Order(
                             order_number=order_num,
@@ -127,8 +138,8 @@ class HistoryIngestor:
                             fiat_amount=fiat_amt,
                             crypto_amount=crypto_amt,
                             unit_price=u_price,
-                            fee_fiat=fee_val,
-                            fee_crypto=0.0,
+                            fee_fiat=fee_fiat_val,
+                            fee_crypto=fee_crypto_val,
                             bcv_rate=bcv_val,
                             order_status=status_str,
                             created_at=created_dt,

@@ -8,10 +8,12 @@ import {
   RecoveryOptions,
   getRecoveryOptions,
   login,
+  loginGoogle,
   loginTelegram,
   loginTelegramWebApp,
   recoverPassword,
   resetPassword,
+  startGoogleLogin,
 } from "@/lib/api";
 import { useTheme } from "@/lib/theme-context";
 
@@ -21,6 +23,7 @@ export default function LoginPage() {
   const router = useRouter();
   const { theme, setTheme } = useTheme();
   const telegramWidgetRef = useRef<HTMLDivElement>(null);
+  const googleHandledRef = useRef(false);
 
   const [mode, setMode] = useState<AuthMode>("login");
   const [username, setUsername] = useState("");
@@ -108,8 +111,8 @@ export default function LoginPage() {
         setError(null);
         setLoading(true);
         try {
-          await loginTelegram(tgUser);
-          window.location.assign("/");
+          const authRes = await loginTelegram(tgUser);
+          window.location.assign(authRes.user?.needs_profile_completion ? "/complete-profile" : "/");
         } catch (err: any) {
           setError(err.message || "No se pudo autenticar con Telegram.");
         } finally {
@@ -128,6 +131,40 @@ export default function LoginPage() {
       script.setAttribute("data-request-access", "write");
       script.setAttribute("data-userpic", "false");
       telegramWidgetRef.current.appendChild(script);
+    }
+
+    const searchParams = new URLSearchParams(window.location.search);
+    const oauthCode = searchParams.get("code");
+    const oauthState = searchParams.get("state");
+    const oauthErr = searchParams.get("error");
+    if ((oauthCode && oauthState) || oauthErr) {
+      if (googleHandledRef.current) return;
+      googleHandledRef.current = true;
+      const expectedState = sessionStorage.getItem("p2p_google_oauth_state");
+      sessionStorage.removeItem("p2p_google_oauth_state");
+      window.history.replaceState({}, "", "/login");
+      if (oauthErr) {
+        setError("Autenticación con Google cancelada o rechazada.");
+        return;
+      }
+      if (oauthCode && oauthState) {
+        if (!expectedState || expectedState !== oauthState) {
+          setError("Estado OAuth inválido o iniciado desde otro navegador. Intenta iniciar sesión nuevamente.");
+          return;
+        }
+        setLoading(true);
+        setError(null);
+        loginGoogle(oauthCode, oauthState, `${window.location.origin}/login`)
+          .then((authRes) => {
+            window.location.assign(authRes.user?.needs_profile_completion ? "/complete-profile" : "/");
+          })
+          .catch((err: any) => {
+            setError(err.message || "No se pudo completar el inicio de sesión con Google.");
+          })
+          .finally(() => {
+            setLoading(false);
+          });
+      }
     }
   }, [mode, router]);
 
@@ -158,11 +195,28 @@ export default function LoginPage() {
     setError(null);
     setLoading(true);
     try {
-      await loginTelegramWebApp(tg.initData);
-      window.location.assign("/");
+      const authRes = await loginTelegramWebApp(tg.initData);
+      window.location.assign(authRes.user?.needs_profile_completion ? "/complete-profile" : "/");
     } catch (err: any) {
       setError(err.message || "Error verificando firma HMAC de Telegram Mini App.");
     } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleGoogleLogin() {
+    setError(null);
+    setLoading(true);
+    try {
+      const { authorization_url } = await startGoogleLogin(`${window.location.origin}/login`);
+      const parsed = new URL(authorization_url);
+      const oauthState = parsed.searchParams.get("state");
+      if (oauthState) {
+        sessionStorage.setItem("p2p_google_oauth_state", oauthState);
+      }
+      window.location.assign(authorization_url);
+    } catch (err: any) {
+      setError(err.message || "No se pudo iniciar Google Sign-In en este momento.");
       setLoading(false);
     }
   }
@@ -545,9 +599,36 @@ export default function LoginPage() {
                 </button>
               </form>
 
-              {/* SSO con Telegram */}
-              {hasTelegramMiniApp && (
-                <div className="mt-4 pt-4 border-t border-[#1e2430]">
+              {/* SSO con Google y Telegram */}
+              <div className="mt-4 pt-4 border-t border-[#1e2430] space-y-2.5">
+                <button
+                  type="button"
+                  onClick={handleGoogleLogin}
+                  disabled={loading}
+                  className="w-full py-2.5 px-4 rounded-lg bg-surface-container-lowest border border-[#2a3344] text-slate-100 font-semibold text-xs hover:bg-surface-container disabled:opacity-50 transition-colors flex items-center justify-center gap-2.5"
+                >
+                  <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
+                    <path
+                      fill="#4285F4"
+                      d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z"
+                    />
+                    <path
+                      fill="#34A853"
+                      d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z"
+                    />
+                    <path
+                      fill="#FBBC05"
+                      d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z"
+                    />
+                    <path
+                      fill="#EA4335"
+                      d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z"
+                    />
+                  </svg>
+                  <span>Continuar con Google</span>
+                </button>
+
+                {hasTelegramMiniApp && (
                   <button
                     type="button"
                     onClick={handleTelegramMiniAppLogin}
@@ -557,13 +638,13 @@ export default function LoginPage() {
                     <span className="material-symbols-outlined text-[18px]">send</span>
                     <span>Acceso con Telegram</span>
                   </button>
-                </div>
-              )}
+                )}
 
-              <div
-                ref={telegramWidgetRef}
-                className="mt-4 flex justify-center max-w-full overflow-x-auto empty:hidden"
-              />
+                <div
+                  ref={telegramWidgetRef}
+                  className="flex justify-center max-w-full overflow-x-auto empty:hidden"
+                />
+              </div>
 
               <div className="mt-6 pt-5 border-t border-[#1e2430] flex items-center justify-between text-xs">
                 <span className="text-slate-400">¿No tienes cuenta?</span>

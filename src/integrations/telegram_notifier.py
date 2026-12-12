@@ -1556,7 +1556,7 @@ class TelegramNotifier:
                 f"• Retorno Neto Proyectado: `{cross['net_profit_ves_100u']:+,.2f} Bs` / 100 USDT"
             )
 
-        lines.append("\n💡 *Regla de Oro*: En VES se requiere un spread ≥ *0.80%* para amortizar comisiones de Binance (0.35%) y bancarias (0.30% Pago Móvil).")
+        lines.append("\n💡 *Regla de Oro*: En VES se requiere un spread ≥ *0.80%* para amortizar comisiones de Binance (0.25% base Maker, 0% Taker) y bancarias (0.30% Pago Móvil).")
         return "\n".join(lines)
 
     def _handle_spread_monitor(self, command: str) -> str:
@@ -1842,7 +1842,7 @@ class TelegramNotifier:
                     try:
                         from src.reporting.accounting_engine import AccountingEngine
 
-                        AccountingEngine(db=db).record_p2p_trade(
+                        AccountingEngine(db=db, user_id=db_user_id).record_p2p_trade(
                             order=matched_order,
                             voucher=voucher,
                             user_id=db_user_id,

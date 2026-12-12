@@ -91,12 +91,15 @@ export default function OrdersPage() {
       : null;
   const initialSummary =
     typeof window !== "undefined"
-      ? getCachedApiResponse<FiscalSummary>("/api/fiscal/summary?cost_method=FIFO")
+      ? getCachedApiResponse<FiscalSummary>("/api/fiscal/summary?cost_method=FIFO&all_time=true")
       : null;
 
   const [user, setUser] = useState<User | null>(initialUser);
   const [orders, setOrders] = useState<OrderItem[]>(initialOrdersRes?.items || []);
   const [totalOrders, setTotalOrders] = useState<number>(initialOrdersRes?.total || 0);
+  const [filteredAvgUnitPrice, setFilteredAvgUnitPrice] = useState<number | null>(
+    initialOrdersRes?.filtered_avg_unit_price ?? null
+  );
   const [page, setPage] = useState<number>(1);
   const pageSize = 20;
 
@@ -172,6 +175,8 @@ export default function OrdersPage() {
     setDateTo(range.to);
   }
 
+  const latestLoadRef = useRef<number>(0);
+
   const loadOrdersAndSummary = useCallback(
     async (opts?: { silent?: boolean; fresh?: boolean }) => {
       const current = getCurrentUser();
@@ -181,44 +186,77 @@ export default function OrdersPage() {
         return;
       }
 
+      const requestId = ++latestLoadRef.current;
       if (!opts?.silent) setLoading(true);
       try {
         const apiMethod = costMethod === "AVERAGE" ? "AVG" : "FIFO";
         const parsedMin = minAmount.trim() !== "" ? Number(minAmount) : undefined;
         const parsedMax = maxAmount.trim() !== "" ? Number(maxAmount) : undefined;
+        const cleanMin =
+          parsedMin !== undefined && Number.isFinite(parsedMin) && parsedMin >= 0
+            ? parsedMin
+            : undefined;
+        const cleanMax =
+          parsedMax !== undefined && Number.isFinite(parsedMax) && parsedMax >= 0
+            ? parsedMax
+            : undefined;
+        const cleanSearch = searchQuery.trim() || undefined;
+        const cleanStatus = statusFilter === "ALL" ? undefined : statusFilter;
+        const cleanTrade = tradeFilter === "ALL" ? undefined : tradeFilter;
+        const isAllTime = !dateFrom && !dateTo && datePreset === "ALL";
+        const sharedFilters = {
+          trade_type: cleanTrade,
+          order_status: cleanStatus,
+          payment_method: bankFilter || undefined,
+          date_from: dateFrom || undefined,
+          date_to: dateTo || undefined,
+          min_amount: cleanMin,
+          max_amount: cleanMax,
+          search: cleanSearch,
+        };
+        let summaryFailed = false;
         const [ordersRes, summaryRes] = await Promise.all([
           getOrders({
             page,
             page_size: pageSize,
-            trade_type: tradeFilter === "ALL" ? undefined : tradeFilter,
-            order_status: statusFilter === "ALL" ? undefined : statusFilter,
-            payment_method: bankFilter || undefined,
-            date_from: dateFrom || undefined,
-            date_to: dateTo || undefined,
-            min_amount:
-              parsedMin !== undefined && Number.isFinite(parsedMin) && parsedMin >= 0
-                ? parsedMin
-                : undefined,
-            max_amount:
-              parsedMax !== undefined && Number.isFinite(parsedMax) && parsedMax >= 0
-                ? parsedMax
-                : undefined,
+            ...sharedFilters,
             sort_by: sortBy,
-            search: searchQuery.trim() || undefined,
             fresh: opts?.fresh,
           }),
-          getFiscalSummary(undefined, undefined, undefined, apiMethod).catch(() => null),
+          getFiscalSummary(undefined, undefined, undefined, apiMethod, {
+            ...sharedFilters,
+            all_time: isAllTime,
+          }).catch(() => {
+            summaryFailed = true;
+            return null;
+          }),
         ]);
+        if (requestId !== latestLoadRef.current) return;
+
         setOrders(ordersRes.items || []);
         setTotalOrders(ordersRes.total || 0);
-        if (summaryRes) setFiscalSummary(summaryRes);
+        setFilteredAvgUnitPrice(
+          ordersRes.filtered_avg_unit_price !== undefined
+            ? ordersRes.filtered_avg_unit_price
+            : null
+        );
+        if (summaryFailed) {
+          setFiscalSummary(null);
+          setFeedback({
+            type: "error",
+            text: "No se pudo actualizar el resumen fiscal para el filtro seleccionado.",
+          });
+        } else {
+          setFiscalSummary(summaryRes);
+        }
       } catch (err: any) {
+        if (requestId !== latestLoadRef.current) return;
         setFeedback({
           type: "error",
           text: err.message || "Error consultando historial de órdenes P2P.",
         });
       } finally {
-        if (!opts?.silent) setLoading(false);
+        if (requestId === latestLoadRef.current) setLoading(false);
       }
     },
     [
@@ -226,6 +264,7 @@ export default function OrdersPage() {
       tradeFilter,
       statusFilter,
       bankFilter,
+      datePreset,
       dateFrom,
       dateTo,
       minAmount,
@@ -368,12 +407,9 @@ export default function OrdersPage() {
   }
 
   const avgUnitPrice = useMemo(() => {
-    const completed = orders.filter((o) => o.order_status === "COMPLETED");
-    if (!completed.length) return 0;
-    const totalCrypto = completed.reduce((acc, o) => acc + (o.crypto_amount || 0), 0);
-    const totalFiat = completed.reduce((acc, o) => acc + (o.fiat_amount || 0), 0);
-    return totalCrypto > 0 ? totalFiat / totalCrypto : 0;
-  }, [orders]);
+    if (filteredAvgUnitPrice !== null) return filteredAvgUnitPrice;
+    return fiscalSummary?.avg_unit_price ?? 0;
+  }, [filteredAvgUnitPrice, fiscalSummary?.avg_unit_price]);
 
   const totalPages = Math.max(1, Math.ceil(totalOrders / pageSize));
 
@@ -586,12 +622,21 @@ export default function OrdersPage() {
               USDT
             </div>
             <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-              Bs.{" "}
-              {(fiscalSummary?.total_fees_ves ?? 0).toLocaleString("es-VE", {
+              Deducibles (5.1.02+5.2.01): Bs.{" "}
+              {(fiscalSummary?.deductible_fees_ves ?? 0).toLocaleString("es-VE", {
                 minimumFractionDigits: 2,
                 maximumFractionDigits: 2,
               })}
             </div>
+            {(fiscalSummary?.informative_cost_fees_ves ?? 0) > 0 && (
+              <div className="mt-0.5 text-[9px] sm:text-[10px] font-mono text-slate-500 tabular-nums truncate">
+                Costo/Red (inf.): Bs.{" "}
+                {(fiscalSummary?.informative_cost_fees_ves ?? 0).toLocaleString("es-VE", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}
+              </div>
+            )}
           </div>
 
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">

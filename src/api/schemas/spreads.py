@@ -1,8 +1,9 @@
 """Modelos de datos Pydantic para spreads, arbitraje y tasas BCV."""
 
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class RateQuoteItem(BaseModel):
@@ -64,10 +65,16 @@ class BCVHistoryItemResponse(BaseModel):
 
 
 
+ALLOWED_PANEL_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", "BNB", "ETH"})
+ALLOWED_PANEL_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
+
+
 class OrderbookAdItem(BaseModel):
     """Anuncio individual del libro de órdenes en vivo de Binance P2P."""
     adv_no: str
     trade_type: str
+    asset: str = "USDT"
+    fiat: str = "VES"
     price: float
     surplus_usdt: float
     min_ves: float
@@ -78,7 +85,78 @@ class OrderbookAdItem(BaseModel):
     month_orders: int
     finish_rate_pct: float
     is_merchant: bool
+    is_pro_merchant: bool = False
+    is_promoted: bool = False
+    positive_rate_pct: float | None = None
+    pay_time_limit_min: int | None = None
+    is_tradable: bool = True
     banks: list[str]
+
+
+class PanelQueryItem(BaseModel):
+    """Configuración independiente de un panel individual estilo pestaña Binance P2P."""
+    panel_id: str = Field(..., min_length=1, max_length=64)
+    asset: str = Field(default="USDT", min_length=2, max_length=10)
+    fiat: str = Field(default="VES", min_length=3, max_length=5)
+    trade_type: Literal["BUY", "SELL"] = "BUY"
+    bank: str = Field(default="Todos", max_length=64)
+    banks: list[str] | None = Field(default=None, max_length=10)
+    amount_ves: float | None = Field(default=None, ge=0.0, le=500_000_000.0)
+    amount_usdt: float | None = Field(default=None, ge=0.0, le=100_000.0)
+    merchant_only: bool = False
+    hide_promoted: bool = False
+    sort_by: Literal["PRICE", "ORDERS", "COMPLETION"] = "PRICE"
+    rows: int = Field(default=10, ge=1, le=20)
+
+    @field_validator("asset")
+    @classmethod
+    def _validate_asset(cls, value: str) -> str:
+        norm = (value or "").strip().upper()
+        if norm not in ALLOWED_PANEL_ASSETS:
+            raise ValueError(f"Activo P2P no permitido: {value}")
+        return norm
+
+    @field_validator("fiat")
+    @classmethod
+    def _validate_fiat(cls, value: str) -> str:
+        norm = (value or "").strip().upper()
+        if norm not in ALLOWED_PANEL_FIATS:
+            raise ValueError(f"Moneda fíat P2P no permitida: {value}")
+        return norm
+
+
+class PanelOrderbookResponse(BaseModel):
+    """Respuesta enriquecida de un panel individual del libro de anuncios P2P."""
+    panel_id: str
+    asset: str
+    fiat: str
+    trade_type: str
+    bank_filter: str
+    pay_types: list[str]
+    trans_amount_ves: float
+    merchant_only: bool
+    hide_promoted: bool
+    sort_by: str
+    total_ads: int = 0
+    best_price: float = 0.0
+    vwap_price: float = 0.0
+    visible_liquidity_crypto: float = 0.0
+    verified_count: int = 0
+    unverified_count: int = 0
+    ads: list[OrderbookAdItem]
+    source: str
+    timestamp: datetime
+
+
+class BatchPanelsRequest(BaseModel):
+    """Solicitud por lote para hidratar los 7+ paneles independientes en una sola petición."""
+    panels: list[PanelQueryItem] = Field(..., min_length=1, max_length=16)
+
+
+class BatchPanelsResponse(BaseModel):
+    """Respuesta por lote para todos los paneles P2P activos del comerciante."""
+    panels: list[PanelOrderbookResponse]
+    timestamp: datetime
 
 
 class FilteredOrderbookResponse(BaseModel):

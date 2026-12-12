@@ -9,7 +9,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any, ClassVar, cast
 
 import httpx
@@ -259,8 +259,13 @@ class BankReceiptOCR:
 
         voucher_date = None
         if extracted.date_time:
+            vet_tz = timezone(timedelta(hours=-4))
             try:
-                voucher_date = datetime.strptime(extracted.date_time[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=UTC)
+                voucher_date = (
+                    datetime.strptime(extracted.date_time[:19], "%Y-%m-%d %H:%M:%S")
+                    .replace(tzinfo=vet_tz)
+                    .astimezone(UTC)
+                )
             except ValueError:
                 voucher_date = datetime.now(UTC)
 

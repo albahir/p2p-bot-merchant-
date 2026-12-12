@@ -497,17 +497,23 @@ def _extract_period_year_month(text: str, fallback_year: int) -> tuple[int, int 
         year = int(m_dmy.group(2))
         return year, month
 
-    m_yr = re.search(r"\b(20\d{2})\b", upper)
-    if m_yr:
-        year = int(m_yr.group(1))
+    m_iso = re.search(r"\b(20\d{2})[\/\-](0?[1-9]|1[0-2])[\/\-]\d{1,2}\b", upper)
+    if m_iso:
+        year = int(m_iso.group(1))
+        month = int(m_iso.group(2))
         return year, month
 
-    # Soporte para fechas con año de 2 dígitos (ej. Mercantil portada: 01-10-26 / 31-10-26)
+    # Soporte para fechas con año de 2 dígitos (ej. Mercantil portada: 01-10-26 / 31-10-26) antes del año suelto
     m_dmy2 = re.search(r"\b(?:0?[1-9]|[12]\d|3[01])[\/\-](0?[1-9]|1[0-2])[\/\-](\d{2})\b", upper)
     if m_dmy2:
         month = int(m_dmy2.group(1))
         y2 = int(m_dmy2.group(2))
         year = (2000 + y2) if y2 < 80 else (1900 + y2)
+        return year, month
+
+    m_yr = re.search(r"\b(20\d{2})\b", upper)
+    if m_yr:
+        year = int(m_yr.group(1))
     return year, month
 
 
@@ -667,6 +673,7 @@ def _parse_vet_date(raw_date: str, default_year: int) -> tuple[str, datetime] | 
         time_part = m_time.group(1)
 
     date_only = re.split(r"[\sT]+", s)[0].strip()
+    s_without_time = re.sub(r"[\sT]+\d{1,2}:\d{2}(?::\d{2})?.*$", "", s).strip()
 
     year = default_year
     month = 0
@@ -674,7 +681,7 @@ def _parse_vet_date(raw_date: str, default_year: int) -> tuple[str, datetime] | 
 
     m_iso = re.match(r"^(\d{4})[\/\.-](\d{1,2})[\/\.-](\d{1,2})$", date_only)
     m_dmy = re.match(r"^(\d{1,2})[\/\.-](\d{1,2})(?:[\/\.-](\d{2,4}))?$", date_only)
-    m_txt = re.match(r"^(\d{1,2})[\s\/\-]([A-Za-z]{3})(?:[\s\/\-](\d{2,4}))?$", s.upper())
+    m_txt = re.match(r"^(\d{1,2})[\s\/\-]([A-Za-z]{3})(?:[\s\/\-](\d{2,4}))?$", s_without_time.upper())
 
     if m_iso:
         year = int(m_iso.group(1))
@@ -4230,7 +4237,7 @@ class BankStatementImporter:
         if norm_row_ref == "S/R":
             return False
         norm_row_bank = normalize_bank_name(bank_name)
-        row_day = datetime.strptime(row.date_vet, "%Y-%m-%d").date()
+        row_day = datetime.strptime(row.date_vet[:10], "%Y-%m-%d").date()
 
         for v in existing_vouchers:
             v_fee = float(v.bank_fee_ves or 0.0)
@@ -4265,7 +4272,7 @@ class BankStatementImporter:
     ) -> bool:
         norm_row_bank = normalize_bank_name(bank_name)
         norm_row_ref = normalize_reference(row.reference_number)
-        row_day = datetime.strptime(row.date_vet, "%Y-%m-%d").date()
+        row_day = datetime.strptime(row.date_vet[:10], "%Y-%m-%d").date()
 
         for v in existing_vouchers:
             if abs(float(v.amount_ves or 0.0) - row.amount_ves) > 0.05:
@@ -4418,8 +4425,20 @@ class BankStatementImporter:
         norm_bank = normalize_bank_name(bank_name)
         active_rows = [r for r in rows if r.action not in ("IGNORE", "DUPLICATE_EXISTING")]
 
-        # 1. Fail-Closed: verificar si alguno de los períodos activos ya tiene cierre mensual sellado
-        periods_to_touch = {r.date_vet[:7] for r in active_rows if len(r.date_vet) >= 7}
+        # 1. Normalizar fechas VET primero y validar períodos cerrados (Fail-closed)
+        parsed_entries: list[tuple[str, datetime]] = []
+        default_year = datetime.now(VET_TZ).year
+        for r in active_rows:
+            p_dt = _parse_vet_date(r.date_vet, default_year)
+            if p_dt is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Fecha bancaria inválida o ilegible en fila #{r.row_index}: '{r.date_vet}'. Corrige el formato (YYYY-MM-DD) antes de importar.",
+                )
+            parsed_entries.append(p_dt)
+        parsed_dates = [dt for _, dt in parsed_entries]
+
+        periods_to_touch = {norm_d[:7] for norm_d, _ in parsed_entries if len(norm_d) >= 7}
         for per in sorted(periods_to_touch):
             snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == per)
             snap = _apply_user_scope(db, snap_q, FiscalPeriodSnapshot, user_id).first()
@@ -4435,12 +4454,6 @@ class BankStatementImporter:
         voucher_repo = BankVoucherRepository(db, user_id=user_id)
         order_repo = OrderRepository(db, user_id=user_id)
         acct_engine = AccountingEngine(db=db, user_id=user_id)
-
-        # Cargar comprobantes previos acotados al rango real de fechas del lote (sin truncar a 2000)
-        parsed_dates: list[datetime] = []
-        for r in active_rows:
-            p_dt = _parse_vet_date(r.date_vet, datetime.now(VET_TZ).year)
-            parsed_dates.append(p_dt[1] if p_dt else datetime.now(UTC))
 
         if parsed_dates:
             min_dt = (min(parsed_dates) - timedelta(days=4)).astimezone(UTC).replace(tzinfo=None)
@@ -4478,7 +4491,7 @@ class BankStatementImporter:
         journal_entries_created = 0
 
         try:
-            for row, tx_dt in zip(active_rows, parsed_dates, strict=False):
+            for row, (norm_date_vet, tx_dt) in zip(active_rows, parsed_entries, strict=False):
                 amt = round(float(row.amount_ves), 2)
                 fee_amt = round(float(row.bank_fee_ves or (amt if row.action == "BANK_FEE" else 0.0)), 2)
                 if amt <= 0.0 and fee_amt <= 0.0:
@@ -4488,7 +4501,7 @@ class BankStatementImporter:
                 # Idempotencia O(1) ante reenvíos simultáneos o repetidos
                 probe_row = ParsedStatementRow(
                     row_index=row.row_index,
-                    date_vet=row.date_vet,
+                    date_vet=norm_date_vet,
                     voucher_datetime_utc=tx_dt,
                     reference_number=row.reference_number,
                     concept=row.concept,
@@ -4504,10 +4517,15 @@ class BankStatementImporter:
                 if self._is_duplicate_voucher(probe_row, norm_bank, cand_vouchers):
                     ignored_rows += 1
                     continue
+                if row.action == "BANK_FEE" and self._is_fee_already_covered_by_existing_voucher(
+                    probe_row, norm_bank, cand_vouchers
+                ):
+                    ignored_rows += 1
+                    continue
 
                 safe_ref = (norm_ref if row.reference_number else "S/R")[:50]
                 if safe_ref == "S/R":
-                    safe_ref = f"STMT-{row.date_vet.replace('-', '')}-{row.row_index}"[:50]
+                    safe_ref = f"STMT-{norm_date_vet.replace('-', '')}-{row.row_index}"[:50]
                 safe_concept = _sanitize_cell_text(row.concept, max_len=255)
 
                 matched_order: Order | None = None

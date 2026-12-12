@@ -90,8 +90,8 @@ class AuthService:
         return cls.verify_password(cls.normalize_secret_answer(answer), hashed)
 
     def authenticate(self, username: str, password: str) -> User | None:
-        """Valida credenciales web y retorna el usuario si es activo y válido."""
-        user = self.user_repo.get_by_username(username.strip())
+        """Valida credenciales web (alias, correo electrónico o Telegram ID) y retorna el usuario si es activo y válido."""
+        user = self.user_repo.get_by_identifier(username.strip())
         if not user or not user.is_active:
             return None
         if self.verify_password(password, str(user.password_hash)):

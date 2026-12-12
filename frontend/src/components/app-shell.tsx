@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
@@ -83,7 +83,50 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
   const { user, bcv, botStatus, binanceStatus, wsConnected, refreshTelemetry } = useTelemetry();
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [togglingBot, setTogglingBot] = useState(false);
+  const collapseBtnRef = useRef<HTMLButtonElement | null>(null);
+  const expandBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    try {
+      if (localStorage.getItem("p2p_sidebar_collapsed") === "1") {
+        setSidebarCollapsed(true);
+      }
+    } catch {
+      // Ignorar si localStorage no está disponible
+    }
+  }, []);
+
+  function setDesktopSidebarCollapsed(next: boolean, fromKeyboard = false) {
+    setSidebarCollapsed(next);
+    try {
+      localStorage.setItem("p2p_sidebar_collapsed", next ? "1" : "0");
+    } catch {
+      // Ignorar si localStorage no está disponible
+    }
+    if (fromKeyboard && typeof window !== "undefined") {
+      window.requestAnimationFrame(() => {
+        if (next) {
+          expandBtnRef.current?.focus();
+        } else {
+          collapseBtnRef.current?.focus();
+        }
+      });
+    }
+  }
+
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      user?.needs_profile_completion &&
+      pathname !== "/complete-profile" &&
+      pathname !== "/login" &&
+      pathname !== "/register"
+    ) {
+      window.location.replace("/complete-profile");
+    }
+  }, [user, pathname]);
 
   async function handleToggleBot() {
     if (!user || user.role !== "ADMIN" || togglingBot) return;
@@ -120,6 +163,13 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
       ? "bg-surface-container-high text-slate-300 border-[#283140]"
       : "bg-slate-800 text-slate-400 border-slate-700";
 
+  const roleLabel =
+    user?.role === "ADMIN"
+      ? "ADMINISTRADOR"
+      : user?.role === "TRADER"
+      ? "COMERCIANTE"
+      : "INVITADO";
+
   return (
     <div
       className={`min-h-dvh bg-background text-on-surface flex flex-col lg:flex-row ${
@@ -138,36 +188,67 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
       <aside
         id="primary-navigation-drawer"
         aria-label="Navegación principal"
-        className={`fixed inset-y-0 left-0 z-50 w-64 bg-surface border-r border-[#1e2430] flex flex-col justify-between overflow-y-auto overscroll-contain touch-pan-y transition-transform duration-200 lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 w-64 bg-surface border-r border-[#1e2430] flex flex-col justify-between overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y transition-[transform,width] duration-200 motion-reduce:transition-none lg:translate-x-0 ${
+          sidebarCollapsed ? "lg:w-[72px]" : "lg:w-64"
+        } ${
           mobileMenuOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
         <div>
           {/* Identidad de Marca */}
-          <div className="h-16 px-5 flex items-center justify-between border-b border-[#1e2430]">
-            <Link href="/" className="flex items-center gap-3 group">
-              <div className="w-9 h-9 rounded-lg bg-primary-container/15 border border-primary-container/30 flex items-center justify-center text-primary-container group-hover:bg-primary-container/25 transition-colors">
-                <span className="material-symbols-outlined text-[20px]">bolt</span>
+          <div
+            className={`h-16 flex items-center border-b border-[#1e2430] ${
+              sidebarCollapsed ? "px-5 justify-between lg:px-0 lg:justify-center" : "px-5 justify-between"
+            }`}
+          >
+            <Link
+              href="/"
+              onClick={() => setMobileMenuOpen(false)}
+              title={sidebarCollapsed ? "Comerciante P2P — Matriz" : undefined}
+              className="flex items-center gap-3 group min-w-0"
+            >
+              <div className="w-9 h-9 rounded-lg bg-primary-container/15 border border-primary-container/30 flex items-center justify-center text-primary-container group-hover:bg-primary-container/25 transition-colors shrink-0">
+                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">bolt</span>
               </div>
-              <div>
+              <div className={sidebarCollapsed ? "lg:sr-only" : ""}>
                 <div className="text-sm font-bold tracking-tight text-white leading-none">
                   Comerciante P2P
                 </div>
               </div>
             </Link>
+            {!sidebarCollapsed && (
+              <button
+                ref={collapseBtnRef}
+                type="button"
+                onClick={(e) => setDesktopSidebarCollapsed(true, e.detail === 0)}
+                className="hidden lg:inline-flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-surface-container focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-container transition-colors shrink-0"
+                aria-label="Retraer menú lateral"
+                aria-expanded={true}
+                aria-controls="primary-navigation-drawer"
+                title="Retraer menú"
+              >
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">
+                  left_panel_close
+                </span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setMobileMenuOpen(false)}
               className="lg:hidden text-slate-400 hover:text-white p-1"
               aria-label="Cerrar menú"
             >
-              <span className="material-symbols-outlined text-[20px]">close</span>
+              <span className="material-symbols-outlined text-[20px]" aria-hidden="true">close</span>
             </button>
           </div>
 
-          {/* Menú Operativo de 6 Módulos */}
+          {/* Menú Operativo de 7 Módulos */}
           <div className="px-3 py-4">
-            <div className="px-3 mb-2 text-[10px] font-mono uppercase tracking-widest text-slate-500">
+            <div
+              className={`px-3 mb-2 text-[10px] font-mono uppercase tracking-widest text-slate-500 ${
+                sidebarCollapsed ? "lg:hidden" : ""
+              }`}
+            >
               Menú
             </div>
             <nav className="space-y-1">
@@ -188,26 +269,41 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                     onFocus={() => prefetchRouteData(item.href)}
                     aria-current={isActive ? "page" : undefined}
                     onClick={() => setMobileMenuOpen(false)}
-                    className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-xs transition-colors duration-150 ${
+                    title={
+                      sidebarCollapsed
+                        ? isRestricted
+                          ? `${item.label} (requiere rol comerciante)`
+                          : item.label
+                        : undefined
+                    }
+                    className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-xs transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-container ${
+                      sidebarCollapsed ? "lg:px-0 lg:justify-center" : ""
+                    } ${
                       isActive
                         ? "bg-primary-container/12 text-primary font-semibold border-r-2 border-primary-container"
                         : "text-slate-400 hover:text-white hover:bg-surface-container-low font-medium"
                     }`}
                   >
-                    <div className="flex items-center gap-3 min-w-0">
+                    <div className={`flex items-center gap-3 min-w-0 ${sidebarCollapsed ? "lg:gap-0 lg:justify-center" : ""}`}>
                       <span
+                        aria-hidden="true"
                         className={`material-symbols-outlined text-[18px] ${
                           isActive ? "text-primary-container" : "text-slate-500"
                         }`}
                       >
                         {item.icon}
                       </span>
-                      <span className="truncate">{item.label}</span>
+                      <span className={sidebarCollapsed ? "truncate lg:sr-only" : "truncate"}>
+                        {item.label}
+                      </span>
                     </div>
                     {isRestricted && (
                       <span
-                        className="material-symbols-outlined text-[14px] text-slate-600"
+                        className={`material-symbols-outlined text-[14px] text-slate-600 ${
+                          sidebarCollapsed ? "lg:hidden" : ""
+                        }`}
                         title="Requiere rol comerciante"
+                        aria-hidden={sidebarCollapsed ? true : undefined}
                       >
                         lock
                       </span>
@@ -220,67 +316,97 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
         </div>
 
         {/* Pie del Sidebar: Seguridad + Operador RBAC */}
-        <div className="p-3 border-t border-[#1e2430] space-y-2.5">
-          <div className="px-3 py-2 rounded-lg bg-surface-container-low border border-[#1e2430] flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <span className="material-symbols-outlined text-[15px] text-tertiary">
+        <div className={`p-3 border-t border-[#1e2430] space-y-2.5 ${sidebarCollapsed ? "lg:px-2" : ""}`}>
+          <div
+            title={wsConnected ? "En vivo" : "Sin conexión — actualización periódica"}
+            className={`px-3 py-2 rounded-lg bg-surface-container-low border border-[#1e2430] flex items-center justify-between ${
+              sidebarCollapsed ? "lg:px-0 lg:justify-center" : ""
+            }`}
+          >
+            <div className={`flex items-center gap-2 ${sidebarCollapsed ? "lg:hidden" : ""}`}>
+              <span className="material-symbols-outlined text-[15px] text-tertiary" aria-hidden="true">
                 verified_user
               </span>
               <span className="text-[10px] font-mono text-slate-300">
                 {wsConnected ? "En vivo" : "Sin conexión"}
               </span>
             </div>
+            <span className={sidebarCollapsed ? "hidden lg:sr-only" : "hidden"}>
+              {wsConnected ? "Estado: En vivo" : "Estado: Sin conexión"}
+            </span>
             <span
+              aria-hidden="true"
               className={`w-2 h-2 rounded-full ${
-                wsConnected ? "bg-tertiary animate-pulse" : "bg-primary-container"
+                wsConnected ? "bg-tertiary animate-pulse motion-reduce:animate-none" : "bg-primary-container"
               }`}
-              title={wsConnected ? "En vivo" : "Actualización periódica"}
             />
           </div>
 
           {user ? (
-            <div className="p-2.5 rounded-lg bg-surface-container border border-[#1e2430] flex items-center justify-between gap-2">
+            <div
+              className={`p-2.5 rounded-lg bg-surface-container border border-[#1e2430] flex items-center justify-between gap-2 ${
+                sidebarCollapsed ? "lg:p-2 lg:flex-col lg:items-center lg:gap-2" : ""
+              }`}
+            >
               <div className="flex items-center gap-2.5 min-w-0">
-                <div className="w-8 h-8 rounded-lg bg-primary-container/20 border border-primary-container/30 flex items-center justify-center font-mono text-xs font-bold text-primary shrink-0">
+                <div
+                  title={`${user.username} (${roleLabel})`}
+                  className="w-8 h-8 rounded-lg bg-primary-container/20 border border-primary-container/30 flex items-center justify-center font-mono text-xs font-bold text-primary shrink-0"
+                >
                   {user.username.slice(0, 2).toUpperCase()}
                 </div>
-                <div className="min-w-0">
+                <div className={`min-w-0 ${sidebarCollapsed ? "lg:hidden" : ""}`}>
                   <div className="text-xs font-semibold text-white truncate">
                     {user.username}
                   </div>
                   <span
                     className={`inline-block mt-0.5 px-1.5 py-0.2 text-[9px] font-mono font-bold uppercase rounded border ${roleBadgeStyle}`}
                   >
-                    {user.role === "ADMIN"
-                      ? "ADMINISTRADOR"
-                      : user.role === "TRADER"
-                      ? "COMERCIANTE"
-                      : "INVITADO"}
+                    {roleLabel}
                   </span>
                 </div>
               </div>
               <button
                 type="button"
                 onClick={logout}
-                className="p-1.5 rounded-md text-slate-400 hover:text-error hover:bg-error/10 transition-colors shrink-0"
+                className="p-1.5 rounded-md text-slate-400 hover:text-error hover:bg-error/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-error/60 transition-colors shrink-0"
                 title="Cerrar sesión"
+                aria-label="Cerrar sesión"
               >
-                <span className="material-symbols-outlined text-[18px]">logout</span>
+                <span className="material-symbols-outlined text-[18px]" aria-hidden="true">logout</span>
               </button>
             </div>
           ) : (
-            <div className="grid grid-cols-2 gap-2">
+            <div className={`grid grid-cols-2 gap-2 ${sidebarCollapsed ? "lg:grid-cols-1 lg:gap-1.5" : ""}`}>
               <Link
                 href="/login"
-                className="px-3 py-2 rounded-lg bg-primary-container text-on-primary font-semibold text-xs text-center hover:brightness-110 transition-[filter] duration-150"
+                title="Ingresar"
+                className="px-3 py-2 lg:px-2 rounded-lg bg-primary-container text-on-primary font-semibold text-xs flex items-center justify-center hover:brightness-110 transition-[filter] duration-150"
               >
-                Ingresar
+                <span
+                  className={`material-symbols-outlined text-[16px] ${
+                    sidebarCollapsed ? "hidden lg:inline-block" : "hidden"
+                  }`}
+                  aria-hidden="true"
+                >
+                  login
+                </span>
+                <span className={sidebarCollapsed ? "lg:sr-only" : ""}>Ingresar</span>
               </Link>
               <Link
                 href="/register"
-                className="px-3 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-slate-300 font-medium text-xs text-center hover:text-white hover:border-slate-600 transition-colors duration-150"
+                title="Registro"
+                className="px-3 py-2 lg:px-2 rounded-lg bg-surface-container border border-[#1e2430] text-slate-300 font-medium text-xs flex items-center justify-center hover:text-white hover:border-slate-600 transition-colors duration-150"
               >
-                Registro
+                <span
+                  className={`material-symbols-outlined text-[16px] ${
+                    sidebarCollapsed ? "hidden lg:inline-block" : "hidden"
+                  }`}
+                  aria-hidden="true"
+                >
+                  person_add
+                </span>
+                <span className={sidebarCollapsed ? "lg:sr-only" : ""}>Registro</span>
               </Link>
             </div>
           )}
@@ -288,7 +414,11 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
       </aside>
 
       {/* Contenedor Principal */}
-      <div className="flex-1 flex flex-col lg:pl-64 min-w-0">
+      <div
+        className={`flex-1 flex flex-col min-w-0 transition-[padding-left] duration-200 motion-reduce:transition-none ${
+          sidebarCollapsed ? "lg:pl-[72px]" : "lg:pl-64"
+        }`}
+      >
         {/* Indicador Global Constante de Parada de Seguridad en todas las pestañas */}
         {isPaused && (
           <div
@@ -332,8 +462,24 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
               className="lg:hidden p-1.5 rounded-lg bg-surface-container border border-[#1e2430] text-slate-300 hover:text-white shrink-0"
               aria-label="Abrir navegación"
             >
-              <span className="material-symbols-outlined text-[20px]">menu</span>
+              <span className="material-symbols-outlined text-[20px]" aria-hidden="true">menu</span>
             </button>
+            {sidebarCollapsed && (
+              <button
+                ref={expandBtnRef}
+                type="button"
+                onClick={(e) => setDesktopSidebarCollapsed(false, e.detail === 0)}
+                aria-expanded={false}
+                aria-controls="primary-navigation-drawer"
+                aria-label="Expandir menú lateral"
+                title="Expandir menú"
+                className="hidden lg:inline-flex items-center justify-center p-1.5 rounded-lg bg-surface-container border border-[#1e2430] text-slate-300 hover:text-white hover:border-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-container transition-colors shrink-0"
+              >
+                <span className="material-symbols-outlined text-[20px]" aria-hidden="true">
+                  left_panel_open
+                </span>
+              </button>
+            )}
 
             {/* Telemetría BCV, USDT/VES y Weight */}
             <div className="flex-1 min-w-0 flex items-center gap-1.5 sm:gap-2 overflow-x-auto overscroll-x-contain touch-pan-x no-scrollbar py-1">

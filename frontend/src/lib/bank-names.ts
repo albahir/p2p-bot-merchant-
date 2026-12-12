@@ -38,7 +38,7 @@ export function canonicalBankName(rawName: string): string {
   if (low.includes("bancaribe")) return "Bancaribe";
   if (low.includes("banplus")) return "Banplus";
   if (low.includes("tesoro")) return "Banco del Tesoro";
-  if (low.includes("fondo común") || low === "bfc") return "BFC";
+  if (low.includes("fondo común") || low.includes("fondo comun") || low === "bfc") return "BFC";
   return cleaned;
 }
 

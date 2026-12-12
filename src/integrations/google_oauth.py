@@ -17,7 +17,9 @@ from config.settings import Settings
 
 AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
 STATE_TTL_SECONDS = 600
+LOGIN_SCOPES: list[str] = ["openid", "email", "profile"]
 SCOPES: list[str] = [
     "https://www.googleapis.com/auth/drive.file",
     "https://www.googleapis.com/auth/spreadsheets",
@@ -186,3 +188,88 @@ def exchange_code(
     if email:
         result["email"] = email
     return result
+
+
+def build_login_authorization_url(
+    settings: Settings,
+    state: str,
+    redirect_uri: str | None = None,
+) -> str:
+    """Construye la URL de Google Sign-In usando únicamente scopes básicos no sensibles."""
+    if not is_oauth_configured(settings):
+        raise GoogleOAuthError("Google OAuth 2.0 no está configurado en el servidor.")
+
+    params = {
+        "client_id": (settings.GOOGLE_OAUTH_CLIENT_ID or "").strip(),
+        "redirect_uri": (redirect_uri or settings.GOOGLE_OAUTH_REDIRECT_URI).strip(),
+        "response_type": "code",
+        "scope": " ".join(LOGIN_SCOPES),
+        "prompt": "select_account",
+        "state": state,
+    }
+    return f"{AUTH_ENDPOINT}?{urlencode(params)}"
+
+
+def exchange_login_code(
+    settings: Settings,
+    code: str,
+    redirect_uri: str | None = None,
+    http_client: httpx.Client | None = None,
+) -> dict[str, Any]:
+    """Intercambia el code de Google Sign-In y obtiene perfil verificado desde userinfo."""
+    if not is_oauth_configured(settings):
+        raise GoogleOAuthError("Google OAuth 2.0 no está configurado.")
+    cleaned_code = (code or "").strip()
+    if not cleaned_code:
+        raise GoogleOAuthError("Código de autorización vacío.")
+
+    form_data = {
+        "code": cleaned_code,
+        "client_id": (settings.GOOGLE_OAUTH_CLIENT_ID or "").strip(),
+        "client_secret": (settings.GOOGLE_OAUTH_CLIENT_SECRET or "").strip(),
+        "redirect_uri": (redirect_uri or settings.GOOGLE_OAUTH_REDIRECT_URI).strip(),
+        "grant_type": "authorization_code",
+    }
+
+    own_client = http_client is None
+    client = http_client or httpx.Client(timeout=15.0)
+    try:
+        token_resp = client.post(TOKEN_ENDPOINT, data=form_data)
+        if token_resp.status_code != 200:
+            err_code = "token_exchange_failed"
+            try:
+                err_code = str(token_resp.json().get("error") or err_code)
+            except ValueError:
+                pass
+            raise GoogleOAuthError(f"Google rechazó el inicio de sesión ({err_code}).")
+
+        token_data = token_resp.json()
+        access_token = str(token_data.get("access_token") or "").strip()
+        if not access_token:
+            raise GoogleOAuthError("Google no devolvió un token de acceso válido.")
+
+        info_resp = client.get(
+            USERINFO_ENDPOINT,
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if info_resp.status_code != 200:
+            raise GoogleOAuthError("No se pudo verificar la identidad del usuario con Google.")
+        profile = info_resp.json()
+    except httpx.HTTPError as exc:
+        raise GoogleOAuthError("Error de red al verificar sesión con Google.") from exc
+    except ValueError as exc:
+        raise GoogleOAuthError("Respuesta inválida del servidor OAuth de Google.") from exc
+    finally:
+        if own_client:
+            client.close()
+
+    email = str(profile.get("email") or "").strip().lower()
+    if not email or profile.get("email_verified") is not True:
+        raise GoogleOAuthError("Tu cuenta de Google debe tener un correo electrónico verificado.")
+
+    return {
+        "sub": str(profile.get("sub") or "").strip(),
+        "email": email,
+        "email_verified": True,
+        "name": str(profile.get("name") or "").strip() or None,
+    }
