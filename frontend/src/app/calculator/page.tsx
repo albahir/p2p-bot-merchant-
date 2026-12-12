@@ -492,11 +492,25 @@ function CalculatorContent() {
                 : "—"}
             </div>
             <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-              {simulation.hasValidRates
-                ? isUsdCycle
-                  ? `Recompra actual: Bs. ${buyRate.toFixed(2)}`
-                  : `Venta actual: Bs. ${sellRate.toFixed(2)}`
-                : "Sin tasa activa"}
+              {simulation.hasValidRates ? (
+                isUsdCycle ? (
+                  <>
+                    Recompra actual:{" "}
+                    <span className="text-emerald-400 font-semibold">
+                      Bs. {buyRate.toFixed(2)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    Venta actual:{" "}
+                    <span className="text-rose-400 font-semibold">
+                      Bs. {sellRate.toFixed(2)}
+                    </span>
+                  </>
+                )
+              ) : (
+                "Sin tasa activa"
+              )}
             </div>
           </div>
 
@@ -717,94 +731,16 @@ function CalculatorContent() {
               )}
             </div>
 
-            {/* Pierna de VENTA USDT (Recibir Bs = 0% comisión bancaria) */}
-            <div
-              className={`p-3.5 rounded-xl bg-surface-container border border-[#1e2430] space-y-3 ${
-                isUsdCycle ? "" : "order-last"
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-bold text-white">
-                  {isUsdCycle ? "1. Venta USDT (Recibes Bs)" : "2. Salida / Venta USDT (Recibes Bs)"}
-                </span>
-                <div className="flex rounded-md bg-surface-container-lowest p-0.5 border border-[#1e2430] text-[10px] font-mono shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleChangeSellLegRole("MAKER")}
-                    className={`px-2 py-0.5 rounded cursor-pointer ${
-                      sellRole === "MAKER"
-                        ? "bg-primary-container text-on-primary font-bold"
-                        : "text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    Publicar ({formattedMakerFee})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleChangeSellLegRole("TAKER")}
-                    className={`px-2 py-0.5 rounded cursor-pointer ${
-                      sellRole === "TAKER"
-                        ? "bg-tertiary text-on-tertiary font-bold"
-                        : "text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    Tomar (0%)
-                  </button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div>
-                  <label
-                    htmlFor="calc-sell-bank"
-                    className="block text-[10px] font-mono text-slate-400 mb-1"
-                  >
-                    Banco donde recibes Bs
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <BankLogo bankName={sellBank} size={28} />
-                    <select
-                      id="calc-sell-bank"
-                      value={sellBank}
-                      onChange={(e) => handleSelectSellBank(e.target.value)}
-                      className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white focus:border-primary-container focus:outline-hidden"
-                    >
-                      {bankSelectList.map((b) => (
-                        <option key={`sell-${b}`} value={b}>
-                          {b}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                <div>
-                  <label
-                    htmlFor="calc-sell-rate"
-                    className="block text-[10px] font-mono text-slate-400 mb-1"
-                  >
-                    Tasa Venta (Bs/USDT)
-                  </label>
-                  <BankAmountInput
-                    id="calc-sell-rate"
-                    value={sellRate}
-                    onChange={setSellRate}
-                    ariaLabel="Tasa Venta (Bs/USDT)"
-                    className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono font-bold text-primary tabular-nums focus:border-primary-container focus:outline-hidden"
-                  />
-                </div>
-              </div>
-
-              <div className="flex items-center gap-1.5 text-[10px] font-mono text-tertiary">
-                <span className="material-symbols-outlined text-[13px]">check_circle</span>
-                <span>0% com. bancaria al recibir Bs</span>
-              </div>
-            </div>
-
             {/* Pierna de COMPRA / RECOMPRA USDT (Aquí es donde TÚ envías Bs -> aplica comisión bancaria) */}
-            <div className="p-3.5 rounded-xl bg-surface-container border border-[#1e2430] space-y-3">
+            <div className="p-3.5 rounded-xl bg-surface-container border border-emerald-500/40 space-y-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-bold text-white">
-                  {isUsdCycle ? "2. Recompra USDT (Envías Bs)" : "1. Entrada / Compra USDT (Envías Bs)"}
+                <span className="text-xs font-bold text-emerald-400 inline-flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                    south_west
+                  </span>
+                  <span>
+                    {isUsdCycle ? "Recompra USDT (Paso 3 · Envías Bs)" : "Compra USDT (Paso 1 · Envías Bs)"}
+                  </span>
                 </span>
                 <div className="flex rounded-md bg-surface-container-lowest p-0.5 border border-[#1e2430] text-[10px] font-mono shrink-0">
                   <button
@@ -823,7 +759,7 @@ function CalculatorContent() {
                     onClick={() => handleChangeBuyLegRole("TAKER")}
                     className={`px-2 py-0.5 rounded cursor-pointer ${
                       buyRole === "TAKER"
-                        ? "bg-tertiary text-on-tertiary font-bold"
+                        ? "bg-secondary text-on-secondary font-bold"
                         : "text-slate-400 hover:text-white"
                     }`}
                   >
@@ -846,7 +782,7 @@ function CalculatorContent() {
                       id="calc-buy-bank"
                       value={buyBank}
                       onChange={(e) => handleSelectBuyBank(e.target.value)}
-                      className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white focus:border-primary-container focus:outline-hidden"
+                      className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white focus:border-emerald-400 focus:outline-hidden"
                     >
                       {bankSelectList.map((b) => (
                         <option key={`buy-${b}`} value={b}>
@@ -861,14 +797,14 @@ function CalculatorContent() {
                     htmlFor="calc-buy-rate"
                     className="block text-[10px] font-mono text-slate-400 mb-1"
                   >
-                    Tasa Compra (Bs/USDT)
+                    {isUsdCycle ? "Tasa Recompra (Bs/USDT)" : "Tasa Compra (Bs/USDT)"}
                   </label>
                   <BankAmountInput
                     id="calc-buy-rate"
                     value={buyRate}
                     onChange={setBuyRate}
-                    ariaLabel="Tasa Compra (Bs/USDT)"
-                    className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono font-bold text-white tabular-nums focus:border-primary-container focus:outline-hidden"
+                    ariaLabel={isUsdCycle ? "Tasa Recompra (Bs/USDT)" : "Tasa Compra (Bs/USDT)"}
+                    className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono font-bold text-emerald-400 tabular-nums focus:border-emerald-400 focus:outline-hidden"
                   />
                 </div>
               </div>
@@ -956,6 +892,92 @@ function CalculatorContent() {
                 )}
               </div>
             </div>
+
+            {/* Pierna de VENTA USDT (Recibir Bs = 0% comisión bancaria) */}
+            <div className="p-3.5 rounded-xl bg-surface-container border border-rose-500/40 space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <span className="text-xs font-bold text-rose-400 inline-flex items-center gap-1.5">
+                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                    north_east
+                  </span>
+                  <span>
+                    {isUsdCycle ? "Venta USDT (Paso 1 · Recibes Bs)" : "Venta USDT (Paso 3 · Recibes Bs)"}
+                  </span>
+                </span>
+                <div className="flex rounded-md bg-surface-container-lowest p-0.5 border border-[#1e2430] text-[10px] font-mono shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleChangeSellLegRole("MAKER")}
+                    className={`px-2 py-0.5 rounded cursor-pointer ${
+                      sellRole === "MAKER"
+                        ? "bg-primary-container text-on-primary font-bold"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Publicar ({formattedMakerFee})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleChangeSellLegRole("TAKER")}
+                    className={`px-2 py-0.5 rounded cursor-pointer ${
+                      sellRole === "TAKER"
+                        ? "bg-secondary text-on-secondary font-bold"
+                        : "text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    Tomar (0%)
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label
+                    htmlFor="calc-sell-bank"
+                    className="block text-[10px] font-mono text-slate-400 mb-1"
+                  >
+                    Banco donde recibes Bs
+                  </label>
+                  <div className="flex items-center gap-2">
+                    <BankLogo bankName={sellBank} size={28} />
+                    <select
+                      id="calc-sell-bank"
+                      value={sellBank}
+                      onChange={(e) => handleSelectSellBank(e.target.value)}
+                      className="flex-1 min-w-0 px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white focus:border-rose-400 focus:outline-hidden"
+                    >
+                      {bankSelectList.map((b) => (
+                        <option key={`sell-${b}`} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div>
+                  <label
+                    htmlFor="calc-sell-rate"
+                    className="block text-[10px] font-mono text-slate-400 mb-1"
+                  >
+                    Tasa Venta (Bs/USDT)
+                  </label>
+                  <BankAmountInput
+                    id="calc-sell-rate"
+                    value={sellRate}
+                    onChange={setSellRate}
+                    ariaLabel="Tasa Venta (Bs/USDT)"
+                    className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono font-bold text-rose-400 tabular-nums focus:border-rose-400 focus:outline-hidden"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 text-[10px] font-mono text-slate-300">
+                <span className="material-symbols-outlined text-[13px] text-emerald-400">
+                  check_circle
+                </span>
+                <span>0% com. bancaria al recibir Bs</span>
+              </div>
+            </div>
           </section>
 
           {/* Panel Derecho */}
@@ -980,9 +1002,12 @@ function CalculatorContent() {
                 {isUsdCycle ? (
                   <>
                     {/* Paso 1: Venta USDT -> Bs */}
-                    <div className="p-3.5 rounded-xl bg-surface-container border border-[#1e2430]">
-                      <div className="text-[10px] font-mono uppercase text-primary font-bold">
-                        Paso 1 • Venta P2P
+                    <div className="p-3.5 rounded-xl bg-surface-container border border-rose-500/40">
+                      <div className="text-[10px] font-mono uppercase text-rose-400 font-bold inline-flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+                          north_east
+                        </span>
+                        <span>Paso 1 • Venta P2P</span>
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={sellBank} size={18} />
@@ -997,7 +1022,7 @@ function CalculatorContent() {
                         </div>
                         <div className="flex justify-between text-slate-400">
                           <span>Banco (recibir):</span>
-                          <span className="text-tertiary">0% (Bs. 0,00)</span>
+                          <span className="text-emerald-400">0% (Bs. 0,00)</span>
                         </div>
                         <div className="flex justify-between text-slate-400">
                           <span>Com. Binance:</span>
@@ -1033,9 +1058,12 @@ function CalculatorContent() {
                     </div>
 
                     {/* Paso 3: Recompra USDT */}
-                    <div className="p-3.5 rounded-xl bg-surface-container border border-[#1e2430]">
-                      <div className="text-[10px] font-mono uppercase text-tertiary font-bold">
-                        Paso 3 • Recompra P2P
+                    <div className="p-3.5 rounded-xl bg-surface-container border border-emerald-500/40">
+                      <div className="text-[10px] font-mono uppercase text-emerald-400 font-bold inline-flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+                          south_west
+                        </span>
+                        <span>Paso 3 • Recompra P2P</span>
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={buyBank} size={18} />
@@ -1061,8 +1089,8 @@ function CalculatorContent() {
                               !simulation.hasValidRates
                                 ? "text-slate-400"
                                 : simulation.netProfitUsdt > 0
-                                ? "text-tertiary"
-                                : "text-error"
+                                ? "text-emerald-400"
+                                : "text-rose-400"
                             }`}
                           >
                             {simulation.hasValidRates
@@ -1076,9 +1104,12 @@ function CalculatorContent() {
                 ) : (
                   <>
                     {/* Paso 1: Compra P2P */}
-                    <div className="p-3.5 rounded-xl bg-surface-container border border-[#1e2430]">
-                      <div className="text-[10px] font-mono uppercase text-secondary font-bold">
-                        Paso 1 • Compra P2P
+                    <div className="p-3.5 rounded-xl bg-surface-container border border-emerald-500/40">
+                      <div className="text-[10px] font-mono uppercase text-emerald-400 font-bold inline-flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+                          south_west
+                        </span>
+                        <span>Paso 1 • Compra P2P</span>
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={buyBank} size={18} />
@@ -1130,10 +1161,13 @@ function CalculatorContent() {
                       </div>
                     </div>
 
-                    {/* Paso 3: Liquidación P2P */}
-                    <div className="p-3.5 rounded-xl bg-surface-container border border-[#1e2430]">
-                      <div className="text-[10px] font-mono uppercase text-tertiary font-bold">
-                        Paso 3 • Liquidación P2P
+                    {/* Paso 3: Venta P2P */}
+                    <div className="p-3.5 rounded-xl bg-surface-container border border-rose-500/40">
+                      <div className="text-[10px] font-mono uppercase text-rose-400 font-bold inline-flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+                          north_east
+                        </span>
+                        <span>Paso 3 • Venta P2P</span>
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={sellBank} size={18} />
@@ -1148,7 +1182,7 @@ function CalculatorContent() {
                         </div>
                         <div className="flex justify-between text-slate-400">
                           <span>Banco (recibir):</span>
-                          <span className="text-tertiary">0%</span>
+                          <span className="text-emerald-400">0%</span>
                         </div>
                         <div className="flex justify-between text-slate-400">
                           <span>Utilidad neta:</span>
@@ -1157,8 +1191,8 @@ function CalculatorContent() {
                               !simulation.hasValidRates
                                 ? "text-slate-400"
                                 : simulation.netProfitVes > 0
-                                ? "text-tertiary"
-                                : "text-error"
+                                ? "text-emerald-400"
+                                : "text-rose-400"
                             }`}
                           >
                             {simulation.hasValidRates
@@ -1215,12 +1249,12 @@ function CalculatorContent() {
                       isUsdCycle ? (
                         <>
                           Publica <strong>recompra</strong> a:{" "}
-                          <strong className="text-tertiary">Bs. {targetRateValue.toFixed(2)}</strong>
+                          <strong className="text-emerald-400">Bs. {targetRateValue.toFixed(2)}</strong>
                         </>
                       ) : (
                         <>
                           Publica <strong>venta</strong> a:{" "}
-                          <strong className="text-tertiary">Bs. {targetRateValue.toFixed(2)}</strong>
+                          <strong className="text-rose-400">Bs. {targetRateValue.toFixed(2)}</strong>
                         </>
                       )
                     ) : (
@@ -1250,7 +1284,11 @@ function CalculatorContent() {
                       onClick={() =>
                         isUsdCycle ? setBuyRate(targetRateValue) : setSellRate(targetRateValue)
                       }
-                      className="px-2.5 py-1 rounded bg-tertiary text-on-tertiary text-[10px] font-mono font-bold hover:brightness-110 cursor-pointer"
+                      className={`px-2.5 py-1 rounded text-[10px] font-mono font-bold hover:brightness-110 cursor-pointer ${
+                        isUsdCycle
+                          ? "bg-emerald-500 text-slate-950"
+                          : "bg-rose-600 text-white"
+                      }`}
                     >
                       Aplicar
                     </button>

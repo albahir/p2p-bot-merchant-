@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import threading
 import time
 import urllib.parse
 from typing import Any, Self, cast
@@ -63,11 +64,17 @@ class BinanceP2PClient:
         self.last_used_weight = 0
         self.time_offset_ms = 0  # serverTime - localTime
         self._http_client: httpx.Client | None = None
+        self._http_lock = threading.Lock()
 
     def _get_http_client(self, timeout: float = 15.0) -> httpx.Client:
-        """Retorna una sesión HTTP persistente reutilizable (Keep-Alive) para evitar handshakes TLS repetidos."""
+        """Retorna una sesión HTTP persistente y thread-safe (Keep-Alive pool) para evitar handshakes TLS repetidos."""
         if self._http_client is None or self._http_client.is_closed:
-            self._http_client = httpx.Client(timeout=timeout)
+            with self._http_lock:
+                if self._http_client is None or self._http_client.is_closed:
+                    self._http_client = httpx.Client(
+                        timeout=timeout,
+                        limits=httpx.Limits(max_connections=24, max_keepalive_connections=16),
+                    )
         return self._http_client
 
     def close(self) -> None:

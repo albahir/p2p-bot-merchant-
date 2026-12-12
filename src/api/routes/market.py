@@ -611,9 +611,12 @@ def get_market_analytics(
     )
     brecha_pct = round(((mid - live_bcv) / live_bcv) * 100.0, 2) if (live_bcv > 0 and mid > 0) else 0.0
 
+    clean_buy_ads = SpreadMonitor.select_organic_orderbook_ads(buy_ads, is_sell_tab=False)
+    clean_sell_ads = SpreadMonitor.select_organic_orderbook_ads(sell_ads, is_sell_tab=True)
+
     depth_dict = compute_depth_summary(buy_ads, sell_ads)
-    vwap_buy_dict = compute_vwap_for_ticket(buy_ads, ticket_ves)
-    vwap_sell_dict = compute_vwap_for_ticket(sell_ads, ticket_ves)
+    vwap_buy_dict = compute_vwap_for_ticket(clean_buy_ads, ticket_ves, is_sell_tab=False)
+    vwap_sell_dict = compute_vwap_for_ticket(clean_sell_ads, ticket_ves, is_sell_tab=True)
 
     valid_snaps = [
         s
@@ -675,7 +678,7 @@ def get_market_analytics(
                 pc_val = entry["sell"].get("pc")
                 sustained_map[str(b_name)] = float(pc_val) if pc_val is not None else None
 
-    live_bank_stats = aggregate_bank_snapshot(buy_ads, sell_ads)
+    live_bank_stats = aggregate_bank_snapshot(clean_buy_ads, clean_sell_ads)
     banks_snapshot: list[BankHourCellOut] = []
     for b_name, st in sorted(
         live_bank_stats.items(),

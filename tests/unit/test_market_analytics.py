@@ -111,6 +111,15 @@ def test_depth_summary_and_ticket_vwap_detects_slippage():
     assert vwap["slippage_pct"] > 0.0
     assert vwap["top_price_covers_ticket"] is False
 
+    # Si existe un anuncio promocionado distorsionado y hay orgánicos, VWAP lo ignora
+    promo_plus_organic = [
+        {"price": 1040.0, "surplus_usdt": 1000.0, "is_promoted": True},
+        *buy_ads,
+    ]
+    vwap_clean = compute_vwap_for_ticket(promo_plus_organic, ticket_ves=318_400.0)
+    assert vwap_clean["best_price"] == 1060.0
+    assert vwap_clean["vwap_price"] == vwap["vwap_price"]
+
 
 def test_percentile_band_and_backtest_fail_closed():
     """Debe requerir mínimo de días para banda 90% y calcular percentiles ponderados + backtest real."""

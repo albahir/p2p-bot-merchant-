@@ -171,7 +171,11 @@ test("/ Matriz simplifies labels, fixes 3-routes mobile grid, integrates 4 KPIs,
     "Anuncio promocionado",
     "dedupeCanonicalBanks",
     "p2p-panel-container",
+    "p2p-ad-card",
     "DEFAULT_P2P_PANEL_COUNT",
+    "maxTimeMin",
+    "Pantalla completa",
+    "fullscreen_exit",
   ]) {
     assert.ok(
       watchBoardSrc.includes(expected),
@@ -569,4 +573,132 @@ test("AppShell supports retractable desktop sidebar rail with persistence and ke
 
   assert.ok(src.includes("w-64"), "AppShell must keep w-64 for mobile drawer and expanded desktop sidebar");
   assert.ok(!src.includes("transition-all"), "AppShell collapsible transitions must avoid transition-all");
+});
+
+test("/market and /calculator align merchant colors: Venta in red (rose) and Compra/Recompra in green (emerald)", () => {
+  const marketSrc = readSource("src/app/market/page.tsx");
+  const chartSrc = readSource("src/components/trading-candles-chart.tsx");
+  const calcSrc = readSource("src/app/calculator/page.tsx");
+
+  // Velas P2P (/market): Venta = Rojo, Compra = Verde (sin sky azul en Compra ni emerald en Venta)
+  assert.ok(!marketSrc.includes("text-sky-400"), "/market must replace blue sky-400 buy accents with emerald");
+  assert.ok(!marketSrc.includes("bg-sky-400/85"), "/market proportion bar must replace blue with emerald");
+  assert.ok(!marketSrc.includes("border-sky-500"), "/market COMP. COMPRA box must use emerald border");
+
+  const compCompraIdx = marketSrc.indexOf("COMP. COMPRA");
+  const compVentaIdx = marketSrc.indexOf("COMP. VENTA");
+  assert.ok(compCompraIdx !== -1 && compVentaIdx !== -1 && compCompraIdx < compVentaIdx);
+  const compCompraBlock = marketSrc.slice(Math.max(0, compCompraIdx - 180), compVentaIdx);
+  const compVentaBlock = marketSrc.slice(Math.max(0, compVentaIdx - 180), compVentaIdx + 700);
+  assert.ok(compCompraBlock.includes("text-emerald-400"), "COMP. COMPRA must use emerald-400");
+  assert.ok(compVentaBlock.includes("text-rose-400"), "COMP. VENTA must use rose-400");
+  assert.ok(!compVentaBlock.includes("text-emerald-400"), "COMP. VENTA must not use emerald-400");
+
+  assert.ok(
+    marketSrc.includes("Tu Venta (Anuncio):") && marketSrc.includes("Tu Compra (Anuncio):"),
+    "/market KPI must preserve Maker labels"
+  );
+  assert.ok(
+    chartSrc.includes("#fb7185") && chartSrc.includes("#34d399"),
+    "TradingCandlesChart line/area must distinguish sell (rose) and buy (emerald) curves"
+  );
+
+  // Calculadora (/calculator): Pierna Compra/Recompra = Verde (arriba), Pierna Venta = Rojo (abajo)
+  const calcBuyLegIdx = calcSrc.indexOf("Pierna de COMPRA / RECOMPRA USDT");
+  const calcSellLegIdx = calcSrc.indexOf("Pierna de VENTA USDT");
+  assert.ok(calcBuyLegIdx !== -1 && calcSellLegIdx !== -1 && calcBuyLegIdx < calcSellLegIdx);
+  const calcBuyLeg = calcSrc.slice(calcBuyLegIdx, calcSellLegIdx);
+  const calcSellLeg = calcSrc.slice(calcSellLegIdx, calcSellLegIdx + 1800);
+  assert.ok(calcBuyLeg.includes("border-emerald-500/40"), "Buy leg container must use emerald border");
+  assert.ok(calcBuyLeg.includes("text-emerald-400"), "Buy leg header and rate input must use emerald-400");
+  assert.ok(calcSellLeg.includes("border-rose-500/40"), "Sell leg container must use rose border");
+  assert.ok(calcSellLeg.includes("text-rose-400"), "Sell leg header and rate input must use rose-400");
+
+  const calcStep1SellIdx = calcSrc.indexOf("Paso 1 • Venta P2P");
+  const calcStep3BuyIdx = calcSrc.indexOf("Paso 3 • Recompra P2P");
+  const calcStep1BuyIdx = calcSrc.indexOf("Paso 1 • Compra P2P");
+  const calcStep3SellIdx = calcSrc.indexOf("Paso 3 • Venta P2P");
+  assert.ok(
+    calcStep1SellIdx !== -1 &&
+      calcStep3BuyIdx !== -1 &&
+      calcStep1BuyIdx !== -1 &&
+      calcStep3SellIdx !== -1
+  );
+  assert.ok(
+    calcSrc.slice(Math.max(0, calcStep1SellIdx - 280), calcStep1SellIdx + 80).includes("text-rose-400"),
+    "Paso 1 • Venta P2P must use rose-400"
+  );
+  assert.ok(
+    calcSrc.slice(Math.max(0, calcStep3BuyIdx - 280), calcStep3BuyIdx + 80).includes("text-emerald-400"),
+    "Paso 3 • Recompra P2P must use emerald-400"
+  );
+  assert.ok(
+    calcSrc.slice(Math.max(0, calcStep1BuyIdx - 280), calcStep1BuyIdx + 80).includes("text-emerald-400"),
+    "Paso 1 • Compra P2P must use emerald-400"
+  );
+  assert.ok(
+    calcSrc.slice(Math.max(0, calcStep3SellIdx - 280), calcStep3SellIdx + 80).includes("text-rose-400"),
+    "Paso 3 • Venta P2P must use rose-400"
+  );
+  assert.ok(
+    calcSrc.includes('Publica <strong>venta</strong> a:{" "}\n                          <strong className="text-rose-400">') ||
+      calcSrc.includes('Publica <strong>venta</strong> a:') && calcSrc.includes('text-rose-400'),
+    "Target sell rate must use rose-400"
+  );
+  assert.ok(!calcSrc.includes("transition-all"), "/calculator must avoid transition-all");
+  assert.ok(!marketSrc.includes("transition-all"), "/market must avoid transition-all");
+});
+
+test("All views follow Compra (left/top, green) -> Venta (right/bottom, red) order and merchant parity", () => {
+  const matrizSrc = readSource("src/app/page.tsx");
+  const boardSrc = readSource("src/components/p2p-watch-board.tsx");
+  const marketSrc = readSource("src/app/market/page.tsx");
+  const calcSrc = readSource("src/app/calculator/page.tsx");
+
+  // 1. Matriz y P2PWatchBoard: Tu compra izquierda verde -> Tu venta derecha roja; Flujo verde/rojo
+  const tuCompraKpiIdx = boardSrc.indexOf('{isMaker ? "Tu compra" : "Compra directa"}');
+  const tuVentaKpiIdx = boardSrc.indexOf('{isMaker ? "Tu venta" : "Venta directa"}');
+  assert.ok(tuCompraKpiIdx !== -1 && tuVentaKpiIdx !== -1 && tuCompraKpiIdx < tuVentaKpiIdx);
+  assert.ok(
+    boardSrc.slice(tuCompraKpiIdx, tuVentaKpiIdx).includes("text-emerald-400"),
+    "P2PWatchBoard Tu compra KPI must use emerald-400"
+  );
+  assert.ok(
+    boardSrc.slice(tuVentaKpiIdx, tuVentaKpiIdx + 700).includes("text-rose-400"),
+    "P2PWatchBoard Tu venta KPI must use rose-400"
+  );
+  assert.ok(boardSrc.includes("isRoseTone"), "P2PWatchBoard panels must style Sell as rose");
+  assert.ok(
+    matrizSrc.indexOf("Compras en") < matrizSrc.indexOf("Vendes en"),
+    "Mejores 3 rutas must place Compras en left and Vendes en right"
+  );
+
+  // 2. Velas P2P (/market): Compra siempre izquierda/arriba -> Venta siempre derecha/abajo + computeBookFlowSummary
+  const kpiBuyIdx = marketSrc.indexOf('{isMaker ? "Tu Compra (Anuncio):" : "Compra Directa:"}');
+  const kpiSellIdx = marketSrc.indexOf('{isMaker ? "Tu Venta (Anuncio):" : "Venta Directa:"}');
+  assert.ok(kpiBuyIdx !== -1 && kpiSellIdx !== -1 && kpiBuyIdx < kpiSellIdx, "/market KPI 1 must order Compra before Venta");
+
+  const vwapBuyIdx = marketSrc.indexOf('{isMaker ? "Tu Compra (Maker)" : "Al Comprar Directo"}');
+  const vwapSellIdx = marketSrc.indexOf('{isMaker ? "Tu Venta (Maker)" : "Al Vender Directo"}');
+  assert.ok(vwapBuyIdx !== -1 && vwapSellIdx !== -1 && vwapBuyIdx < vwapSellIdx, "/market Competencia Real must put Compra left and Venta right");
+
+  const tableCompraIdx = marketSrc.indexOf('{isMaker ? "Tu Compra Maker" : "Compra Directa"}');
+  const tableVentaIdx = marketSrc.indexOf('{isMaker ? "Tu Venta Maker" : "Venta Directa"}');
+  assert.ok(tableCompraIdx !== -1 && tableVentaIdx !== -1 && tableCompraIdx < tableVentaIdx, "/market bank table must put Compra left and Venta right");
+
+  assert.ok(marketSrc.includes("computeBookFlowSummary("), "/market must compute Maker-aware pressure_label via computeBookFlowSummary");
+  assert.ok(!marketSrc.includes("order_flow?.pressure_label"), "/market must not render unadjusted raw order_flow.pressure_label");
+  assert.ok(marketSrc.includes("calculateP2PCycle("), "/market KPI 1 should show estimated net VIP Maker margin");
+
+  // 3. Calculadora (/calculator): Compra/Recompra fija arriba (sin order-last) y Venta fija abajo; textos exactos
+  const calcBuySectionIdx = calcSrc.indexOf("Pierna de COMPRA / RECOMPRA USDT");
+  const calcSellSectionIdx = calcSrc.indexOf("Pierna de VENTA USDT");
+  assert.ok(
+    calcBuySectionIdx !== -1 && calcSellSectionIdx !== -1 && calcBuySectionIdx < calcSellSectionIdx,
+    "/calculator Parámetros must place Compra/Recompra first and Venta second consistently"
+  );
+  assert.ok(!calcSrc.includes("order-last"), "/calculator must not swap leg cards via order-last");
+  assert.ok(calcSrc.includes("Tasa Recompra (Bs/USDT)"), "/calculator must label Recompra rate accurately in USDT cycle");
+  assert.ok(calcSrc.includes("Paso 3 • Venta P2P"), "/calculator Bs->USDT->Bs must label Step 3 clearly as Venta P2P");
+  assert.ok(!calcSrc.includes("Paso 3 • Liquidación P2P"), "/calculator must replace Liquidación P2P with Venta P2P");
 });

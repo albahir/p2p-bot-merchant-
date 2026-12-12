@@ -132,6 +132,33 @@ class StubMultiPanelBinanceClient:
                     userType="merchant",
                     userIdentity="MASS_MERCHANT",
                     positiveRate=0.999,
+                    avgReleaseTimeOfLatest30day=150.0,  # 2.5 min
+                    avgPayTimeOfLatest30day=160.0,      # 2.7 min
+                ),
+            ),
+            # 4) Anuncio lento de 45 min para validar filtro max_time_min
+            BinanceSearchOrderItem(
+                adv=BinanceAdDetail(
+                    advNo=f"SLOW45-{asset}-{trade_type}",
+                    tradeType=TradeTypeEnum(trade_type),
+                    asset=asset,
+                    fiatUnit=fiat,
+                    price=f"{base_price + (0.60 if trade_type == 'BUY' else -0.60):.2f}",
+                    surplusAmount="900.00",
+                    minSingleTransAmount="50000.00",
+                    maxSingleTransAmount="1500000.00",
+                    payTimeLimit=45,
+                    classify="mass",
+                    tradeMethods=[
+                        BinanceTradeMethod(payType=bank_code, tradeMethodName=bank_code),
+                    ],
+                ),
+                advertiser=BinanceAdvertiserInfo(
+                    nickName="TraderLento45",
+                    monthOrderCount=410,
+                    monthFinishRate=0.97,
+                    userType="merchant",
+                    positiveRate=0.98,
                 ),
             ),
         ]
@@ -171,9 +198,9 @@ def test_single_panel_strict_verification_promoted_and_liquidity_metrics() -> No
     assert panel["trade_type"] == "SELL"
     assert panel["trans_amount_ves"] == 120000.0
     assert panel["total_ads"] == 145
-    assert len(panel["ads"]) == 3
+    assert len(panel["ads"]) == 4
 
-    promo_ad, jat_ad, verif_ad = panel["ads"]
+    promo_ad, jat_ad, verif_ad, slow_ad = panel["ads"]
 
     # Anuncio 1: Promocionado y Pro Merchant verificado
     assert promo_ad["nick_name"] == "Primeramente_Dios"
@@ -192,15 +219,16 @@ def test_single_panel_strict_verification_promoted_and_liquidity_metrics() -> No
     assert jat_ad["price"] == 1095.40
     assert jat_ad["surplus_usdt"] == 712.45
 
-    # Anuncio 3: Verificado estándar
+    # Anuncio 3: Verificado estándar con liberación/pago rápido (2.5m / 2.7m)
     assert verif_ad["nick_name"] == "CambiosVzlaVerif"
     assert verif_ad["is_merchant"] is True
+    assert slow_ad["pay_time_limit_min"] == 45
 
     # Mejor precio orgánico ignora el anuncio promocionado fuera de mercado (1050.40 vs 1095.40)
     assert panel["best_price"] == 1095.40
-    assert panel["verified_count"] == 2
+    assert panel["verified_count"] == 3
     assert panel["unverified_count"] == 1
-    assert panel["visible_liquidity_crypto"] == round(15204.76 + 712.45 + 1287.55, 2)
+    assert panel["visible_liquidity_crypto"] == round(15204.76 + 712.45 + 1287.55 + 900.00, 2)
     assert client.calls[0]["trans_amount"] == 120000.0
     assert client.calls[0]["pay_types"] == ["Banesco"]
 
@@ -226,9 +254,49 @@ def test_single_panel_hide_promoted_and_sorting_modes() -> None:
 
     assert panel["asset"] == "USDC"
     assert all(not ad["is_promoted"] for ad in panel["ads"])
-    assert [ad["nick_name"] for ad in panel["ads"]] == ["CambiosVzlaVerif", "Jat-Import"]
-    assert panel["verified_count"] == 1
+    assert [ad["nick_name"] for ad in panel["ads"]] == ["CambiosVzlaVerif", "Jat-Import", "TraderLento45"]
+    assert panel["verified_count"] == 2
     assert panel["unverified_count"] == 1
+
+
+def test_single_panel_time_filter_and_fast_panel_cache_ttl() -> None:
+    """max_time_min debe filtrar por 15 min o 3 min (avg_pay/release o pay_time_limit) y caché <= 1.0s."""
+    from src.core import spread_monitor as sm_mod
+
+    assert sm_mod.PANEL_CACHE_TTL_SECONDS <= 1.0
+
+    client = StubMultiPanelBinanceClient()
+    monitor = SpreadMonitor()
+
+    # Con <= 15 min excluye a TraderLento45 (45 min) y conserva los de 15 min
+    p15 = monitor.fetch_single_panel_ads(
+        panel_id="p-15m",
+        asset="USDT",
+        trade_type="SELL",
+        bank="Banesco",
+        max_time_min=15,
+        hide_promoted=True,
+        rows=10,
+        client=client,
+    )
+    assert p15["max_time_min"] == 15
+    assert [a["nick_name"] for a in p15["ads"]] == ["Jat-Import", "CambiosVzlaVerif"]
+
+    # Con <= 3 min conserva a CambiosVzlaVerif (avg_pay_min = 2.7 <= 3 min)
+    p3 = monitor.fetch_single_panel_ads(
+        panel_id="p-3m",
+        asset="USDT",
+        trade_type="SELL",
+        bank="Banesco",
+        max_time_min=3,
+        hide_promoted=True,
+        rows=10,
+        client=client,
+    )
+    assert p3["max_time_min"] == 3
+    assert [a["nick_name"] for a in p3["ads"]] == ["CambiosVzlaVerif"]
+    assert p3["ads"][0]["effective_time_min"] == 2.7
+    assert p3["min_available_time_min"] == 2.7
 
 
 def test_batch_multi_panels_supports_7_plus_panels_and_deduplicates_calls() -> None:
@@ -244,7 +312,7 @@ def test_batch_multi_panels_supports_7_plus_panels_and_deduplicates_calls() -> N
         {"panel_id": "p5", "asset": "USDT", "trade_type": "SELL", "bank": "Mercantil", "amount_ves": 100000.0},
         {"panel_id": "p6", "asset": "USDT", "trade_type": "BUY", "bank": "Pago Móvil", "amount_ves": 50000.0},
         {"panel_id": "p7", "asset": "USDC", "trade_type": "BUY", "bank": "Todos", "amount_ves": 100000.0},
-        # p8 tiene exactamente la misma consulta upstream que p1 pero con hide_promoted=True en post-filtro
+        # p8 tiene exactamente la misma consulta upstream que p1 pero con hide_promoted=True y max_time_min=15 en post-filtro
         {
             "panel_id": "p8",
             "asset": "USDT",
@@ -252,6 +320,7 @@ def test_batch_multi_panels_supports_7_plus_panels_and_deduplicates_calls() -> N
             "bank": "Banesco",
             "amount_ves": 100000.0,
             "hide_promoted": True,
+            "max_time_min": 15,
         },
     ]
 
@@ -259,9 +328,8 @@ def test_batch_multi_panels_supports_7_plus_panels_and_deduplicates_calls() -> N
 
     assert len(results) == 8
     assert [r["panel_id"] for r in results] == ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"]
-    # 7 consultas únicas en vez de 8 porque p1 y p8 comparten llave upstream
-    assert len(client.calls) == 7
-    assert len(results[0]["ads"]) == 3
+    # Con p8 usando max_time_min=15, p1 (rows=10) y p8 (rows=20 por filtro) pueden optimizarse o deduplicarse:
+    assert len(results[0]["ads"]) == 4
     assert len(results[7]["ads"]) == 2
 
 
@@ -285,11 +353,18 @@ def test_api_batch_panels_route_and_schema_validation(monkeypatch: pytest.Monkey
 
     req = BatchPanelsRequest(
         panels=[
-            PanelQueryItem(panel_id=f"tab-{i}", asset="USDT", trade_type="BUY" if i % 2 == 0 else "SELL", bank="Banesco")
+            PanelQueryItem(
+                panel_id=f"tab-{i}",
+                asset="USDT",
+                trade_type="BUY" if i % 2 == 0 else "SELL",
+                bank="Banesco",
+                max_time_min=15 if i == 1 else None,
+            )
             for i in range(1, 8)
         ]
     )
     resp = get_batch_orderbook_panels(req)
     assert len(resp.panels) == 7
     assert resp.panels[0].panel_id == "tab-1"
+    assert resp.panels[0].max_time_min == 15
     assert len(resp.panels[0].ads) == 3

@@ -612,7 +612,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
         )}
 
         {/* Área de Contenido Denso */}
-        <main className="flex-1 px-4 lg:px-6 py-4 pb-24 lg:pb-8">{children}</main>
+        <main className="flex-1 min-w-0 px-4 lg:px-6 py-4 pb-24 lg:pb-8">{children}</main>
 
         <footer className="hidden lg:flex items-center justify-between px-6 py-3 border-t border-[#1e2430]/70 text-[11px] text-slate-500">
           <span>Comerciante P2P</span>

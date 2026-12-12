@@ -20,6 +20,7 @@ import {
 import {
   ArbitrageMatrix,
   BCVRates,
+  FilteredOrderbook,
   RateQuote,
   VENEZUELAN_BANK_CATALOG,
   bankMatchesProfile,
@@ -30,6 +31,7 @@ import {
   getCachedApiResponse,
   getCachedUserBanks,
   getCurrentUser,
+  getFilteredOrderbook,
   getUserBanksSettings,
   resolveUserBankBalance,
   saveUserBanksSettings,
@@ -140,6 +142,7 @@ export default function SpreadMatrixPage() {
   const [showMobileFilters, setShowMobileFilters] = useState<boolean>(false);
 
   const [matrix, setMatrix] = useState<ArbitrageMatrix | null>(initialMatrix);
+  const [orderbookFlow, setOrderbookFlow] = useState<FilteredOrderbook | null>(null);
   const [bcv, setBcv] = useState<BCVRates | null>(initialBcv);
   const [loading, setLoading] = useState<boolean>(!initialMatrix);
   const [boardRefreshKey, setBoardRefreshKey] = useState<number>(0);
@@ -277,10 +280,30 @@ export default function SpreadMatrixPage() {
     }
   }, [debouncedUsdt, merchantOnly]);
 
+  const fetchOrderbookFlow = useCallback(async () => {
+    try {
+      const data = await getFilteredOrderbook({
+        amount_usdt: debouncedUsdt,
+        bank: selectedBankChip,
+        merchant_only: merchantOnly,
+        rows: 8,
+      });
+      if (data) setOrderbookFlow(data);
+    } catch {
+      // Silencioso en fallo parcial de barra de flujo
+    }
+  }, [debouncedUsdt, merchantOnly, selectedBankChip]);
+
   const fetchMarketData = useCallback(async () => {
     setBoardRefreshKey((k) => k + 1);
-    await fetchMatrixData();
-  }, [fetchMatrixData]);
+    await Promise.all([fetchMatrixData(), fetchOrderbookFlow()]);
+  }, [fetchMatrixData, fetchOrderbookFlow]);
+
+  useEffect(() => {
+    void fetchOrderbookFlow();
+    const interval = setInterval(() => void fetchOrderbookFlow(), 20000);
+    return () => clearInterval(interval);
+  }, [fetchOrderbookFlow]);
 
   useEffect(() => {
     setLoading(true);
@@ -672,9 +695,19 @@ export default function SpreadMatrixPage() {
                 : "Buscando..."}
             </div>
             <div className="mt-1 sm:mt-1.5 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-              {optimalRoute
-                ? `C: ${optimalRoute.buyRate.toFixed(2)} | V: ${optimalRoute.sellRate.toFixed(2)}`
-                : "--"}
+              {optimalRoute ? (
+                <>
+                  <span className="text-emerald-400">
+                    C: {optimalRoute.buyRate.toFixed(2)}
+                  </span>
+                  <span className="text-slate-600"> | </span>
+                  <span className="text-rose-400">
+                    V: {optimalRoute.sellRate.toFixed(2)}
+                  </span>
+                </>
+              ) : (
+                "--"
+              )}
             </div>
           </div>
         </section>
@@ -978,6 +1011,8 @@ export default function SpreadMatrixPage() {
             perspective={perspective === "MAKER" ? "MAKER" : "TAKER"}
             isMaker={isMaker}
             amountUsdt={amountUsdt}
+            selectedBankChip={selectedBankChip}
+            orderbookFlow={orderbookFlow}
             externalRefreshKey={boardRefreshKey}
             fallbackBuyBank={optimalRoute?.buyBank}
             fallbackBuyRate={optimalRoute?.buyRate}
@@ -1121,18 +1156,18 @@ export default function SpreadMatrixPage() {
 
                       <div className="grid grid-cols-2 gap-1.5 p-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-[11px] font-mono tabular-nums">
                         <div className="min-w-0">
-                          <div className="text-[9px] text-slate-400 uppercase truncate">
+                          <div className="text-[9px] text-emerald-400/90 uppercase truncate">
                             {isMaker ? "Compra" : "Compra dir."}
                           </div>
-                          <div className="text-slate-200 font-semibold truncate">
+                          <div className="text-emerald-400 font-semibold truncate">
                             {q.buy_rate > 0 ? q.buy_rate.toFixed(2) : "--"}
                           </div>
                         </div>
                         <div className="border-l border-[#1e2430] pl-1.5 min-w-0">
-                          <div className="text-[9px] text-slate-400 uppercase truncate">
+                          <div className="text-[9px] text-rose-400/90 uppercase truncate">
                             {isMaker ? "Venta" : "Venta dir."}
                           </div>
-                          <div className="text-primary font-semibold truncate">
+                          <div className="text-rose-400 font-semibold truncate">
                             {q.sell_rate > 0 ? q.sell_rate.toFixed(2) : "--"}
                           </div>
                         </div>
@@ -1167,10 +1202,10 @@ export default function SpreadMatrixPage() {
               <thead className="sticky top-0 z-10 bg-surface-container">
                 <tr className="border-b border-[#1e2430] bg-surface-container/95 text-[10px] font-mono uppercase tracking-wider text-slate-400">
                   <th scope="col" className="py-3 px-4">Banco</th>
-                  <th scope="col" className="py-3 px-4 text-right">
+                  <th scope="col" className="py-3 px-4 text-right text-emerald-300">
                     {isMaker ? "Compra Maker (Bs)" : "Compra directa (Bs)"}
                   </th>
-                  <th scope="col" className="py-3 px-4 text-right">
+                  <th scope="col" className="py-3 px-4 text-right text-rose-300">
                     {isMaker ? "Venta Maker (Bs)" : "Venta directa (Bs)"}
                   </th>
                   <th scope="col" className="py-3 px-4 text-right">
@@ -1299,14 +1334,14 @@ export default function SpreadMatrixPage() {
                             </div>
                           </div>
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-200">
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-emerald-400 font-semibold">
                           {q.buy_rate > 0 ? (
                             `Bs. ${q.buy_rate.toFixed(2)}`
                           ) : (
-                            <span className="text-slate-500 text-[11px]">Sin oferta</span>
+                            <span className="text-slate-500 text-[11px] font-normal">Sin oferta</span>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-white font-semibold">
+                        <td className="py-3 px-4 text-right font-mono tabular-nums text-rose-400 font-semibold">
                           {q.sell_rate > 0 ? (
                             `Bs. ${q.sell_rate.toFixed(2)}`
                           ) : (
@@ -1487,26 +1522,26 @@ export default function SpreadMatrixPage() {
 
                     <div className="grid grid-cols-2 gap-2 p-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs">
                       <div className="min-w-0">
-                        <div className="text-[10px] font-mono text-slate-400 truncate">
+                        <div className="text-[10px] font-mono text-emerald-400/90 truncate">
                           Compras en
                         </div>
                         <div className="font-semibold text-white truncate mt-0.5 flex items-center gap-1.5">
                           <BankLogo bankName={route.buyBank} size={18} />
                           <span className="truncate">{route.buyBank}</span>
                         </div>
-                        <div className="font-mono text-slate-300 tabular-nums truncate">
+                        <div className="font-mono text-emerald-400 font-semibold tabular-nums truncate">
                           Bs. {route.buyRate.toFixed(2)}
                         </div>
                       </div>
                       <div className="border-l border-[#1e2430] pl-2.5 min-w-0">
-                        <div className="text-[10px] font-mono text-slate-400 truncate">
+                        <div className="text-[10px] font-mono text-rose-400/90 truncate">
                           Vendes en
                         </div>
                         <div className="font-semibold text-white truncate mt-0.5 flex items-center gap-1.5">
                           <BankLogo bankName={route.sellBank} size={18} />
                           <span className="truncate">{route.sellBank}</span>
                         </div>
-                        <div className="font-mono text-primary tabular-nums truncate">
+                        <div className="font-mono text-rose-400 font-semibold tabular-nums truncate">
                           Bs. {route.sellRate.toFixed(2)}
                         </div>
                       </div>

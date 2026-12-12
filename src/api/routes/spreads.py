@@ -305,6 +305,7 @@ def get_batch_orderbook_panels(
             "amount_usdt": item.amount_usdt,
             "merchant_only": item.merchant_only,
             "hide_promoted": item.hide_promoted,
+            "max_time_min": item.max_time_min,
             "sort_by": item.sort_by,
             "rows": item.rows,
         }
@@ -323,6 +324,8 @@ def get_batch_orderbook_panels(
                 trans_amount_ves=res["trans_amount_ves"],
                 merchant_only=res["merchant_only"],
                 hide_promoted=res["hide_promoted"],
+                max_time_min=res.get("max_time_min"),
+                min_available_time_min=res.get("min_available_time_min"),
                 sort_by=res["sort_by"],
                 total_ads=res["total_ads"],
                 best_price=res["best_price"],

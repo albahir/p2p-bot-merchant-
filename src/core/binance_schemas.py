@@ -131,6 +131,9 @@ class BinanceAdvertiserInfo(BaseModel):
     userIdentity: str | None = None
     positiveRate: float | None = None
     userGrade: int | None = None
+    avgReleaseTimeOfLatest30day: float | None = None
+    avgPayTimeOfLatest30day: float | None = None
+    activeTimeInSecond: int | None = None
 
 
 class BinanceTradeMethod(BaseModel):
