@@ -260,6 +260,7 @@ class MockBinanceP2PClient:
                     nickName=name,
                     monthOrderCount=orders_count,
                     monthFinishRate=finish_rate,
+                    userType="merchant" if orders_count >= 500 else "user",
                 ),
             )
             items.append(item)

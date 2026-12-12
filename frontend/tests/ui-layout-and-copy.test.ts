@@ -148,24 +148,39 @@ test("/ Matriz simplifies labels, fixes 3-routes mobile grid, integrates 4 KPIs,
     "Route cards should use concise Compras en / Vendes en labels"
   );
 
-  // Orderbook concise labels that fit 390px without ellipsis truncation
+  // Multi-panel P2P WatchBoard replaces the legacy 2-box fixed orderbook
+  assert.ok(
+    src.includes("<P2PWatchBoard"),
+    "Matriz must mount the multi-panel P2PWatchBoard component"
+  );
+  assert.ok(
+    !src.includes("Compra · Competencia") && !src.includes("Venta · Competencia"),
+    "Matriz must remove the legacy fixed 2-column Compra/Venta orderbook boxes"
+  );
+
+  const watchBoardSrc = readSource("src/components/p2p-watch-board.tsx");
   for (const expected of [
+    "Libro de anuncios",
     "Tu compra",
     "Tu venta",
     "Margen Maker",
     "Ref. Taker",
-    "Compra · Competencia",
-    "Venta · Competencia",
-    "Libro de anuncios",
-    "computeBookFlowSummary",
+    "Comprar",
+    "Vender",
+    "No verif.",
+    "Anuncio promocionado",
     "dedupeCanonicalBanks",
+    "p2p-panel-container",
+    "DEFAULT_P2P_PANEL_COUNT",
   ]) {
-    assert.ok(src.includes(expected), `Matriz should use simplified/fixed element: ${expected}`);
+    assert.ok(
+      watchBoardSrc.includes(expected),
+      `P2PWatchBoard should include element: ${expected}`
+    );
   }
-
   assert.ok(
-    src.includes("flow.totalAds > 0"),
-    "Matriz empty book flow must hide proportional bar and show explicit empty indicator instead of 50%"
+    !watchBoardSrc.includes("transition-all"),
+    "P2PWatchBoard must avoid transition-all"
   );
 
   for (const verbose of [
@@ -532,4 +547,26 @@ test("/orders syncs filters with fiscal summary and server avg price; /accountin
   assert.ok(accountingSrc.includes("adjustRetroactiveSellCosts"));
   assert.ok(ordersSrc.includes("deductible_fees_ves"));
   assert.ok(apiSrc.includes("adjustRetroactiveSellCosts"));
+});
+
+test("AppShell supports retractable desktop sidebar rail with persistence and keyboard a11y", () => {
+  const src = readSource("src/components/app-shell.tsx");
+
+  for (const expected of [
+    "sidebarCollapsed",
+    "p2p_sidebar_collapsed",
+    "lg:w-[72px]",
+    "lg:pl-[72px]",
+    "left_panel_close",
+    "left_panel_open",
+    "Retraer menú lateral",
+    "Expandir menú lateral",
+    "lg:sr-only",
+    "motion-reduce:transition-none",
+  ]) {
+    assert.ok(src.includes(expected), `AppShell must include collapsible sidebar token: ${expected}`);
+  }
+
+  assert.ok(src.includes("w-64"), "AppShell must keep w-64 for mobile drawer and expanded desktop sidebar");
+  assert.ok(!src.includes("transition-all"), "AppShell collapsible transitions must avoid transition-all");
 });

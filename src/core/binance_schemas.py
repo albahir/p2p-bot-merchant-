@@ -128,6 +128,9 @@ class BinanceAdvertiserInfo(BaseModel):
     monthOrderCount: int = 0
     monthFinishRate: float = 0.0
     userType: str | None = None
+    userIdentity: str | None = None
+    positiveRate: float | None = None
+    userGrade: int | None = None
 
 
 class BinanceTradeMethod(BaseModel):
@@ -150,6 +153,11 @@ class BinanceAdDetail(BaseModel):
     surplusAmount: str
     minSingleTransAmount: str | None = "0"
     maxSingleTransAmount: str | None = "0"
+    payTimeLimit: int | None = None
+    classify: str | None = None
+    privilegeDesc: str | None = None
+    privilegeType: int | str | None = None
+    isTradable: bool | None = None
     tradeMethods: list[BinanceTradeMethod] = Field(default_factory=list)
 
 

@@ -107,6 +107,8 @@ export interface ArbitrageMatrix {
 export interface OrderbookAd {
   adv_no: string;
   trade_type: "BUY" | "SELL" | string;
+  asset?: string;
+  fiat?: string;
   price: number;
   surplus_usdt: number;
   min_ves: number;
@@ -117,7 +119,54 @@ export interface OrderbookAd {
   month_orders: number;
   finish_rate_pct: number;
   is_merchant: boolean;
+  is_pro_merchant?: boolean;
+  is_promoted?: boolean;
+  positive_rate_pct?: number | null;
+  pay_time_limit_min?: number | null;
+  is_tradable?: boolean;
   banks: string[];
+}
+
+export interface PanelQueryRequestItem {
+  panel_id: string;
+  asset: "USDT" | "USDC" | string;
+  fiat?: string;
+  trade_type: "BUY" | "SELL";
+  bank: string;
+  banks?: string[] | null;
+  amount_ves?: number | null;
+  amount_usdt?: number | null;
+  merchant_only?: boolean;
+  hide_promoted?: boolean;
+  sort_by?: "PRICE" | "ORDERS" | "COMPLETION" | string;
+  rows?: number;
+}
+
+export interface PanelOrderbookResult {
+  panel_id: string;
+  asset: string;
+  fiat: string;
+  trade_type: "BUY" | "SELL" | string;
+  bank_filter: string;
+  pay_types: string[];
+  trans_amount_ves: number;
+  merchant_only: boolean;
+  hide_promoted: boolean;
+  sort_by: string;
+  total_ads: number;
+  best_price: number;
+  vwap_price: number;
+  visible_liquidity_crypto: number;
+  verified_count: number;
+  unverified_count: number;
+  ads: OrderbookAd[];
+  source: string;
+  timestamp: string;
+}
+
+export interface BatchPanelsApiResponse {
+  panels: PanelOrderbookResult[];
+  timestamp: string;
 }
 
 export interface FilteredOrderbook {
@@ -656,6 +705,15 @@ export async function getFilteredOrderbook(params: {
     query.set("rows", String(params.rows));
   }
   return apiRequest<FilteredOrderbook>(`/api/spreads/orderbook?${query.toString()}`);
+}
+
+export async function getBatchOrderbookPanels(
+  panels: PanelQueryRequestItem[]
+): Promise<BatchPanelsApiResponse> {
+  return apiRequest<BatchPanelsApiResponse>("/api/spreads/panels", {
+    method: "POST",
+    body: JSON.stringify({ panels }),
+  });
 }
 
 export interface SyncOrdersResponse {

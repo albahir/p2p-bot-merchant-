@@ -185,3 +185,91 @@ input[type="number"] {
   -moz-appearance: textfield;
   appearance: textfield;
 }
+
+/* Tablero Multi-Panel P2P: Container Queries y Scrollbars con contraste >= 3:1 */
+.p2p-panel-container {
+  container: p2p-panel / inline-size;
+  min-inline-size: 0;
+}
+
+.p2p-ad-row {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.p2p-ad-price-col {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-block-start: 0.375rem;
+  border-block-start: 1px solid rgba(30, 36, 48, 0.55);
+}
+
+.p2p-ad-extra-stats {
+  display: none;
+}
+
+@container p2p-panel (min-width: 330px) {
+  .p2p-ad-row {
+    flex-direction: row;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+  }
+
+  .p2p-ad-price-col {
+    flex-direction: column;
+    align-items: flex-end;
+    justify-content: flex-start;
+    gap: 0.25rem;
+    padding-block-start: 0;
+    border-block-start: 0;
+    flex-shrink: 0;
+  }
+
+  .p2p-ad-extra-stats {
+    display: inline-flex;
+  }
+}
+
+.p2p-scroller {
+  --scrollbar-thumb: #7c8ea6;
+  --scrollbar-track: var(--bg-lowest);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+.p2p-panel-list {
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+}
+
+@media (prefers-contrast: more) {
+  .p2p-scroller {
+    --scrollbar-thumb: #f59e0b;
+    --scrollbar-track: #000000;
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  .p2p-scroller {
+    scrollbar-width: auto;
+  }
+
+  .p2p-scroller::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  .p2p-scroller::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  .p2p-scroller::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}

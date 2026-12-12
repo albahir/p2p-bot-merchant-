@@ -262,12 +262,12 @@ class BinanceP2PClient:
         if self.api_key:
             headers["X-MBX-APIKEY"] = self.api_key
 
-        with httpx.Client(timeout=10.0) as client:
-            response = client.post(url, json=payload, headers=headers)
-            self.check_weight(response.headers)
-            raw_data = self._handle_response_errors(response)
-            validated = BinanceSearchResponse.model_validate(raw_data)
-            return cast(BinanceSearchResponse, validated)
+        http_client = self._get_http_client(timeout=10.0)
+        response = http_client.post(url, json=payload, headers=headers)
+        self.check_weight(response.headers)
+        raw_data = self._handle_response_errors(response)
+        validated = BinanceSearchResponse.model_validate(raw_data)
+        return cast(BinanceSearchResponse, validated)
 
     def get_order_book(
         self,
