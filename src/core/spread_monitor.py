@@ -1,5 +1,6 @@
 import logging
 import time
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -14,6 +15,7 @@ _PANEL_ADS_CACHE: dict[tuple[Any, ...], tuple[float, tuple[int, list[dict[str, A
 _VOLUME_QUOTES_CACHE: dict[tuple[Any, ...], tuple[float, list["BankRateQuote"]]] = {}
 _REF_RATE_CACHE: dict[str, tuple[float, float]] = {}
 CACHE_TTL_SECONDS: float = 12.0
+PANEL_CACHE_TTL_SECONDS: float = 0.85
 REF_RATE_TTL_SECONDS: float = 30.0
 ALLOWED_P2P_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", "BNB", "ETH"})
 ALLOWED_P2P_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
@@ -878,6 +880,30 @@ class SpreadMonitor:
         logger.warning("FAIL-CLOSED: No se obtuvieron cotizaciones P2P reales ni de PitbullChain ni de Binance API.")
         return []
 
+    @staticmethod
+    def select_organic_orderbook_ads(
+        ads: Sequence[dict[str, Any]],
+        *,
+        is_sell_tab: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Ordena anuncios priorizando puntas orgánicas y descartando señuelos <85% en [0]."""
+        valid = [dict(a) for a in ads if float(a.get("price") or 0.0) > 0]
+        if not valid:
+            return []
+        organic = [a for a in valid if not a.get("is_promoted")]
+        candidates = organic if organic else valid
+        candidates.sort(key=lambda x: float(x["price"]), reverse=is_sell_tab)
+
+        if len(candidates) >= 3 and "finish_rate_pct" in candidates[0]:
+            p0 = float(candidates[0]["price"])
+            p1 = float(candidates[1]["price"])
+            finish0 = float(candidates[0].get("finish_rate_pct") or 0.0)
+            if finish0 < 85.0 and p1 > 0:
+                gap_ratio = ((p0 - p1) / p1) if is_sell_tab else ((p1 - p0) / p1)
+                if gap_ratio > 0.004:
+                    candidates = candidates[1:]
+        return candidates
+
     def fetch_filtered_orderbook(
         self,
         amount_usdt: float = 100.0,
@@ -1032,14 +1058,28 @@ class SpreadMonitor:
             logger.warning(f"Fallo consultando orderbook filtrado Binance P2P ({e})")
             source_label = "error_fallback"
 
-        # Ordenar anuncios igual que Binance P2P:
+        # Ordenar anuncios igual que Binance P2P (conservando promocionados marcados al inicio):
         # Pestaña COMPRAR (BUY): del más barato al más caro
-        buy_ads.sort(key=lambda x: x["price"])
         # Pestaña VENDER (SELL): del más caro al más barato
-        sell_ads.sort(key=lambda x: x["price"], reverse=True)
+        promo_buy = [a for a in buy_ads if a.get("is_promoted")]
+        raw_org_buy = sorted(
+            [a for a in buy_ads if not a.get("is_promoted")],
+            key=lambda x: x["price"],
+        )
+        buy_ads = [*promo_buy, *raw_org_buy]
 
-        best_buy_price = buy_ads[0]["price"] if buy_ads else 0.0
-        best_sell_price = sell_ads[0]["price"] if sell_ads else 0.0
+        promo_sell = [a for a in sell_ads if a.get("is_promoted")]
+        raw_org_sell = sorted(
+            [a for a in sell_ads if not a.get("is_promoted")],
+            key=lambda x: x["price"],
+            reverse=True,
+        )
+        sell_ads = [*promo_sell, *raw_org_sell]
+
+        clean_buy = self.select_organic_orderbook_ads(buy_ads, is_sell_tab=False)
+        clean_sell = self.select_organic_orderbook_ads(sell_ads, is_sell_tab=True)
+        best_buy_price = float(clean_buy[0]["price"]) if clean_buy else 0.0
+        best_sell_price = float(clean_sell[0]["price"]) if clean_sell else 0.0
         if trans_amount_ves <= 0 and best_buy_price > 0:
             trans_amount_ves = round(safe_usdt * best_buy_price, 2)
 
@@ -1202,6 +1242,30 @@ class SpreadMonitor:
         raw_pay_limit = getattr(item.adv, "payTimeLimit", None)
         pay_limit_min = int(raw_pay_limit) if raw_pay_limit is not None else None
 
+        raw_avg_release = getattr(item.advertiser, "avgReleaseTimeOfLatest30day", None)
+        avg_release_min = (
+            round(float(raw_avg_release) / 60.0, 1)
+            if raw_avg_release is not None and float(raw_avg_release) > 0
+            else None
+        )
+
+        raw_avg_pay = getattr(item.advertiser, "avgPayTimeOfLatest30day", None)
+        avg_pay_min = (
+            round(float(raw_avg_pay) / 60.0, 1)
+            if raw_avg_pay is not None and float(raw_avg_pay) > 0
+            else None
+        )
+
+        raw_active_sec = getattr(item.advertiser, "activeTimeInSecond", None)
+        active_seconds_ago = int(raw_active_sec) if raw_active_sec is not None else None
+
+        side_avg_min = avg_pay_min if trade_type == "SELL" else avg_release_min
+        effective_time_min: float | None = (
+            side_avg_min
+            if side_avg_min is not None
+            else (float(pay_limit_min) if pay_limit_min is not None else None)
+        )
+
         raw_tradable = getattr(item.adv, "isTradable", None)
         is_tradable = True if raw_tradable is None else bool(raw_tradable)
 
@@ -1224,6 +1288,10 @@ class SpreadMonitor:
             "is_promoted": is_promoted,
             "positive_rate_pct": pos_pct,
             "pay_time_limit_min": pay_limit_min,
+            "avg_release_min": avg_release_min,
+            "avg_pay_min": avg_pay_min,
+            "effective_time_min": effective_time_min,
+            "active_seconds_ago": active_seconds_ago,
             "is_tradable": is_tradable,
             "banks": norm_banks,
         }
@@ -1258,8 +1326,9 @@ class SpreadMonitor:
         merchant_only: bool,
         rows: int,
         client: Any | None = None,
+        use_cache: bool = False,
     ) -> tuple[int, list[dict[str, Any]], str]:
-        """Ejecuta (o recupera de caché TTL) una consulta de un solo lado en Binance P2P."""
+        """Ejecuta (o recupera de caché TTL ultra corta <=1s) una consulta de un solo lado en Binance P2P."""
         now_ts = time.monotonic()
         cache_key = (
             asset,
@@ -1270,9 +1339,10 @@ class SpreadMonitor:
             bool(merchant_only),
             rows,
         )
-        if client is None:
+        should_cache = use_cache or client is None
+        if should_cache:
             cached = _PANEL_ADS_CACHE.get(cache_key)
-            if cached and (now_ts - cached[0]) < CACHE_TTL_SECONDS:
+            if cached and (now_ts - cached[0]) < PANEL_CACHE_TTL_SECONDS:
                 return cached[1]
 
         from src.core.binance_client import BinanceP2PClient
@@ -1313,7 +1383,7 @@ class SpreadMonitor:
                 active_client.close()
 
         payload = (raw_total, ads, source_label)
-        if client is None and ads:
+        if should_cache and ads:
             _PANEL_ADS_CACHE[cache_key] = (now_ts, payload)
         return payload
 
@@ -1329,15 +1399,33 @@ class SpreadMonitor:
         trans_amount_ves: float,
         merchant_only: bool,
         hide_promoted: bool,
+        max_time_min: int | None,
         sort_by: str,
+        target_rows: int,
         raw_total: int,
         raw_ads: list[dict[str, Any]],
         source_label: str,
     ) -> dict[str, Any]:
-        """Aplica filtros locales (promocionados, ordenamiento) y calcula liquidez y métricas del panel."""
+        """Aplica filtros locales (promocionados, tiempo max_time_min, ordenamiento) y calcula liquidez."""
         working = [dict(ad) for ad in raw_ads]
         if hide_promoted:
             working = [ad for ad in working if not ad.get("is_promoted")]
+
+        time_candidates = [
+            float(ad["effective_time_min"])
+            for ad in working
+            if ad.get("effective_time_min") is not None
+        ]
+        min_available_time = min(time_candidates) if time_candidates else None
+
+        if max_time_min is not None and max_time_min > 0:
+            limit_f = float(max_time_min)
+            working = [
+                ad
+                for ad in working
+                if ad.get("effective_time_min") is not None
+                and float(ad["effective_time_min"]) <= limit_f
+            ]
 
         norm_sort = (sort_by or "PRICE").strip().upper()
         if norm_sort == "ORDERS":
@@ -1351,6 +1439,8 @@ class SpreadMonitor:
             organic = [a for a in working if not a.get("is_promoted")]
             organic.sort(key=lambda a: float(a["price"]), reverse=(trade_type == "SELL"))
             working = [*promo, *organic]
+
+        working = working[:target_rows]
 
         organic_candidates = [a for a in working if not a.get("is_promoted")]
         if organic_candidates:
@@ -1380,6 +1470,8 @@ class SpreadMonitor:
             "trans_amount_ves": round(trans_amount_ves, 2),
             "merchant_only": bool(merchant_only),
             "hide_promoted": bool(hide_promoted),
+            "max_time_min": max_time_min,
+            "min_available_time_min": min_available_time,
             "sort_by": norm_sort,
             "total_ads": max(raw_total, len(working)),
             "best_price": round(best_price, 2),
@@ -1404,6 +1496,7 @@ class SpreadMonitor:
         amount_usdt: float | None = None,
         merchant_only: bool = False,
         hide_promoted: bool = False,
+        max_time_min: int | None = None,
         sort_by: str = "PRICE",
         rows: int = 10,
         client: Any | None = None,
@@ -1417,6 +1510,12 @@ class SpreadMonitor:
             norm_fiat = "VES"
         norm_side = "SELL" if str(trade_type or "").strip().upper() == "SELL" else "BUY"
         safe_rows = max(1, min(int(rows or 10), 20))
+        safe_time = (
+            max(1, min(int(max_time_min), 180))
+            if max_time_min is not None and int(max_time_min) > 0
+            else None
+        )
+        upstream_rows = 20 if (safe_time is not None or hide_promoted) else safe_rows
         bank_label, pay_types = self._resolve_panel_pay_types(bank, banks)
 
         trans_ves = float(amount_ves) if (amount_ves is not None and float(amount_ves) > 0) else 0.0
@@ -1439,7 +1538,7 @@ class SpreadMonitor:
             pay_types=pay_types,
             trans_amount_ves=trans_ves,
             merchant_only=bool(merchant_only),
-            rows=safe_rows,
+            rows=upstream_rows,
             client=client,
         )
         return self._build_panel_response(
@@ -1452,7 +1551,9 @@ class SpreadMonitor:
             trans_amount_ves=trans_ves,
             merchant_only=bool(merchant_only),
             hide_promoted=bool(hide_promoted),
+            max_time_min=safe_time,
             sort_by=sort_by,
+            target_rows=safe_rows,
             raw_total=raw_total,
             raw_ads=raw_ads,
             source_label=source_label,
@@ -1463,7 +1564,7 @@ class SpreadMonitor:
         panels: list[dict[str, Any]],
         client: Any | None = None,
     ) -> list[dict[str, Any]]:
-        """Hidrata múltiples paneles independientes (7 por defecto o más) deduplicando consultas idénticas."""
+        """Hidrata múltiples paneles independientes (7 por defecto o más) deduplicando y reutilizando Keep-Alive."""
         if not panels:
             return []
 
@@ -1481,6 +1582,13 @@ class SpreadMonitor:
                 norm_fiat = "VES"
             norm_side = "SELL" if str(cfg.get("trade_type") or "BUY").strip().upper() == "SELL" else "BUY"
             safe_rows = max(1, min(int(cfg.get("rows") or 10), 20))
+            raw_max_time = cfg.get("max_time_min")
+            safe_time = (
+                max(1, min(int(raw_max_time), 180))
+                if raw_max_time is not None and int(raw_max_time) > 0
+                else None
+            )
+            upstream_rows = 20 if (safe_time is not None or bool(cfg.get("hide_promoted", False))) else safe_rows
             bank_label, pay_types = self._resolve_panel_pay_types(
                 cfg.get("bank"),
                 cfg.get("banks"),
@@ -1499,7 +1607,7 @@ class SpreadMonitor:
                 tuple(sorted(pay_types)),
                 round(trans_ves, -1),
                 merch_only,
-                safe_rows,
+                upstream_rows,
             )
             unique_keys.setdefault(
                 upstream_key,
@@ -1510,7 +1618,7 @@ class SpreadMonitor:
                     "pay_types": pay_types,
                     "trans_amount_ves": trans_ves,
                     "merchant_only": merch_only,
-                    "rows": safe_rows,
+                    "rows": upstream_rows,
                 },
             )
             prepared.append(
@@ -1524,7 +1632,9 @@ class SpreadMonitor:
                     "trans_amount_ves": trans_ves,
                     "merchant_only": merch_only,
                     "hide_promoted": hide_promo,
+                    "max_time_min": safe_time,
                     "sort_by": sort_by,
+                    "target_rows": safe_rows,
                     "upstream_key": upstream_key,
                 }
             )
@@ -1535,7 +1645,7 @@ class SpreadMonitor:
 
         try:
             if owns_client and len(unique_keys) > 1:
-                with ThreadPoolExecutor(max_workers=min(4, len(unique_keys))) as pool:
+                with ThreadPoolExecutor(max_workers=min(8, len(unique_keys))) as pool:
                     fut_map = {
                         u_key: pool.submit(
                             self._fetch_raw_panel_upstream,
@@ -1546,7 +1656,8 @@ class SpreadMonitor:
                             trans_amount_ves=u_params["trans_amount_ves"],
                             merchant_only=u_params["merchant_only"],
                             rows=u_params["rows"],
-                            client=None,
+                            client=shared_client,
+                            use_cache=True,
                         )
                         for u_key, u_params in unique_keys.items()
                     }
@@ -1562,7 +1673,8 @@ class SpreadMonitor:
                         trans_amount_ves=u_params["trans_amount_ves"],
                         merchant_only=u_params["merchant_only"],
                         rows=u_params["rows"],
-                        client=shared_client if not owns_client else None,
+                        client=shared_client,
+                        use_cache=owns_client,
                     )
         finally:
             if owns_client and isinstance(shared_client, BinanceP2PClient):
@@ -1582,7 +1694,9 @@ class SpreadMonitor:
                     trans_amount_ves=item["trans_amount_ves"],
                     merchant_only=item["merchant_only"],
                     hide_promoted=item["hide_promoted"],
+                    max_time_min=item["max_time_min"],
                     sort_by=item["sort_by"],
+                    target_rows=item["target_rows"],
                     raw_total=raw_total,
                     raw_ads=raw_ads,
                     source_label=source_label,

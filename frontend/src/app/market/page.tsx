@@ -5,6 +5,14 @@ import { AppShell } from "@/components/app-shell";
 import { BankLogo } from "@/components/bank-logo";
 import { PerspectiveToggle } from "@/components/perspective-toggle";
 import { ChartVisualMode, TradingCandlesChart } from "@/components/trading-candles-chart";
+import { computeBookFlowSummary } from "@/lib/matrix-utils";
+import {
+  DEFAULT_VES_BASE_MAKER_FEE_PCT,
+  MERCHANT_TIERS,
+  MerchantTier,
+  calculateP2PCycle,
+  getMerchantTierConfig,
+} from "@/lib/p2p-calculator";
 import { PerspectiveMode, usePerspective } from "@/lib/perspective-context";
 import { useTelemetry } from "@/lib/telemetry-context";
 import {
@@ -27,20 +35,20 @@ function getSideModes(perspective: PerspectiveMode): Array<{
   const isMaker = perspective === "MAKER";
   return [
     {
-      id: "sell",
-      label: isMaker ? "Tu Venta (Maker)" : "Venta Directa",
-      shortLabel: isMaker ? "Tu Venta" : "Venta Dir.",
-      desc: isMaker
-        ? "Velas de la punta donde tú publicas tu anuncio de VENTA de USDT"
-        : "Velas de la tasa al vender tus USDT directamente sin anuncio",
-    },
-    {
       id: "buy",
       label: isMaker ? "Tu Compra (Maker)" : "Compra Directa",
       shortLabel: isMaker ? "Tu Compra" : "Compra Dir.",
       desc: isMaker
         ? "Velas de la punta donde tú publicas tu anuncio de COMPRA de USDT"
         : "Velas de la tasa al comprar USDT directamente tomando un anuncio",
+    },
+    {
+      id: "sell",
+      label: isMaker ? "Tu Venta (Maker)" : "Venta Directa",
+      shortLabel: isMaker ? "Tu Venta" : "Venta Dir.",
+      desc: isMaker
+        ? "Velas de la punta donde tú publicas tu anuncio de VENTA de USDT"
+        : "Velas de la tasa al vender tus USDT directamente sin anuncio",
     },
     {
       id: "bank",
@@ -95,11 +103,25 @@ function fmtNum(val: number | null | undefined, digits = 2): string {
 export default function MarketPage() {
   const { user } = useTelemetry();
   const { perspective, isMaker } = usePerspective();
-  const [side, setSide] = useState<MarketSideMode>("sell");
+  const [side, setSide] = useState<MarketSideMode>("buy");
   const [timeframe, setTimeframe] = useState<MarketTimeframe>("5m");
   const [bank, setBank] = useState<string>("*");
   const [ticketVes, setTicketVes] = useState<number>(1_000_000);
   const [ticketInput, setTicketInput] = useState<string>("1000000");
+  const [merchantTier, setMerchantTier] = useState<MerchantTier>("STANDARD");
+  const [customMakerPct, setCustomMakerPct] = useState<number>(DEFAULT_VES_BASE_MAKER_FEE_PCT);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const savedTier = localStorage.getItem("p2p_calc_merchant_tier") as MerchantTier | null;
+    if (savedTier && MERCHANT_TIERS.some((t) => t.id === savedTier)) {
+      setMerchantTier(savedTier);
+    }
+    const savedCustom = Number(localStorage.getItem("p2p_calc_custom_maker_pct"));
+    if (Number.isFinite(savedCustom) && savedCustom >= 0 && savedCustom <= 5) {
+      setCustomMakerPct(savedCustom);
+    }
+  }, []);
 
   const [chartMode, setChartMode] = useState<ChartVisualMode>("candles");
   const [showTechMode, setShowTechMode] = useState<boolean>(false);
@@ -317,38 +339,74 @@ export default function MarketPage() {
               userBuyPrice > 0;
             const spreadDiff = hasPuntas ? userSellPrice - userBuyPrice : 0;
             const spreadPct = hasPuntas ? (spreadDiff / userBuyPrice) * 100 : 0;
+            const makerNetSim =
+              isMaker && hasPuntas
+                ? calculateP2PCycle({
+                    capitalUsdt: Math.max(100, ticketVes / userBuyPrice),
+                    buyRate: userBuyPrice,
+                    sellRate: userSellPrice,
+                    buyRole: "MAKER",
+                    sellRole: "MAKER",
+                    cycleDirection: "VES_USDT_VES",
+                    bankTransferType: "SAME_BANK",
+                    merchantTier,
+                    customMakerFeePct: customMakerPct,
+                    cyclesPerDay: 1,
+                  })
+                : null;
+            const tierMeta = getMerchantTierConfig(merchantTier);
 
             return (
               <div className="rounded-xl border border-slate-800/80 bg-[#101419] p-3.5">
                 <div className="text-[11px] font-medium text-slate-400">
                   {isMaker ? "Tus Puntas Maker (Con Anuncio)" : "Ejecución Directa (Taker 0% Fee)"}
                 </div>
-                <div className="mt-1.5 space-y-0.5 font-mono tabular-nums">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400 font-sans">
-                      {isMaker ? "Tu Venta (Anuncio):" : "Venta Directa:"}
+                <div className="mt-1.5 space-y-1 font-mono tabular-nums">
+                  <div className="flex items-center justify-between gap-2 text-xs min-w-0">
+                    <span className="text-slate-400 font-sans inline-flex items-center gap-1.5 min-w-0 truncate">
+                      <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{isMaker ? "Tu Compra (Anuncio):" : "Compra Directa:"}</span>
                     </span>
-                    <span className="text-sm font-bold text-emerald-400">
-                      {fmtNum(userSellPrice)} Bs
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="text-slate-400 font-sans">
-                      {isMaker ? "Tu Compra (Anuncio):" : "Compra Directa:"}
-                    </span>
-                    <span className="text-sm font-semibold text-sky-400">
+                    <span className="text-sm font-bold text-emerald-400 whitespace-nowrap shrink-0">
                       {fmtNum(userBuyPrice)} Bs
                     </span>
                   </div>
-                </div>
-                <div className="mt-1.5 text-[11px] font-mono text-slate-400 tabular-nums">
-                  {hasPuntas ? (
-                    <span className={spreadDiff >= 0 ? "text-emerald-300" : "text-rose-300"}>
-                      {isMaker ? "Tu margen Maker: " : "Margen directo: "}
-                      {spreadDiff >= 0 ? "+" : ""}
-                      {fmtNum(spreadDiff)} Bs ({spreadPct >= 0 ? "+" : ""}
-                      {fmtNum(spreadPct)}%)
+                  <div className="flex items-center justify-between gap-2 text-xs min-w-0">
+                    <span className="text-slate-400 font-sans inline-flex items-center gap-1.5 min-w-0 truncate">
+                      <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{isMaker ? "Tu Venta (Anuncio):" : "Venta Directa:"}</span>
                     </span>
+                    <span className="text-sm font-bold text-rose-400 whitespace-nowrap shrink-0">
+                      {fmtNum(userSellPrice)} Bs
+                    </span>
+                  </div>
+                </div>
+                <div className="mt-1.5 space-y-0.5 text-[11px] font-mono text-slate-400 tabular-nums">
+                  {hasPuntas ? (
+                    <>
+                      <div className={spreadDiff >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                        {isMaker ? "Tu margen bruto: " : "Margen directo: "}
+                        {spreadDiff >= 0 ? "+" : ""}
+                        {fmtNum(spreadDiff)} Bs ({spreadPct >= 0 ? "+" : ""}
+                        {fmtNum(spreadPct)}%)
+                      </div>
+                      {makerNetSim && makerNetSim.hasValidRates && (
+                        <div
+                          className={
+                            makerNetSim.netRoiPct > 0
+                              ? "text-emerald-400"
+                              : spreadPct > 0
+                              ? "text-amber-300"
+                              : "text-rose-400"
+                          }
+                          title={`Neto descontando 2x tarifa Maker (${makerNetSim.effectiveMakerFeePct.toFixed(3)}% por punta)`}
+                        >
+                          Margen neto ({tierMeta.shortLabel}):{" "}
+                          {makerNetSim.netRoiPct >= 0 ? "+" : ""}
+                          {fmtNum(makerNetSim.netRoiPct)}%
+                        </div>
+                      )}
+                    </>
                   ) : (
                     "Sin puntas disponibles"
                   )}
@@ -386,12 +444,28 @@ export default function MarketPage() {
               </span>
             </div>
             <div className="mt-1 flex items-baseline gap-2.5 font-mono tabular-nums">
-              <span className="text-base font-bold text-slate-100">
-                {analytics?.order_flow
-                  ? isMaker
-                    ? `${analytics.order_flow.sell_ads_share_pct.toFixed(0)}% C / ${analytics.order_flow.buy_ads_share_pct.toFixed(0)}% V`
-                    : `${analytics.order_flow.buy_ads_share_pct.toFixed(0)}% C / ${analytics.order_flow.sell_ads_share_pct.toFixed(0)}% V`
-                  : "—"}
+              <span className="text-base font-bold">
+                {analytics?.order_flow ? (
+                  <>
+                    <span className="text-emerald-400">
+                      {(isMaker
+                        ? analytics.order_flow.sell_ads_share_pct
+                        : analytics.order_flow.buy_ads_share_pct
+                      ).toFixed(0)}
+                      % C
+                    </span>
+                    <span className="text-slate-500"> / </span>
+                    <span className="text-rose-400">
+                      {(isMaker
+                        ? analytics.order_flow.buy_ads_share_pct
+                        : analytics.order_flow.sell_ads_share_pct
+                      ).toFixed(0)}
+                      % V
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-slate-100">—</span>
+                )}
               </span>
               <span className="text-[11px] text-slate-400">
                 {analytics?.order_flow
@@ -400,14 +474,20 @@ export default function MarketPage() {
               </span>
             </div>
             <div className="mt-1 text-[11px] text-slate-400 leading-snug">
-              {analytics?.order_flow?.pressure_label ?? "Calculando presión del libro..."}
+              {analytics?.order_flow
+                ? computeBookFlowSummary({
+                    totalBuyAds: analytics.order_flow.total_buy_ads,
+                    totalSellAds: analytics.order_flow.total_sell_ads,
+                    isMaker,
+                  }).badgeLabel
+                : "Calculando presión del libro..."}
             </div>
           </div>
 
-          <div className="rounded-xl border border-slate-800/80 bg-[#101419] p-3.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-slate-400">
-              <span>Liquidez Top 20 y Banco Líder</span>
-              <span className="font-mono text-slate-500">
+          <div className="rounded-xl border border-slate-800/80 bg-[#101419] p-3.5 min-w-0">
+            <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-slate-400">
+              <span className="truncate">Liquidez Top 20 y Banco Líder</span>
+              <span className="font-mono text-slate-400 whitespace-nowrap shrink-0 tabular-nums">
                 {analytics ? `${analytics.samples_total} lect.` : "—"}
               </span>
             </div>
@@ -422,13 +502,31 @@ export default function MarketPage() {
               )}
             </div>
             <div className="mt-1 text-[11px] font-mono text-slate-400 truncate tabular-nums">
-              {analytics?.banks_snapshot?.[0]
-                ? `Líder: ${analytics.banks_snapshot[0].bank} (V: ${fmtNum(
-                    isMaker ? analytics.banks_snapshot[0].buy_best : analytics.banks_snapshot[0].sell_best
-                  )} / C: ${fmtNum(
-                    isMaker ? analytics.banks_snapshot[0].sell_best : analytics.banks_snapshot[0].buy_best
-                  )} Bs)`
-                : "Sin desglose bancario activo"}
+              {analytics?.banks_snapshot?.[0] ? (
+                <>
+                  Líder: {analytics.banks_snapshot[0].bank} (
+                  <span className="text-emerald-300">
+                    C:{" "}
+                    {fmtNum(
+                      isMaker
+                        ? analytics.banks_snapshot[0].sell_best
+                        : analytics.banks_snapshot[0].buy_best
+                    )}
+                  </span>
+                  {" / "}
+                  <span className="text-rose-300">
+                    V:{" "}
+                    {fmtNum(
+                      isMaker
+                        ? analytics.banks_snapshot[0].buy_best
+                        : analytics.banks_snapshot[0].sell_best
+                    )}
+                  </span>{" "}
+                  Bs)
+                </>
+              ) : (
+                "Sin desglose bancario activo"
+              )}
             </div>
           </div>
         </section>
@@ -438,24 +536,54 @@ export default function MarketPage() {
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
             {/* 5 Modos en 2 filas limpias en móvil (2 arriba + 3 abajo) */}
             <div className="grid grid-cols-6 sm:flex sm:flex-wrap items-center gap-1.5 w-full lg:w-auto">
-              {sideModes.map((m, idx) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  title={m.desc}
-                  onClick={() => setSide(m.id)}
-                  className={`${
-                    idx < 2 ? "col-span-3" : "col-span-2"
-                  } sm:col-auto px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold text-center whitespace-nowrap transition-colors ${
-                    side === m.id
-                      ? "bg-amber-500 text-slate-950"
-                      : "bg-[#0a0e13] border border-slate-800 text-slate-300 hover:border-slate-700"
-                  }`}
-                >
-                  <span className="sm:hidden">{m.shortLabel}</span>
-                  <span className="hidden sm:inline">{m.label}</span>
-                </button>
-              ))}
+              {sideModes.map((m, idx) => {
+                const isActive = side === m.id;
+                const btnStyle =
+                  m.id === "sell"
+                    ? isActive
+                      ? "bg-rose-600 text-white border border-rose-400/60"
+                      : "bg-[#0a0e13] border border-rose-500/30 text-slate-200 hover:border-rose-400/50"
+                    : m.id === "buy"
+                    ? isActive
+                      ? "bg-emerald-500 text-slate-950 border border-emerald-400/60"
+                      : "bg-[#0a0e13] border border-emerald-500/30 text-slate-200 hover:border-emerald-400/50"
+                    : isActive
+                    ? "bg-amber-500 text-slate-950 border border-amber-400/60"
+                    : "bg-[#0a0e13] border border-slate-800 text-slate-300 hover:border-slate-700";
+
+                const dotClass =
+                  m.id === "sell"
+                    ? isActive
+                      ? "bg-white"
+                      : "bg-rose-400"
+                    : m.id === "buy"
+                    ? isActive
+                      ? "bg-slate-950"
+                      : "bg-emerald-400"
+                    : "";
+
+                return (
+                  <button
+                    key={m.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    title={m.desc}
+                    onClick={() => setSide(m.id)}
+                    className={`${
+                      idx < 2 ? "col-span-3" : "col-span-2"
+                    } sm:col-auto px-2 sm:px-3 py-1.5 rounded-lg text-[11px] sm:text-xs font-semibold text-center whitespace-nowrap transition-colors inline-flex items-center justify-center gap-1.5 ${btnStyle}`}
+                  >
+                    {dotClass && (
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${dotClass}`}
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="sm:hidden">{m.shortLabel}</span>
+                    <span className="hidden sm:inline">{m.label}</span>
+                  </button>
+                );
+              })}
             </div>
 
             {/* Temporalidades distribuidas simétricamente */}
@@ -477,9 +605,9 @@ export default function MarketPage() {
             </div>
           </div>
 
-          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5 pt-2 border-t border-slate-800/70">
+          <div className="flex flex-col xl:flex-row xl:flex-wrap 2xl:flex-nowrap 2xl:items-center justify-between gap-2.5 pt-2 border-t border-slate-800/70">
             {/* Tipo de gráfico + Overlays agrupados en 2 filas ordenadas en móvil */}
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto">
+            <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full xl:w-auto">
               <div className="grid grid-cols-3 sm:inline-flex rounded-lg border border-slate-800 bg-[#0a0e13] p-0.5 text-xs w-full sm:w-auto">
                 {(
                   [
@@ -522,7 +650,7 @@ export default function MarketPage() {
             </div>
 
             {/* Banco + Ticket VWAP */}
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto">
+            <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 w-full xl:w-auto">
               <div className="flex items-center gap-2 w-full sm:w-auto">
                 {bank !== "*" && <BankLogo bankName={bank} size={22} />}
                 <select
@@ -643,40 +771,14 @@ export default function MarketPage() {
                   </div>
 
                   <div className="grid grid-cols-2 gap-2.5">
-                    <div className="rounded-lg border border-slate-800 bg-[#0a0e13] p-3">
-                      <div className="text-[11px] text-slate-400">
-                        {isMaker ? "Tu Venta (Maker)" : "Al Vender Directo"}
+                    <div className="rounded-lg border border-emerald-500/35 bg-[#0a0e13] p-3">
+                      <div className="text-[11px] text-emerald-300 font-medium flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[13px] text-emerald-400" aria-hidden="true">
+                          south_west
+                        </span>
+                        <span>{isMaker ? "Tu Compra (Maker)" : "Al Comprar Directo"}</span>
                       </div>
                       <div className="mt-1 text-base font-mono font-bold text-emerald-400 tabular-nums">
-                        {vwapUserSell?.vwap_price ? `${fmtNum(vwapUserSell.vwap_price)} Bs` : "—"}
-                      </div>
-                      <div className="mt-1 text-[10px] font-mono text-slate-400 tabular-nums">
-                        1er anuncio: {fmtNum(vwapUserSell?.best_price)} Bs
-                      </div>
-                      <div
-                        className={`mt-1 text-[10px] font-mono tabular-nums ${
-                          vwapUserSell?.top_price_covers_ticket
-                            ? "text-emerald-400"
-                            : vwapUserSell?.fillable
-                            ? "text-amber-300"
-                            : "text-rose-400"
-                        }`}
-                      >
-                        {!vwapUserSell
-                          ? "—"
-                          : !vwapUserSell.fillable
-                          ? `Solo cubre ${fmtNum(vwapUserSell.covered_ves, 0)} Bs`
-                          : vwapUserSell.top_price_covers_ticket
-                          ? "Cubre con 1 anuncio"
-                          : `${vwapUserSell.ads_needed} anuncios · dif ${fmtNum(vwapUserSell.slippage_pct)}%`}
-                      </div>
-                    </div>
-
-                    <div className="rounded-lg border border-slate-800 bg-[#0a0e13] p-3">
-                      <div className="text-[11px] text-slate-400">
-                        {isMaker ? "Tu Compra (Maker)" : "Al Comprar Directo"}
-                      </div>
-                      <div className="mt-1 text-base font-mono font-bold text-sky-400 tabular-nums">
                         {vwapUserBuy?.vwap_price ? `${fmtNum(vwapUserBuy.vwap_price)} Bs` : "—"}
                       </div>
                       <div className="mt-1 text-[10px] font-mono text-slate-400 tabular-nums">
@@ -698,6 +800,38 @@ export default function MarketPage() {
                           : vwapUserBuy.top_price_covers_ticket
                           ? "Cubre con 1 anuncio"
                           : `${vwapUserBuy.ads_needed} anuncios · dif ${fmtNum(vwapUserBuy.slippage_pct)}%`}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-rose-500/35 bg-[#0a0e13] p-3">
+                      <div className="text-[11px] text-rose-300 font-medium flex items-center gap-1">
+                        <span className="material-symbols-outlined text-[13px] text-rose-400" aria-hidden="true">
+                          north_east
+                        </span>
+                        <span>{isMaker ? "Tu Venta (Maker)" : "Al Vender Directo"}</span>
+                      </div>
+                      <div className="mt-1 text-base font-mono font-bold text-rose-400 tabular-nums">
+                        {vwapUserSell?.vwap_price ? `${fmtNum(vwapUserSell.vwap_price)} Bs` : "—"}
+                      </div>
+                      <div className="mt-1 text-[10px] font-mono text-slate-400 tabular-nums">
+                        1er anuncio: {fmtNum(vwapUserSell?.best_price)} Bs
+                      </div>
+                      <div
+                        className={`mt-1 text-[10px] font-mono tabular-nums ${
+                          vwapUserSell?.top_price_covers_ticket
+                            ? "text-emerald-400"
+                            : vwapUserSell?.fillable
+                            ? "text-amber-300"
+                            : "text-rose-400"
+                        }`}
+                      >
+                        {!vwapUserSell
+                          ? "—"
+                          : !vwapUserSell.fillable
+                          ? `Solo cubre ${fmtNum(vwapUserSell.covered_ves, 0)} Bs`
+                          : vwapUserSell.top_price_covers_ticket
+                          ? "Cubre con 1 anuncio"
+                          : `${vwapUserSell.ads_needed} anuncios · dif ${fmtNum(vwapUserSell.slippage_pct)}%`}
                       </div>
                     </div>
                   </div>
@@ -722,16 +856,16 @@ export default function MarketPage() {
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
-                <div className="rounded-lg border border-sky-500/25 bg-sky-500/5 p-3">
-                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                <div className="rounded-lg border border-emerald-500/35 bg-emerald-500/5 p-3">
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-300">
                     <span>{isMaker ? "COMP. COMPRA" : "OFERTAS COMPRA"}</span>
-                    <span className="text-sky-400 font-bold">
+                    <span className="text-emerald-400 font-bold">
                       {analytics?.order_flow
                         ? `${(isMaker ? analytics.order_flow.sell_ads_share_pct : analytics.order_flow.buy_ads_share_pct).toFixed(0)}%`
                         : "—"}
                     </span>
                   </div>
-                  <div className="mt-1 text-xl font-mono font-bold text-sky-400 tabular-nums">
+                  <div className="mt-1 text-xl font-mono font-bold text-emerald-400 tabular-nums">
                     {analytics?.order_flow
                       ? (isMaker ? analytics.order_flow.total_sell_ads : analytics.order_flow.total_buy_ads).toLocaleString("es-VE")
                       : "—"}
@@ -743,16 +877,16 @@ export default function MarketPage() {
                   </div>
                 </div>
 
-                <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/5 p-3">
-                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
+                <div className="rounded-lg border border-rose-500/35 bg-rose-500/5 p-3">
+                  <div className="flex items-center justify-between text-[10px] font-mono text-slate-300">
                     <span>{isMaker ? "COMP. VENTA" : "DEMANDAS VENTA"}</span>
-                    <span className="text-emerald-400 font-bold">
+                    <span className="text-rose-400 font-bold">
                       {analytics?.order_flow
                         ? `${(isMaker ? analytics.order_flow.buy_ads_share_pct : analytics.order_flow.sell_ads_share_pct).toFixed(0)}%`
                         : "—"}
                     </span>
                   </div>
-                  <div className="mt-1 text-xl font-mono font-bold text-emerald-400 tabular-nums">
+                  <div className="mt-1 text-xl font-mono font-bold text-rose-400 tabular-nums">
                     {analytics?.order_flow
                       ? (isMaker ? analytics.order_flow.total_buy_ads : analytics.order_flow.total_sell_ads).toLocaleString("es-VE")
                       : "—"}
@@ -768,20 +902,26 @@ export default function MarketPage() {
               <div className="space-y-1.5">
                 <div className="h-2.5 w-full rounded-full bg-slate-800 overflow-hidden flex">
                   <div
-                    className="h-full bg-sky-400/85 transition-[width]"
+                    className="h-full bg-emerald-400/85 transition-[width]"
                     style={{
                       width: `${(isMaker ? analytics?.order_flow?.sell_ads_share_pct : analytics?.order_flow?.buy_ads_share_pct) ?? 50}%`,
                     }}
                   />
                   <div
-                    className="h-full bg-emerald-400/85 transition-[width]"
+                    className="h-full bg-rose-400/85 transition-[width]"
                     style={{
                       width: `${(isMaker ? analytics?.order_flow?.buy_ads_share_pct : analytics?.order_flow?.sell_ads_share_pct) ?? 50}%`,
                     }}
                   />
                 </div>
                 <div className="text-[11px] font-mono text-slate-300">
-                  {analytics?.order_flow?.pressure_label || "Consultando comportamiento del libro..."}
+                  {analytics?.order_flow
+                    ? computeBookFlowSummary({
+                        totalBuyAds: analytics.order_flow.total_buy_ads,
+                        totalSellAds: analytics.order_flow.total_sell_ads,
+                        isMaker,
+                      }).badgeLabel
+                    : "Consultando comportamiento del libro..."}
                 </div>
               </div>
             </div>
@@ -838,12 +978,12 @@ export default function MarketPage() {
               <div className="overflow-x-auto">
                 <table className="w-full text-[11px] font-mono tabular-nums">
                   <thead>
-                    <tr className="text-slate-500 border-b border-slate-800">
+                    <tr className="text-slate-400 border-b border-slate-800">
                       <th className="py-1.5 text-left font-medium">Tramo</th>
-                      <th className="py-1.5 text-right font-medium">
+                      <th className="py-1.5 text-right font-medium text-emerald-300">
                         {isMaker ? "Comp. Compra" : "Disp. Comprar"}
                       </th>
-                      <th className="py-1.5 text-right font-medium">
+                      <th className="py-1.5 text-right font-medium text-rose-300">
                         {isMaker ? "Comp. Venta" : "Disp. Vender"}
                       </th>
                       <th
@@ -864,10 +1004,10 @@ export default function MarketPage() {
                     ).map((row) => (
                       <tr key={row.label}>
                         <td className="py-1.5 text-slate-300 font-semibold">{row.label}</td>
-                        <td className="py-1.5 text-right text-sky-400">
+                        <td className="py-1.5 text-right text-emerald-400">
                           {row.b ? fmtNum(isMaker ? row.b.sell_usdt : row.b.buy_usdt, 0) : "—"}
                         </td>
-                        <td className="py-1.5 text-right text-emerald-400">
+                        <td className="py-1.5 text-right text-rose-400">
                           {row.b ? fmtNum(isMaker ? row.b.buy_usdt : row.b.sell_usdt, 0) : "—"}
                         </td>
                         <td className="py-1.5 text-right text-slate-400">
@@ -931,27 +1071,29 @@ export default function MarketPage() {
                         <span className="truncate">{row.bank}</span>
                       </span>
                       <span className="text-[10px] font-mono text-slate-400 tabular-nums shrink-0">
-                        C:{uBuyAds} · V:{uSellAds} · {fmtNum(row.vol_buy + row.vol_sell, 0)} U
+                        <span className="text-emerald-400">C:{uBuyAds}</span> ·{" "}
+                        <span className="text-rose-400">V:{uSellAds}</span> ·{" "}
+                        {fmtNum(row.vol_buy + row.vol_sell, 0)} U
                       </span>
                     </div>
                     <div className="grid grid-cols-3 gap-2 text-[11px] font-mono tabular-nums">
                       <div>
-                        <div className="text-[9px] text-slate-500 uppercase">
-                          {isMaker ? "Tu Venta" : "Venta Dir."}
+                        <div className="text-[9px] text-emerald-400/90 uppercase">
+                          {isMaker ? "Tu Compra" : "Compra Dir."}
                         </div>
-                        <div className="text-emerald-400 font-semibold">{fmtNum(uSell)} Bs</div>
+                        <div className="text-emerald-400 font-semibold">{fmtNum(uBuy)} Bs</div>
                       </div>
-                      <div>
-                        <div className="text-[9px] text-slate-500 uppercase">Techo 1h</div>
+                      <div className="text-center">
+                        <div className="text-[9px] text-slate-400 uppercase">Techo 1h</div>
                         <div className="text-amber-400 font-semibold">
                           {row.sustained_high_pc ? `${fmtNum(row.sustained_high_pc)} Bs` : "—"}
                         </div>
                       </div>
                       <div className="text-right">
-                        <div className="text-[9px] text-slate-500 uppercase">
-                          {isMaker ? "Tu Compra" : "Compra Dir."}
+                        <div className="text-[9px] text-rose-400/90 uppercase">
+                          {isMaker ? "Tu Venta" : "Venta Dir."}
                         </div>
-                        <div className="text-sky-400 font-semibold">{fmtNum(uBuy)} Bs</div>
+                        <div className="text-rose-400 font-semibold">{fmtNum(uSell)} Bs</div>
                       </div>
                     </div>
                   </button>
@@ -965,11 +1107,8 @@ export default function MarketPage() {
               <thead>
                 <tr className="text-slate-400 border-b border-slate-800 whitespace-nowrap">
                   <th className="py-2 pr-3 text-left font-medium">Banco / Método</th>
-                  <th className="py-2 px-2 text-right font-medium">
-                    {isMaker ? "Tu Venta Maker" : "Venta Directa"}
-                  </th>
-                  <th className="py-2 px-2 text-right font-medium">
-                    {isMaker ? "Prom. Venta Maker" : "Promedio Venta"}
+                  <th className="py-2 px-2 text-right font-medium text-emerald-300">
+                    {isMaker ? "Tu Compra Maker" : "Compra Directa"}
                   </th>
                   <th
                     title="Precio más alto confirmado en al menos 2 lecturas seguidas dentro de la hora (sin picos falsos)"
@@ -977,8 +1116,11 @@ export default function MarketPage() {
                   >
                     Techo firme (1h)
                   </th>
+                  <th className="py-2 px-2 text-right font-medium text-rose-300">
+                    {isMaker ? "Tu Venta Maker" : "Venta Directa"}
+                  </th>
                   <th className="py-2 px-2 text-right font-medium">
-                    {isMaker ? "Tu Compra Maker" : "Compra Directa"}
+                    {isMaker ? "Prom. Venta Maker" : "Promedio Venta"}
                   </th>
                   <th className="py-2 px-2 text-right font-medium">
                     {isMaker ? "Competencia (C / V)" : "Anuncios (C / V)"}
@@ -1017,16 +1159,16 @@ export default function MarketPage() {
                             <span>{row.bank}</span>
                           </span>
                         </td>
-                        <td className="py-2 px-2 text-right text-emerald-400">{fmtNum(uSell)} Bs</td>
-                        <td className="py-2 px-2 text-right text-slate-300">{fmtNum(uSellAvg)} Bs</td>
+                        <td className="py-2 px-2 text-right text-emerald-400 font-semibold">{fmtNum(uBuy)} Bs</td>
                         <td className="py-2 px-2 text-right text-amber-400">
                           {row.sustained_high_pc ? `${fmtNum(row.sustained_high_pc)} Bs` : "—"}
                         </td>
-                        <td className="py-2 px-2 text-right text-sky-400">{fmtNum(uBuy)} Bs</td>
+                        <td className="py-2 px-2 text-right text-rose-400 font-semibold">{fmtNum(uSell)} Bs</td>
+                        <td className="py-2 px-2 text-right text-slate-300">{fmtNum(uSellAvg)} Bs</td>
                         <td className="py-2 px-2 text-right">
-                          <span className="text-sky-400">{uBuyAds}</span>
+                          <span className="text-emerald-400">{uBuyAds}</span>
                           <span className="text-slate-600"> / </span>
-                          <span className="text-emerald-400">{uSellAds}</span>
+                          <span className="text-rose-400">{uSellAds}</span>
                         </td>
                         <td className="py-2 pl-2 text-right text-slate-300">
                           {fmtNum(row.vol_buy + row.vol_sell, 0)}

@@ -12,6 +12,7 @@ export interface P2PWatchPanelConfig {
   amountVes: number | null;
   merchantOnly: boolean;
   hidePromoted: boolean;
+  maxTimeMin: number | null;
   sortBy: P2PPanelSortBy;
   rows: number;
 }
@@ -19,6 +20,29 @@ export interface P2PWatchPanelConfig {
 export const DEFAULT_P2P_PANEL_COUNT = 7;
 export const MAX_P2P_PANELS = 16;
 export const P2P_PANELS_STORAGE_KEY = "p2p_watch_panels_v1";
+export const P2P_REFRESH_STORAGE_KEY = "p2p_panels_refresh_ms";
+export const DEFAULT_P2P_REFRESH_MS = 2000;
+
+export const P2P_TIME_LIMIT_OPTIONS = [3, 5, 10, 15, 30, 45, 60] as const;
+
+export const P2P_REFRESH_RATE_OPTIONS: ReadonlyArray<{ ms: number; label: string }> = [
+  { ms: 1000, label: "1s" },
+  { ms: 2000, label: "2s" },
+  { ms: 3000, label: "3s" },
+  { ms: 5000, label: "5s" },
+  { ms: 10000, label: "10s" },
+  { ms: 20000, label: "20s" },
+  { ms: 0, label: "Pausa" },
+];
+
+export function sanitizeStoredRefreshRateMs(raw: string | null): number {
+  if (raw === null || raw === "") return DEFAULT_P2P_REFRESH_MS;
+  const num = Number(raw);
+  if (P2P_REFRESH_RATE_OPTIONS.some((opt) => opt.ms === num)) {
+    return num;
+  }
+  return DEFAULT_P2P_REFRESH_MS;
+}
 
 export const P2P_PANEL_BANK_OPTIONS: readonly string[] = [
   "Todos",
@@ -45,6 +69,7 @@ const DEFAULT_SEVEN_TEMPLATES: ReadonlyArray<Omit<P2PWatchPanelConfig, "id">> = 
     amountVes: 100000,
     merchantOnly: false,
     hidePromoted: false,
+    maxTimeMin: null,
     sortBy: "PRICE",
     rows: 10,
   },
@@ -56,6 +81,7 @@ const DEFAULT_SEVEN_TEMPLATES: ReadonlyArray<Omit<P2PWatchPanelConfig, "id">> = 
     amountVes: 100000,
     merchantOnly: false,
     hidePromoted: false,
+    maxTimeMin: null,
     sortBy: "PRICE",
     rows: 10,
   },
@@ -67,6 +93,7 @@ const DEFAULT_SEVEN_TEMPLATES: ReadonlyArray<Omit<P2PWatchPanelConfig, "id">> = 
     amountVes: 100000,
     merchantOnly: false,
     hidePromoted: false,
+    maxTimeMin: null,
     sortBy: "PRICE",
     rows: 10,
   },
@@ -78,6 +105,7 @@ const DEFAULT_SEVEN_TEMPLATES: ReadonlyArray<Omit<P2PWatchPanelConfig, "id">> = 
     amountVes: 100000,
     merchantOnly: false,
     hidePromoted: false,
+    maxTimeMin: null,
     sortBy: "PRICE",
     rows: 10,
   },
@@ -89,6 +117,7 @@ const DEFAULT_SEVEN_TEMPLATES: ReadonlyArray<Omit<P2PWatchPanelConfig, "id">> = 
     amountVes: 100000,
     merchantOnly: false,
     hidePromoted: false,
+    maxTimeMin: null,
     sortBy: "PRICE",
     rows: 10,
   },
@@ -100,6 +129,7 @@ const DEFAULT_SEVEN_TEMPLATES: ReadonlyArray<Omit<P2PWatchPanelConfig, "id">> = 
     amountVes: 100000,
     merchantOnly: false,
     hidePromoted: false,
+    maxTimeMin: null,
     sortBy: "PRICE",
     rows: 10,
   },
@@ -111,6 +141,7 @@ const DEFAULT_SEVEN_TEMPLATES: ReadonlyArray<Omit<P2PWatchPanelConfig, "id">> = 
     amountVes: 50000,
     merchantOnly: false,
     hidePromoted: false,
+    maxTimeMin: null,
     sortBy: "PRICE",
     rows: 10,
   },
@@ -177,6 +208,10 @@ export function addP2PPanel(
         : fallbackBase.amountVes ?? null,
     merchantOnly: template?.merchantOnly ?? fallbackBase.merchantOnly ?? false,
     hidePromoted: template?.hidePromoted ?? fallbackBase.hidePromoted ?? false,
+    maxTimeMin:
+      template && "maxTimeMin" in template
+        ? template.maxTimeMin ?? null
+        : fallbackBase.maxTimeMin ?? null,
     sortBy: template?.sortBy ?? fallbackBase.sortBy ?? "PRICE",
     rows: Math.max(5, Math.min(20, template?.rows ?? fallbackBase.rows ?? 10)),
   };
@@ -263,6 +298,16 @@ export function sanitizeStoredP2PPanels(rawJson: string | null): P2PWatchPanelCo
           : null;
       const sortBy: P2PPanelSortBy =
         item.sortBy === "ORDERS" || item.sortBy === "COMPLETION" ? item.sortBy : "PRICE";
+      const rawTime = Number(item.maxTimeMin);
+      const maxTimeMin =
+        item.maxTimeMin !== null &&
+        item.maxTimeMin !== undefined &&
+        item.maxTimeMin !== "" &&
+        Number.isFinite(rawTime) &&
+        rawTime >= 1 &&
+        rawTime <= 180
+          ? Math.trunc(rawTime)
+          : null;
       const numRows = Number(item.rows);
       const rows = Number.isFinite(numRows) ? Math.max(5, Math.min(20, Math.trunc(numRows))) : 10;
 
@@ -275,6 +320,7 @@ export function sanitizeStoredP2PPanels(rawJson: string | null): P2PWatchPanelCo
         amountVes,
         merchantOnly: Boolean(item.merchantOnly),
         hidePromoted: Boolean(item.hidePromoted),
+        maxTimeMin,
         sortBy,
         rows,
       });
@@ -289,7 +335,7 @@ export interface PanelActionDescriptor {
   leg: "BUY" | "SELL";
   buttonLabel: string;
   badgeLabel: string;
-  tone: "emerald" | "gold";
+  tone: "emerald" | "rose";
 }
 
 /**
@@ -315,7 +361,7 @@ export function resolvePanelActionDescriptor(
       leg: "SELL",
       buttonLabel: "Fijar venta",
       badgeLabel: "Comp. Venta Maker",
-      tone: "gold",
+      tone: "rose",
     };
   }
 
@@ -331,7 +377,7 @@ export function resolvePanelActionDescriptor(
     leg: "SELL",
     buttonLabel: "Vender",
     badgeLabel: "Demandas Venta",
-    tone: "gold",
+    tone: "rose",
   };
 }
 
@@ -387,9 +433,9 @@ export function computeAutoPanelGridStyle(panelCount: number): {
   minColumnPx: number;
 } {
   const safeCount = Math.max(1, Math.min(MAX_P2P_PANELS, Math.trunc(panelCount || 1)));
-  // Con 7 paneles en escritorio 1920px (~1816px útiles con menú retraído), 232px * 7 + 6 * 8px = 1672px -> caben los 7 simultáneos a 1fr sin truncar
+  // En modo normal con sidebar retraído (1920px) o expandido full-width, 240px mantiene 7 columnas cómodas y botones sin corte
   const minColumnPx =
-    safeCount <= 2 ? 320 : safeCount <= 4 ? 268 : safeCount <= 7 ? 232 : 220;
+    safeCount <= 2 ? 320 : safeCount <= 4 ? 276 : safeCount <= 7 ? 240 : 234;
   return {
     gridTemplateColumns: `repeat(${safeCount}, minmax(${minColumnPx}px, 1fr))`,
     minColumnPx,

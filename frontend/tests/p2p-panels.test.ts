@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   DEFAULT_P2P_PANEL_COUNT,
+  DEFAULT_P2P_REFRESH_MS,
   MAX_P2P_PANELS,
+  P2P_REFRESH_RATE_OPTIONS,
+  P2P_TIME_LIMIT_OPTIONS,
   addP2PPanel,
   buildCalculatorAdHref,
   computeAutoPanelGridStyle,
@@ -11,6 +14,7 @@ import {
   removeP2PPanel,
   resolvePanelActionDescriptor,
   sanitizeStoredP2PPanels,
+  sanitizeStoredRefreshRateMs,
   updateP2PPanel,
 } from "../src/lib/p2p-panels";
 
@@ -65,10 +69,12 @@ test("resolvePanelActionDescriptor and buildCalculatorAdHref match exact Maker/T
   const makerSellTab = resolvePanelActionDescriptor("SELL", "MAKER");
   assert.equal(makerSellTab.leg, "BUY");
   assert.equal(makerSellTab.buttonLabel, "Fijar compra");
+  assert.equal(makerSellTab.tone, "emerald");
 
   const makerBuyTab = resolvePanelActionDescriptor("BUY", "MAKER");
   assert.equal(makerBuyTab.leg, "SELL");
   assert.equal(makerBuyTab.buttonLabel, "Fijar venta");
+  assert.equal(makerBuyTab.tone, "rose");
 
   const href = buildCalculatorAdHref({
     leg: makerSellTab.leg,
@@ -91,6 +97,12 @@ test("resolvePanelActionDescriptor and buildCalculatorAdHref match exact Maker/T
   const takerBuyTab = resolvePanelActionDescriptor("BUY", "TAKER");
   assert.equal(takerBuyTab.leg, "BUY");
   assert.equal(takerBuyTab.buttonLabel, "Comprar");
+  assert.equal(takerBuyTab.tone, "emerald");
+
+  const takerSellTab = resolvePanelActionDescriptor("SELL", "TAKER");
+  assert.equal(takerSellTab.leg, "SELL");
+  assert.equal(takerSellTab.buttonLabel, "Vender");
+  assert.equal(takerSellTab.tone, "rose");
 });
 
 test("computeAutoPanelGridStyle scales panel columns automatically as panels are added or removed", () => {
@@ -123,6 +135,7 @@ test("sanitizeStoredP2PPanels recovers safely from corrupted localStorage data",
         amountVes: 70000,
         merchantOnly: true,
         hidePromoted: true,
+        maxTimeMin: 15,
         sortBy: "ORDERS",
         rows: 15,
       },
@@ -132,4 +145,15 @@ test("sanitizeStoredP2PPanels recovers safely from corrupted localStorage data",
   assert.equal(customValid[0].asset, "USDC");
   assert.equal(customValid[0].sortBy, "ORDERS");
   assert.equal(customValid[0].hidePromoted, true);
+  assert.equal(customValid[0].maxTimeMin, 15);
+});
+
+test("time limit filter presets include 3 min and 15 min, and refresh options support 1s live rate", () => {
+  assert.ok(P2P_TIME_LIMIT_OPTIONS.includes(3));
+  assert.ok(P2P_TIME_LIMIT_OPTIONS.includes(15));
+  assert.ok(P2P_REFRESH_RATE_OPTIONS.some((opt) => opt.ms === 1000));
+  assert.ok(DEFAULT_P2P_REFRESH_MS <= 2000);
+  assert.equal(sanitizeStoredRefreshRateMs("1000"), 1000);
+  assert.equal(sanitizeStoredRefreshRateMs("0"), 0);
+  assert.equal(sanitizeStoredRefreshRateMs("garbage"), DEFAULT_P2P_REFRESH_MS);
 });

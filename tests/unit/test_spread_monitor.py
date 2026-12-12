@@ -398,6 +398,75 @@ def test_api_get_filtered_orderbook_route_handler(monkeypatch):
     assert resp.best_sell_price > 0
 
 
+def test_fetch_filtered_orderbook_skips_promoted_and_low_completion_bait_outliers():
+    """Las puntas best_buy_price/best_sell_price deben ignorar anuncios promocionados y señuelos <85% en [0]."""
+    from types import SimpleNamespace
+
+    def make_ad(adv_no: str, trade_type: str, price: float, finish_rate: float, orders: int, promoted: bool = False):
+        return SimpleNamespace(
+            adv=SimpleNamespace(
+                advNo=adv_no,
+                price=str(price),
+                minSingleTransAmount="50000",
+                maxSingleTransAmount="2000000",
+                surplusAmount="500",
+                privilegeDesc="Promoted" if promoted else None,
+                privilegeType=1 if promoted else None,
+                payTimeLimit=15,
+                classify="profession",
+                isTradable=True,
+            ),
+            advertiser=SimpleNamespace(
+                nickName=f"Nick_{adv_no}",
+                monthOrderCount=orders,
+                monthFinishRate=finish_rate,
+                userType="merchant" if orders > 200 else "user",
+                userIdentity="",
+                positiveRate=0.98,
+                avgReleaseTimeOfLatest30day=180,
+                avgPayTimeOfLatest30day=180,
+                activeTimeInSecond=10,
+            ),
+            bank_names=["Banesco"],
+        )
+
+    class MockClient:
+        def search_p2p_ads(self, *, trade_type: str, **kwargs):
+            if trade_type == "BUY":
+                # Pestaña BUY (Venta Maker): promo barato en 1094.00 y orgánicos en 1100.10, 1100.20, 1100.50
+                return SimpleNamespace(
+                    total=4,
+                    data=[
+                        make_ad("B0", "BUY", 1094.00, 0.99, 500, promoted=True),
+                        make_ad("B1", "BUY", 1100.10, 0.99, 800, promoted=False),
+                        make_ad("B2", "BUY", 1100.20, 0.99, 600, promoted=False),
+                        make_ad("B3", "BUY", 1100.50, 0.99, 400, promoted=False),
+                    ],
+                )
+            # Pestaña SELL (Compra Maker): señuelo 82% en 1115.00 (> +1% arriba del #2 orgánico 1096.70)
+            return SimpleNamespace(
+                total=4,
+                data=[
+                    make_ad("S0", "SELL", 1115.00, 0.82, 41, promoted=False),
+                    make_ad("S1", "SELL", 1096.70, 0.98, 1971, promoted=False),
+                    make_ad("S2", "SELL", 1096.62, 0.97, 3500, promoted=False),
+                    make_ad("S3", "SELL", 1096.50, 0.96, 900, promoted=False),
+                ],
+            )
+
+    res = SpreadMonitor().fetch_filtered_orderbook(
+        amount_usdt=100.0,
+        amount_ves=100_000.0,
+        bank="Banesco",
+        rows=10,
+        client=MockClient(),
+    )
+    assert res["best_buy_price"] == 1100.10
+    assert res["best_sell_price"] == 1096.70
+    assert res["maker_spread_ves"] > 0
+
+
+
 
 
 

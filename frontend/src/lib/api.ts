@@ -123,6 +123,10 @@ export interface OrderbookAd {
   is_promoted?: boolean;
   positive_rate_pct?: number | null;
   pay_time_limit_min?: number | null;
+  avg_release_min?: number | null;
+  avg_pay_min?: number | null;
+  effective_time_min?: number | null;
+  active_seconds_ago?: number | null;
   is_tradable?: boolean;
   banks: string[];
 }
@@ -138,6 +142,7 @@ export interface PanelQueryRequestItem {
   amount_usdt?: number | null;
   merchant_only?: boolean;
   hide_promoted?: boolean;
+  max_time_min?: number | null;
   sort_by?: "PRICE" | "ORDERS" | "COMPLETION" | string;
   rows?: number;
 }
@@ -152,6 +157,8 @@ export interface PanelOrderbookResult {
   trans_amount_ves: number;
   merchant_only: boolean;
   hide_promoted: boolean;
+  max_time_min?: number | null;
+  min_available_time_min?: number | null;
   sort_by: string;
   total_ads: number;
   best_price: number;
@@ -708,11 +715,13 @@ export async function getFilteredOrderbook(params: {
 }
 
 export async function getBatchOrderbookPanels(
-  panels: PanelQueryRequestItem[]
+  panels: PanelQueryRequestItem[],
+  options?: { signal?: AbortSignal }
 ): Promise<BatchPanelsApiResponse> {
   return apiRequest<BatchPanelsApiResponse>("/api/spreads/panels", {
     method: "POST",
     body: JSON.stringify({ panels }),
+    signal: options?.signal,
   });
 }
 

@@ -89,6 +89,10 @@ class OrderbookAdItem(BaseModel):
     is_promoted: bool = False
     positive_rate_pct: float | None = None
     pay_time_limit_min: int | None = None
+    avg_release_min: float | None = None
+    avg_pay_min: float | None = None
+    effective_time_min: float | None = None
+    active_seconds_ago: int | None = None
     is_tradable: bool = True
     banks: list[str]
 
@@ -105,6 +109,7 @@ class PanelQueryItem(BaseModel):
     amount_usdt: float | None = Field(default=None, ge=0.0, le=100_000.0)
     merchant_only: bool = False
     hide_promoted: bool = False
+    max_time_min: int | None = Field(default=None, ge=1, le=180)
     sort_by: Literal["PRICE", "ORDERS", "COMPLETION"] = "PRICE"
     rows: int = Field(default=10, ge=1, le=20)
 
@@ -136,6 +141,8 @@ class PanelOrderbookResponse(BaseModel):
     trans_amount_ves: float
     merchant_only: bool
     hide_promoted: bool
+    max_time_min: int | None = None
+    min_available_time_min: float | None = None
     sort_by: str
     total_ads: int = 0
     best_price: float = 0.0

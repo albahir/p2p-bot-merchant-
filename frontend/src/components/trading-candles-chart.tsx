@@ -191,9 +191,28 @@ export function TradingCandlesChart({
       );
       primarySeries = p2pLine;
     } else {
+      const seriesColor =
+        side === "sell"
+          ? "#fb7185"
+          : side === "buy"
+          ? "#34d399"
+          : "#f59e0b";
+      const areaTopColor =
+        side === "sell"
+          ? "rgba(251, 113, 133, 0.28)"
+          : side === "buy"
+          ? "rgba(52, 211, 153, 0.28)"
+          : "rgba(245, 158, 11, 0.30)";
+      const areaBottomColor =
+        side === "sell"
+          ? "rgba(251, 113, 133, 0.02)"
+          : side === "buy"
+          ? "rgba(52, 211, 153, 0.02)"
+          : "rgba(245, 158, 11, 0.02)";
+
       if (chartMode === "line") {
         const line = mainChart.addLineSeries({
-          color: "#f59e0b",
+          color: seriesColor,
           lineWidth: 2,
           title: side === "brecha" ? "Brecha %" : "P2P",
         });
@@ -203,9 +222,9 @@ export function TradingCandlesChart({
         primarySeries = line;
       } else if (chartMode === "area") {
         const area = mainChart.addAreaSeries({
-          lineColor: "#f59e0b",
-          topColor: "rgba(245, 158, 11, 0.30)",
-          bottomColor: "rgba(245, 158, 11, 0.02)",
+          lineColor: seriesColor,
+          topColor: areaTopColor,
+          bottomColor: areaBottomColor,
           lineWidth: 2,
           title: side === "brecha" ? "Brecha %" : "P2P",
         });

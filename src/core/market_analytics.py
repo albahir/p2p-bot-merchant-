@@ -318,8 +318,10 @@ def compute_depth_summary(
 def compute_vwap_for_ticket(
     ads: Sequence[dict[str, Any]],
     ticket_ves: float,
+    *,
+    is_sell_tab: bool | None = None,
 ) -> dict[str, Any]:
-    """Recorre el libro real para calcular tasa promedio ponderada (VWAP) y deslizamiento en Bs."""
+    """Recorre el libro orgánico para calcular tasa promedio ponderada (VWAP) y deslizamiento en Bs."""
     if not ads or ticket_ves <= 0:
         best = float(ads[0].get("price") or 0.0) if ads else 0.0
         return {
@@ -332,13 +334,36 @@ def compute_vwap_for_ticket(
             "ads_needed": 0,
         }
 
-    best_price = float(ads[0].get("price") or 0.0)
+    if is_sell_tab is not None:
+        effective_ads = SpreadMonitor.select_organic_orderbook_ads(ads, is_sell_tab=is_sell_tab)
+    else:
+        non_promo = [dict(a) for a in ads if float(a.get("price") or 0.0) > 0 and not a.get("is_promoted")]
+        effective_ads = non_promo if non_promo else [dict(a) for a in ads if float(a.get("price") or 0.0) > 0]
+        if len(effective_ads) >= 3 and "finish_rate_pct" in effective_ads[0]:
+            p0 = float(effective_ads[0]["price"])
+            p1 = float(effective_ads[1]["price"])
+            finish0 = float(effective_ads[0].get("finish_rate_pct") or 0.0)
+            if finish0 < 85.0 and p1 > 0 and (abs(p0 - p1) / p1) > 0.004:
+                effective_ads = effective_ads[1:]
+
+    if not effective_ads:
+        return {
+            "fillable": False,
+            "vwap_price": 0.0,
+            "best_price": 0.0,
+            "slippage_pct": 0.0,
+            "top_price_covers_ticket": False,
+            "covered_ves": 0.0,
+            "ads_needed": 0,
+        }
+
+    best_price = float(effective_ads[0].get("price") or 0.0)
     remaining_ves = float(ticket_ves)
     total_ves_filled = 0.0
     total_usdt_filled = 0.0
     ads_needed = 0
 
-    for ad in ads:
+    for ad in effective_ads:
         price = float(ad.get("price") or 0.0)
         surplus_usdt = max(0.0, float(ad.get("surplus_usdt") or 0.0))
         if price <= 0 or surplus_usdt <= 0:
