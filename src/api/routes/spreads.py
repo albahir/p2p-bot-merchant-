@@ -1,10 +1,12 @@
 """Rutas de consulta de Spreads P2P, Matriz de Arbitraje Interbancario y tasas BCV."""
 
+import logging
 import time
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.api.deps import get_db
@@ -23,6 +25,8 @@ from src.api.schemas.spreads import (
 from src.core.spread_monitor import SpreadMonitor
 from src.reporting.bcv_history_service import VET_TIMEZONE, BCVHistoryService
 from src.reporting.bcv_service import BCVService
+
+logger = logging.getLogger("api_spreads")
 
 router = APIRouter(prefix="/api/spreads", tags=["Spreads & Arbitraje"])
 
@@ -47,12 +51,22 @@ def _resolve_bcv_with_db_history(db: Session | None) -> dict[str, object]:
 
     bcv_service = BCVService()
     if db is not None and isinstance(db, Session):
-        history_svc = BCVHistoryService(db_session=db, bcv_live_service=bcv_service)
-        resolved = history_svc.get_or_fetch_current_rates()
-        usd_check = float(str(resolved.get("usd") or 0.0))
-        if usd_check > 0:
-            _BCV_RATES_CACHE[cache_key] = (now_ts, resolved)
-        return resolved
+        try:
+            history_svc = BCVHistoryService(db_session=db, bcv_live_service=bcv_service)
+            resolved = history_svc.get_or_fetch_current_rates()
+            usd_check = float(str(resolved.get("usd") or 0.0))
+            if usd_check > 0:
+                _BCV_RATES_CACHE[cache_key] = (now_ts, resolved)
+            return resolved
+        except (SQLAlchemyError, OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Respaldo BCV en vivo por fallo transitorio de BD: %s", exc)
+            try:
+                db.rollback()
+            except SQLAlchemyError:
+                pass
+            cached_fallback = _BCV_RATES_CACHE.get(cache_key)
+            if cached_fallback:
+                return cached_fallback[1]
 
     full_rates = bcv_service.fetch_full_rates()
     usd_val = float(full_rates.get("usd") or bcv_service.get_official_rate() or 0.0)

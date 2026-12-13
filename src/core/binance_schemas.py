@@ -124,7 +124,7 @@ class BinanceOrderHistoryResponse(BaseModel):
 
 class BinanceAdvertiserInfo(BaseModel):
     """Métricas públicas de un comerciante en el order book."""
-    nickName: str
+    nickName: str = ""
     monthOrderCount: int = 0
     monthFinishRate: float = 0.0
     userType: str | None = None
@@ -134,6 +134,21 @@ class BinanceAdvertiserInfo(BaseModel):
     avgReleaseTimeOfLatest30day: float | None = None
     avgPayTimeOfLatest30day: float | None = None
     activeTimeInSecond: int | None = None
+
+    @field_validator("nickName", mode="before")
+    @classmethod
+    def _coerce_nick(cls, value: Any) -> str:
+        return "" if value is None else str(value)
+
+    @field_validator("monthOrderCount", mode="before")
+    @classmethod
+    def _coerce_orders(cls, value: Any) -> int:
+        return 0 if value is None else int(value)
+
+    @field_validator("monthFinishRate", mode="before")
+    @classmethod
+    def _coerce_finish_rate(cls, value: Any) -> float:
+        return 0.0 if value is None else float(value)
 
 
 class BinanceTradeMethod(BaseModel):
@@ -187,6 +202,11 @@ class BinanceSearchResponse(BaseModel):
     success: bool = True
     total: int = 0
     data: list[BinanceSearchOrderItem] = Field(default_factory=list)
+
+    @field_validator("total", mode="before")
+    @classmethod
+    def _coerce_total(cls, value: Any) -> int:
+        return 0 if value is None else int(value)
 
 
 class BinanceServerTime(BaseModel):

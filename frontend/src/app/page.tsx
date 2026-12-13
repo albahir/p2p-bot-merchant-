@@ -39,7 +39,6 @@ import {
 import { useWebSocket } from "@/lib/useWebSocket";
 
 type ValuationMode = "PARALELO" | "BCV";
-type SpreadViewMode = "AMBOS" | "BANCO" | "PRECIO";
 type ProfileFilterMode = "MY_BANKS" | "ALL_BANKS";
 
 interface ComputedRoute {
@@ -102,17 +101,6 @@ function resolveBestExitRoute(params: {
   return { bestTargetBank, bestTargetSellRate, bestNetVes };
 }
 
-const BANK_FILTERS = [
-  "Todos",
-  "Banesco",
-  "Mercantil",
-  "Venezuela",
-  "Provincial",
-  "BNC",
-  "Bancamiga",
-  "Pago Móvil",
-];
-
 const TICKET_PRESETS = [50, 100, 250, 500, 1000];
 
 export default function SpreadMatrixPage() {
@@ -120,10 +108,7 @@ export default function SpreadMatrixPage() {
   const [amountUsdt, setAmountUsdt] = useState<number>(100);
   const [debouncedUsdt, setDebouncedUsdt] = useState<number>(100);
   const [valuationMode, setValuationMode] = useState<ValuationMode>("PARALELO");
-  const [spreadViewMode, setSpreadViewMode] = useState<SpreadViewMode>("AMBOS");
-  const [selectedBankChip, setSelectedBankChip] = useState<string>("Todos");
   const [merchantOnly, setMerchantOnly] = useState<boolean>(false);
-  const [searchQuery, setSearchQuery] = useState<string>("");
 
   const initialMatrix =
     typeof window !== "undefined"
@@ -139,7 +124,6 @@ export default function SpreadMatrixPage() {
     useState<Record<string, number>>({});
   const [profileMode, setProfileMode] = useState<ProfileFilterMode>("ALL_BANKS");
   const [showBankProfilePanel, setShowBankProfilePanel] = useState<boolean>(false);
-  const [showMobileFilters, setShowMobileFilters] = useState<boolean>(false);
 
   const [matrix, setMatrix] = useState<ArbitrageMatrix | null>(initialMatrix);
   const [orderbookFlow, setOrderbookFlow] = useState<FilteredOrderbook | null>(null);
@@ -284,7 +268,7 @@ export default function SpreadMatrixPage() {
     try {
       const data = await getFilteredOrderbook({
         amount_usdt: debouncedUsdt,
-        bank: selectedBankChip,
+        bank: "Todos",
         merchant_only: merchantOnly,
         rows: 8,
       });
@@ -292,7 +276,7 @@ export default function SpreadMatrixPage() {
     } catch {
       // Silencioso en fallo parcial de barra de flujo
     }
-  }, [debouncedUsdt, merchantOnly, selectedBankChip]);
+  }, [debouncedUsdt, merchantOnly]);
 
   const fetchMarketData = useCallback(async () => {
     setBoardRefreshKey((k) => k + 1);
@@ -368,28 +352,11 @@ export default function SpreadMatrixPage() {
   }, [matrix, isMaker]);
 
   const isMyBanksActive = profileMode === "MY_BANKS" && userBanks.length > 0;
-  const activeFilterCount =
-    (selectedBankChip !== "Todos" ? 1 : 0) +
-    (merchantOnly ? 1 : 0) +
-    (searchQuery.trim() ? 1 : 0) +
-    (amountUsdt !== 100 ? 1 : 0);
 
   const filteredQuotes = useMemo<RateQuote[]>(() => {
-    const filtered = uniqueQuotes.filter((q) => {
-      const nameLower = q.bank_name.toLowerCase();
-      const matchesProfile =
-        !isMyBanksActive ||
-        selectedBankChip !== "Todos" ||
-        bankMatchesProfile(q.bank_name, userBanks);
-      const matchesChip =
-        selectedBankChip === "Todos" ||
-        nameLower.includes(selectedBankChip.toLowerCase()) ||
-        bankMatchesProfile(q.bank_name, [selectedBankChip]);
-      const matchesSearch =
-        !searchQuery.trim() ||
-        nameLower.includes(searchQuery.trim().toLowerCase());
-      return matchesProfile && matchesChip && matchesSearch;
-    });
+    const filtered = uniqueQuotes.filter(
+      (q) => !isMyBanksActive || bankMatchesProfile(q.bank_name, userBanks)
+    );
     return [...filtered].sort((a, b) => {
       const aPinned = pinnedBanks.includes(a.bank_name) ? 1 : 0;
       const bPinned = pinnedBanks.includes(b.bank_name) ? 1 : 0;
@@ -399,7 +366,7 @@ export default function SpreadMatrixPage() {
       if (aMine !== bMine) return bMine - aMine;
       return b.spread_pct - a.spread_pct;
     });
-  }, [uniqueQuotes, isMyBanksActive, userBanks, selectedBankChip, searchQuery, pinnedBanks]);
+  }, [uniqueQuotes, isMyBanksActive, userBanks, pinnedBanks]);
 
   const negativeSpreadQuotes = useMemo<RateQuote[]>(() => {
     return filteredQuotes.filter(
@@ -533,6 +500,22 @@ export default function SpreadMatrixPage() {
               USD BCV
             </button>
           </div>
+
+          <button
+            type="button"
+            aria-expanded={showBankProfilePanel}
+            onClick={() => setShowBankProfilePanel((prev) => !prev)}
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-mono inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              showBankProfilePanel
+                ? "bg-primary-container/20 border-primary-container text-primary font-bold"
+                : "bg-surface-container border-[#1e2430] text-slate-200 hover:border-primary-container/50"
+            }`}
+          >
+            <span className="material-symbols-outlined text-[15px] text-primary" aria-hidden="true">
+              account_balance
+            </span>
+            <span>Mis bancos ({userBanks.length})</span>
+          </button>
 
           <button
             type="button"
@@ -712,42 +695,98 @@ export default function SpreadMatrixPage() {
           </div>
         </section>
 
-        {/* Filtros compactos */}
-        <section className="p-3 sm:p-3.5 rounded-xl bg-surface-container-low border border-[#1e2430] space-y-2.5">
-          {/* Fila 1: Selector de Vista + Perfil + Botón Filtros móvil */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5 flex-wrap">
-              {(
-                [
-                  { id: "AMBOS", label: "Ambos", icon: "dashboard" },
-                  { id: "BANCO", label: "Por banco", icon: "account_balance" },
-                  { id: "PRECIO", label: "Por precio", icon: "candlestick_chart" },
-                ] as const
-              ).map((tab) => {
-                const active = spreadViewMode === tab.id;
+        {/* Panel Desplegable de Mis bancos (oculto hasta que se pulsa Mis bancos) */}
+        {showBankProfilePanel && (
+          <section className="p-3 sm:p-3.5 rounded-xl bg-surface-container-lowest border border-primary-container/35 space-y-2.5 animate-panel-enter">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-1.5 text-white font-semibold">
+                <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">
+                  account_balance
+                </span>
+                <span>Selecciona tus bancos:</span>
+              </div>
+              <div className="flex items-center gap-3">
+                <Link
+                  href="/accounting"
+                  className="text-[11px] font-mono text-primary hover:underline flex items-center gap-1"
+                >
+                  <span>Saldos en Contabilidad</span>
+                  <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                    north_east
+                  </span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => setShowBankProfilePanel(false)}
+                  className="text-[11px] font-mono text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Cerrar
+                </button>
+              </div>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {VENEZUELAN_BANK_CATALOG.map((bankOpt) => {
+                const active = userBanks.includes(bankOpt);
+                const bal = resolveUserBankBalance(bankOpt, userBankBalances);
                 return (
                   <button
-                    key={tab.id}
+                    key={bankOpt}
                     type="button"
-                    onClick={() => setSpreadViewMode(tab.id)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-medium flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    aria-pressed={active}
+                    onClick={() => handleToggleMyBank(bankOpt)}
+                    className={`px-2.5 py-1 rounded-lg text-xs font-mono transition-colors flex items-center gap-1.5 cursor-pointer ${
                       active
                         ? "bg-primary-container text-on-primary font-bold"
-                        : "bg-surface-container text-slate-300 hover:text-white border border-[#1e2430]"
+                        : "bg-surface-container text-slate-400 hover:text-white border border-[#1e2430]"
                     }`}
                   >
-                    <span className="material-symbols-outlined text-[15px]">{tab.icon}</span>
-                    <span>{tab.label}</span>
+                    <span>{active ? "★" : "+"}</span>
+                    <BankLogo bankName={bankOpt} size={15} />
+                    <span>{bankOpt}</span>
+                    {active && bal > 0 && (
+                      <span className="px-1.5 py-0.2 rounded bg-black/25 text-[10px] tabular-nums">
+                        Bs. {bal.toLocaleString("es-VE", { maximumFractionDigits: 0 })}
+                      </span>
+                    )}
                   </button>
                 );
               })}
             </div>
+          </section>
+        )}
 
+        {/* SECCIÓN 1: TABLERO MULTI-PANEL BINANCE P2P */}
+        <P2PWatchBoard
+          perspective={perspective === "MAKER" ? "MAKER" : "TAKER"}
+          isMaker={isMaker}
+          amountUsdt={amountUsdt}
+          selectedBankChip="Todos"
+          orderbookFlow={orderbookFlow}
+          externalRefreshKey={boardRefreshKey}
+          fallbackBuyBank={optimalRoute?.buyBank}
+          fallbackBuyRate={optimalRoute?.buyRate}
+          fallbackSellBank={optimalRoute?.sellBank}
+          fallbackSellRate={optimalRoute?.sellRate}
+        />
+
+        {/* SECCIÓN 2: SPREAD POR BANCO (MATRIZ INTERBANCARIA) */}
+        <section className="rounded-xl bg-surface-container-low border border-[#1e2430] overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#1e2430] flex items-center justify-between flex-wrap gap-2">
             <div className="flex items-center gap-2 flex-wrap">
-              {/* Toggle Perfil: Mis Bancos vs Todos */}
+              <span className="material-symbols-outlined text-[18px] text-primary">
+                table_rows
+              </span>
+              <h2 className="text-sm font-bold text-white">
+                Tasas por banco ({amountUsdt} USDT)
+              </h2>
+              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                {filteredQuotes.length} bancos
+              </span>
+            </div>
+            <div className="flex items-center gap-2 flex-wrap">
               <div
                 role="group"
-                aria-label="Perfil bancario"
+                aria-label="Perfil bancario en tasas por banco"
                 className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] flex items-center text-[11px] font-mono"
               >
                 <button
@@ -756,25 +795,23 @@ export default function SpreadMatrixPage() {
                   onClick={() => {
                     if (userBanks.length === 0) {
                       setShowBankProfilePanel(true);
-                      setShowMobileFilters(true);
                     } else {
                       setProfileMode("MY_BANKS");
-                      setSelectedBankChip("Todos");
                     }
                   }}
-                  className={`px-2.5 py-1 rounded-md flex items-center gap-1 transition-colors cursor-pointer ${
+                  className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
                     isMyBanksActive
                       ? "bg-primary-container text-on-primary font-bold"
                       : "text-slate-400 hover:text-white"
                   }`}
                 >
-                  <span>Mis bancos ({userBanks.length})</span>
+                  Mis bancos ({userBanks.length})
                 </button>
                 <button
                   type="button"
                   aria-pressed={!isMyBanksActive}
                   onClick={() => setProfileMode("ALL_BANKS")}
-                  className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                  className={`px-2 py-0.5 rounded-md transition-colors cursor-pointer ${
                     !isMyBanksActive
                       ? "bg-surface-container-high text-white font-bold"
                       : "text-slate-400 hover:text-white"
@@ -786,268 +823,52 @@ export default function SpreadMatrixPage() {
 
               <button
                 type="button"
-                aria-expanded={showMobileFilters}
-                onClick={() => setShowMobileFilters((prev) => !prev)}
-                className={`lg:hidden px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                  showMobileFilters || activeFilterCount > 0
-                    ? "bg-primary-container/15 border-primary-container/60 text-primary font-bold"
-                    : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
-                }`}
-              >
-                <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
-                  filter_list
-                </span>
-                <span>
-                  Filtros{activeFilterCount > 0 ? ` (${activeFilterCount})` : ""}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                aria-expanded={showBankProfilePanel}
-                onClick={() => setShowBankProfilePanel((prev) => !prev)}
-                className={`hidden lg:flex px-2.5 py-1 rounded-lg text-xs font-mono items-center gap-1.5 border transition-colors cursor-pointer ${
-                  showBankProfilePanel
-                    ? "bg-primary-container/20 border-primary-container text-primary font-bold"
-                    : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
-                }`}
-              >
-                <span className="material-symbols-outlined text-[15px] text-primary" aria-hidden="true">
-                  tune
-                </span>
-                <span>Mis bancos</span>
-              </button>
-
-              <button
-                type="button"
                 aria-pressed={merchantOnly}
                 onClick={() => setMerchantOnly((prev) => !prev)}
-                className={`hidden lg:flex px-2.5 py-1 rounded-lg text-xs font-mono items-center gap-1.5 border transition-colors cursor-pointer ${
+                className={`px-2 py-1 rounded-lg text-[11px] font-mono flex items-center gap-1 border transition-colors cursor-pointer ${
                   merchantOnly
                     ? "bg-amber-500/20 border-amber-400/50 text-amber-300 font-bold"
                     : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
                 }`}
                 title="Filtrar solo comerciantes verificados"
               >
-                <span className="material-symbols-outlined text-[15px] text-amber-400">
+                <span className="material-symbols-outlined text-[14px] text-amber-400" aria-hidden="true">
                   verified
                 </span>
                 <span>Verificados</span>
               </button>
-            </div>
-          </div>
 
-          <div
-            className={
-              showMobileFilters
-                ? "space-y-2.5 pt-2.5 border-t border-[#1e2430] animate-panel-enter"
-                : "hidden lg:block space-y-2.5 pt-2.5 border-t border-[#1e2430]"
-            }
-          >
-            {/* Botones de configuración rápida en móvil */}
-            <div className="flex lg:hidden items-center gap-2 flex-wrap">
-              <button
-                type="button"
-                aria-expanded={showBankProfilePanel}
-                onClick={() => setShowBankProfilePanel((prev) => !prev)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                  showBankProfilePanel
-                    ? "bg-primary-container/20 border-primary-container text-primary font-bold"
-                    : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
-                }`}
-              >
-                <span className="material-symbols-outlined text-[15px] text-primary" aria-hidden="true">
-                  tune
+              <div className="inline-flex items-center gap-1 bg-surface-container p-0.5 rounded-lg border border-[#1e2430]">
+                <span className="px-1.5 text-[10px] font-mono uppercase text-slate-400">
+                  USDT
                 </span>
-                <span>Elegir bancos</span>
-              </button>
-
-              <button
-                type="button"
-                aria-pressed={merchantOnly}
-                onClick={() => setMerchantOnly((prev) => !prev)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-mono flex items-center gap-1.5 border transition-colors cursor-pointer ${
-                  merchantOnly
-                    ? "bg-amber-500/20 border-amber-400/50 text-amber-300 font-bold"
-                    : "bg-surface-container border-[#1e2430] text-slate-300 hover:text-white"
-                }`}
-              >
-                <span className="material-symbols-outlined text-[15px] text-amber-400">
-                  verified
-                </span>
-                <span>Verificados</span>
-              </button>
-            </div>
-
-            {/* Panel Desplegable de Perfil Bancario del Usuario */}
-            {showBankProfilePanel && (
-              <div className="p-3 rounded-xl bg-surface-container-lowest border border-primary-container/35 space-y-2.5 animate-panel-enter">
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="flex items-center gap-1.5 text-white font-semibold">
-                    <span className="material-symbols-outlined text-[16px] text-primary" aria-hidden="true">
-                      account_balance
-                    </span>
-                    <span>Selecciona tus bancos:</span>
-                  </div>
-                  <Link
-                    href="/accounting"
-                    className="text-[11px] font-mono text-primary hover:underline flex items-center gap-1"
-                  >
-                    <span>Saldos en Contabilidad</span>
-                    <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
-                      north_east
-                    </span>
-                  </Link>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {VENEZUELAN_BANK_CATALOG.map((bankOpt) => {
-                    const active = userBanks.includes(bankOpt);
-                    const bal = resolveUserBankBalance(bankOpt, userBankBalances);
-                    return (
-                      <button
-                        key={bankOpt}
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => handleToggleMyBank(bankOpt)}
-                        className={`px-2.5 py-1 rounded-lg text-xs font-mono transition-colors flex items-center gap-1.5 cursor-pointer ${
-                          active
-                            ? "bg-primary-container text-on-primary font-bold"
-                            : "bg-surface-container text-slate-400 hover:text-white border border-[#1e2430]"
-                        }`}
-                      >
-                        <span>{active ? "★" : "+"}</span>
-                        <BankLogo bankName={bankOpt} size={15} />
-                        <span>{bankOpt}</span>
-                        {active && bal > 0 && (
-                          <span className="px-1.5 py-0.2 rounded bg-black/25 text-[10px] tabular-nums">
-                            Bs. {bal.toLocaleString("es-VE", { maximumFractionDigits: 0 })}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            {/* Chips de Bancos + Búsqueda + Monto Operativo en USDT */}
-            <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                {BANK_FILTERS.map((bank) => {
-                  const active = selectedBankChip === bank;
-                  return (
+                <BankAmountInput
+                  value={amountUsdt}
+                  onChange={setAmountUsdt}
+                  onCommit={(val) => setDebouncedUsdt(val > 0 ? val : 100)}
+                  ariaLabel="Monto Operativo en USDT"
+                  className="w-20 px-1.5 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-right text-[11px] font-mono font-bold text-primary tabular-nums"
+                />
+                <div className="hidden sm:flex items-center gap-0.5">
+                  {TICKET_PRESETS.map((preset) => (
                     <button
-                      key={bank}
+                      key={preset}
                       type="button"
-                      onClick={() => setSelectedBankChip(bank)}
-                      className={`px-2.5 py-1 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-1.5 cursor-pointer ${
-                        active
-                          ? "bg-primary-container text-on-primary font-semibold"
-                          : "bg-surface-container text-slate-400 hover:text-white border border-[#1e2430]"
+                      onClick={() => {
+                        setAmountUsdt(preset);
+                        setDebouncedUsdt(preset);
+                      }}
+                      className={`px-1.5 py-0.5 rounded text-[10.5px] font-mono text-center tabular-nums transition-colors cursor-pointer ${
+                        amountUsdt === preset
+                          ? "bg-primary-container text-on-primary font-bold"
+                          : "text-slate-400 hover:text-white"
                       }`}
                     >
-                      {bank !== "Todos" && <BankLogo bankName={bank} size={15} />}
-                      <span>{bank}</span>
+                      {preset}
                     </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <div className="relative w-full sm:w-44">
-                  <span className="material-symbols-outlined text-[16px] text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2">
-                    search
-                  </span>
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Buscar banco..."
-                    className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-xs text-white placeholder:text-slate-500"
-                  />
-                </div>
-
-                <div className="flex flex-col sm:flex-row sm:items-center gap-1.5 bg-surface-container p-1.5 sm:p-1 rounded-lg border border-[#1e2430]">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="px-1.5 text-[10px] font-mono uppercase text-slate-300 whitespace-nowrap">
-                      Monto USDT
-                    </span>
-                    <BankAmountInput
-                      value={amountUsdt}
-                      onChange={setAmountUsdt}
-                      onCommit={(val) => setDebouncedUsdt(val > 0 ? val : 100)}
-                      ariaLabel="Monto Operativo en USDT"
-                      className="w-24 px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-right text-[11px] font-mono font-bold text-primary tabular-nums"
-                    />
-                  </div>
-                  <div className="grid grid-cols-5 sm:flex items-center gap-1">
-                    {TICKET_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => {
-                          setAmountUsdt(preset);
-                          setDebouncedUsdt(preset);
-                        }}
-                        className={`px-2 py-0.5 rounded text-[11px] font-mono text-center tabular-nums transition-colors cursor-pointer ${
-                          amountUsdt === preset
-                            ? "bg-primary-container text-on-primary font-bold"
-                            : "text-slate-300 hover:text-white"
-                        }`}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
+                  ))}
                 </div>
               </div>
-            </div>
-          </div>
-        </section>
-
-        {/* SECCIÓN 1: TABLERO MULTI-PANEL BINANCE P2P (7 PANELES POR DEFECTO + FILTROS INDEPENDIENTES) */}
-        {(spreadViewMode === "AMBOS" || spreadViewMode === "PRECIO") && (
-          <P2PWatchBoard
-            perspective={perspective === "MAKER" ? "MAKER" : "TAKER"}
-            isMaker={isMaker}
-            amountUsdt={amountUsdt}
-            selectedBankChip={selectedBankChip}
-            orderbookFlow={orderbookFlow}
-            externalRefreshKey={boardRefreshKey}
-            fallbackBuyBank={optimalRoute?.buyBank}
-            fallbackBuyRate={optimalRoute?.buyRate}
-            fallbackSellBank={optimalRoute?.sellBank}
-            fallbackSellRate={optimalRoute?.sellRate}
-          />
-        )}
-
-        {/* SECCIÓN 2: SPREAD POR BANCO (MATRIZ INTERBANCARIA) */}
-        {(spreadViewMode === "AMBOS" || spreadViewMode === "BANCO") && (
-        <section className="rounded-xl bg-surface-container-low border border-[#1e2430] overflow-hidden">
-          <div className="px-4 py-3 border-b border-[#1e2430] flex items-center justify-between flex-wrap gap-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              <span className="material-symbols-outlined text-[18px] text-primary">
-                table_rows
-              </span>
-              <h2 className="text-sm font-bold text-white">
-                Tasas por banco ({amountUsdt} USDT)
-              </h2>
-            </div>
-            <div className="flex items-center gap-2">
-              {userBanks.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    setProfileMode((prev) => (prev === "MY_BANKS" ? "ALL_BANKS" : "MY_BANKS"))
-                  }
-                  className="text-[11px] font-mono text-primary hover:underline cursor-pointer"
-                >
-                  {isMyBanksActive ? "Ver todos" : "Solo mis bancos"}
-                </button>
-              )}
-              <span className="text-[11px] font-mono text-slate-400 tabular-nums">
-                {filteredQuotes.length} bancos
-              </span>
             </div>
           </div>
 
@@ -1424,7 +1245,6 @@ export default function SpreadMatrixPage() {
             </table>
           </div>
         </section>
-        )}
 
         {/* Mejores 3 Rutas (1 columna completa en móvil sin recorte, 3 en escritorio) */}
         <section className="space-y-3 defer-render">

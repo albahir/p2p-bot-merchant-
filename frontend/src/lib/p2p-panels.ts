@@ -2,6 +2,7 @@ export type P2PTradeSide = "BUY" | "SELL";
 export type P2PAssetSymbol = "USDT" | "USDC";
 export type P2PPanelSortBy = "PRICE" | "ORDERS" | "COMPLETION";
 export type P2POrderPerspective = "MAKER" | "TAKER";
+export type P2PBoardLayoutRows = 1 | 2;
 
 export interface P2PWatchPanelConfig {
   id: string;
@@ -21,26 +22,30 @@ export const DEFAULT_P2P_PANEL_COUNT = 7;
 export const MAX_P2P_PANELS = 16;
 export const P2P_PANELS_STORAGE_KEY = "p2p_watch_panels_v1";
 export const P2P_REFRESH_STORAGE_KEY = "p2p_panels_refresh_ms";
+export const P2P_LAYOUT_ROWS_STORAGE_KEY = "p2p_panels_layout_rows_v1";
+export const P2P_CLEAN_VIEW_STORAGE_KEY = "p2p_panels_clean_view_v1";
 export const DEFAULT_P2P_REFRESH_MS = 2000;
+
+export function sanitizeStoredLayoutRows(raw: string | null): P2PBoardLayoutRows {
+  return raw === "2" ? 2 : 1;
+}
+
+export function formatP2PRate(price: number): string {
+  if (!Number.isFinite(price) || price <= 0) return "0.00";
+  const scaled3 = Math.round((price + Number.EPSILON) * 1000) / 1000;
+  const thirdDecimalDigit = Math.round(scaled3 * 1000) % 10;
+  return thirdDecimalDigit !== 0 ? scaled3.toFixed(3) : scaled3.toFixed(2);
+}
 
 export const P2P_TIME_LIMIT_OPTIONS = [3, 5, 10, 15, 30, 45, 60] as const;
 
 export const P2P_REFRESH_RATE_OPTIONS: ReadonlyArray<{ ms: number; label: string }> = [
-  { ms: 1000, label: "1s" },
-  { ms: 2000, label: "2s" },
-  { ms: 3000, label: "3s" },
-  { ms: 5000, label: "5s" },
-  { ms: 10000, label: "10s" },
-  { ms: 20000, label: "20s" },
+  { ms: DEFAULT_P2P_REFRESH_MS, label: "2s" },
   { ms: 0, label: "Pausa" },
 ];
 
 export function sanitizeStoredRefreshRateMs(raw: string | null): number {
-  if (raw === null || raw === "") return DEFAULT_P2P_REFRESH_MS;
-  const num = Number(raw);
-  if (P2P_REFRESH_RATE_OPTIONS.some((opt) => opt.ms === num)) {
-    return num;
-  }
+  if (raw === "0") return 0;
   return DEFAULT_P2P_REFRESH_MS;
 }
 
@@ -419,25 +424,80 @@ export function buildCalculatorAdHref(params: {
 
   const query = new URLSearchParams();
   query.set("buyBank", buyBank);
-  query.set("buyRate", buyRate.toFixed(2));
+  query.set("buyRate", formatP2PRate(buyRate));
   query.set("sellBank", sellBank);
-  query.set("sellRate", sellRate.toFixed(2));
+  query.set("sellRate", formatP2PRate(sellRate));
   query.set("amount", String(params.amountUsdt > 0 ? params.amountUsdt : 100));
   query.set("role", params.role);
 
   return `/calculator?${query.toString()}`;
 }
 
-export function computeAutoPanelGridStyle(panelCount: number): {
+export function computeNextPollDelayMs(params: {
+  baseRefreshMs: number;
+  consecutiveFailures: number;
+  degradedRatio?: number;
+  randomUnit?: number;
+}): number {
+  const base = Math.max(0, Math.round(params.baseRefreshMs || 0));
+  if (base <= 0) return 0;
+
+  const u =
+    typeof params.randomUnit === "number" && Number.isFinite(params.randomUnit)
+      ? Math.min(1, Math.max(0, params.randomUnit))
+      : Math.random();
+
+  const degraded = (params.degradedRatio ?? 0) >= 0.5;
+  const failures = Math.max(0, Math.trunc(params.consecutiveFailures || 0));
+
+  if (failures > 0 || degraded) {
+    const exp = Math.max(1, Math.min(4, failures || 1));
+    const backoffBase = Math.min(12000, Math.round(base * Math.pow(2, exp)));
+    return backoffBase + Math.round(u * 500);
+  }
+
+  // Jitter suave (-10% a +20%) para desfasar navegadores en el tiempo
+  const minOffset = -Math.min(200, Math.round(base * 0.1));
+  const maxOffset = Math.min(400, Math.round(base * 0.2));
+  const jitter = Math.round(minOffset + u * (maxOffset - minOffset));
+  return Math.max(850, base + jitter);
+}
+
+export function buildWebSocketLiveUrl(apiBaseUrl?: string): string {
+  const raw =
+    (apiBaseUrl && apiBaseUrl.trim()) ||
+    (typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_URL
+      ? process.env.NEXT_PUBLIC_API_URL.trim()
+      : "") ||
+    (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8000");
+
+  const clean = raw.replace(/\/+$/, "");
+  if (clean.startsWith("https://")) {
+    return `wss://${clean.slice("https://".length)}/ws/live`;
+  }
+  if (clean.startsWith("http://")) {
+    return `ws://${clean.slice("http://".length)}/ws/live`;
+  }
+  return `${clean}/ws/live`;
+}
+
+export function computeAutoPanelGridStyle(
+  panelCount: number,
+  layoutRows: P2PBoardLayoutRows = 1
+): {
   gridTemplateColumns: string;
   minColumnPx: number;
+  columnsPerRow: number;
 } {
   const safeCount = Math.max(1, Math.min(MAX_P2P_PANELS, Math.trunc(panelCount || 1)));
-  // En modo normal con sidebar retraído (1920px) o expandido full-width, 240px mantiene 7 columnas cómodas y botones sin corte
+  const columnsPerRow =
+    layoutRows === 2 && safeCount > 1 ? Math.ceil(safeCount / 2) : safeCount;
+  // En modo normal o en 2 filas, escala el ancho mínimo automáticamente según columnas por fila
   const minColumnPx =
-    safeCount <= 2 ? 320 : safeCount <= 4 ? 276 : safeCount <= 7 ? 240 : 234;
+    columnsPerRow <= 2 ? 320 : columnsPerRow <= 4 ? 276 : columnsPerRow <= 7 ? 240 : 234;
   return {
-    gridTemplateColumns: `repeat(${safeCount}, minmax(${minColumnPx}px, 1fr))`,
+    gridTemplateColumns: `repeat(${columnsPerRow}, minmax(${minColumnPx}px, 1fr))`,
     minColumnPx,
+    columnsPerRow,
   };
 }

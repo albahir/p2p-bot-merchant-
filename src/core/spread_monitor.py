@@ -1,24 +1,150 @@
+import atexit
 import logging
+import threading
 import time
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, ClassVar
 
 import httpx
+from sqlalchemy.exc import SQLAlchemyError
+from tenacity import BaseRetrying, RetryError, stop_after_attempt
+
+from src.core.binance_client import (
+    BinanceAuthError,
+    BinanceP2PClient,
+    BinanceTransientError,
+    BinanceWeightExceededError,
+)
 
 logger = logging.getLogger("spread_monitor")
+
+ORGANIC_DECOY_GAP_TOLERANCE: float = 0.005
+
+
+def _round_ad_price_3(value: Any) -> float:
+    """Conserva hasta 3 decimales exactos (.005/.001) con redondeo HALF_UP sin truncamiento binario."""
+    try:
+        dec = Decimal(str(value or "0")).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        return float(dec)
+    except (InvalidOperation, ValueError, TypeError):
+        return 0.0
+
+_UPSTREAM_RECOVERABLE_ERRORS: tuple[type[BaseException], ...] = (
+    httpx.HTTPError,
+    RetryError,
+    BinanceWeightExceededError,
+    BinanceAuthError,
+    BinanceTransientError,
+    RuntimeError,
+    ValueError,
+    KeyError,
+    OSError,
+    TypeError,
+)
+_LIVE_QUOTE_FALLBACK_ERRORS: tuple[type[BaseException], ...] = (
+    *_UPSTREAM_RECOVERABLE_ERRORS,
+    ImportError,
+    SQLAlchemyError,
+)
+
+
+def _search_ads_fast(client: Any, **kwargs: Any) -> Any:
+    """Usa 1 intento rápido en consultas públicas de monitoreo en vivo para evitar cuelgues de 36s."""
+    search_fn = client.search_p2p_ads
+    if kwargs.get("use_public_bapi") and isinstance(getattr(search_fn, "retry", None), BaseRetrying):
+        retry_with = getattr(search_fn, "retry_with", None)
+        if callable(retry_with):
+            return retry_with(stop=stop_after_attempt(1))(client, **kwargs)
+    return search_fn(**kwargs)
 
 _ORDERBOOK_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _PANEL_ADS_CACHE: dict[tuple[Any, ...], tuple[float, tuple[int, list[dict[str, Any]], str]]] = {}
 _VOLUME_QUOTES_CACHE: dict[tuple[Any, ...], tuple[float, list["BankRateQuote"]]] = {}
 _REF_RATE_CACHE: dict[str, tuple[float, float]] = {}
 CACHE_TTL_SECONDS: float = 12.0
-PANEL_CACHE_TTL_SECONDS: float = 0.85
+PANEL_CACHE_TTL_SECONDS: float = 1.8
+MAX_PANEL_CACHE_ENTRIES: int = 256
+BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 12.0
 REF_RATE_TTL_SECONDS: float = 30.0
 ALLOWED_P2P_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", "BNB", "ETH"})
 ALLOWED_P2P_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
+
+
+class _InFlightPanelCall:
+    """Coordina solicitudes concurrentes idénticas (Singleflight) para evitar ráfagas repetidas."""
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: tuple[int, list[dict[str, Any]], str] | None = None
+
+
+_PANEL_CACHE_LOCK = threading.Lock()
+_PANEL_INFLIGHT: dict[tuple[Any, ...], _InFlightPanelCall] = {}
+_SHARED_CLIENT_LOCK = threading.Lock()
+_SHARED_PUBLIC_CLIENT: BinanceP2PClient | None = None
+_BAPI_CIRCUIT_BREAKER_UNTIL: float = 0.0
+
+
+def _get_shared_public_binance_client() -> BinanceP2PClient:
+    """Retorna la instancia persistente Keep-Alive para consultas públicas BAPI."""
+    global _SHARED_PUBLIC_CLIENT
+    with _SHARED_CLIENT_LOCK:
+        if _SHARED_PUBLIC_CLIENT is None:
+            _SHARED_PUBLIC_CLIENT = BinanceP2PClient()
+        return _SHARED_PUBLIC_CLIENT
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    if isinstance(exc, BinanceWeightExceededError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code in (418, 429)
+    return False
+
+
+def _is_bapi_breaker_open() -> bool:
+    with _PANEL_CACHE_LOCK:
+        return time.monotonic() < _BAPI_CIRCUIT_BREAKER_UNTIL
+
+
+def _trip_bapi_breaker(reason: BaseException) -> None:
+    global _BAPI_CIRCUIT_BREAKER_UNTIL
+    now_ts = time.monotonic()
+    with _PANEL_CACHE_LOCK:
+        was_open = now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL
+        _BAPI_CIRCUIT_BREAKER_UNTIL = max(
+            _BAPI_CIRCUIT_BREAKER_UNTIL,
+            now_ts + BAPI_RATE_LIMIT_COOLDOWN_SECONDS,
+        )
+    if not was_open:
+        logger.warning(
+            "Circuit Breaker BAPI abierto por %.1fs tras límite de Binance (%s).",
+            BAPI_RATE_LIMIT_COOLDOWN_SECONDS,
+            reason,
+        )
+
+
+def reset_panel_runtime_state() -> None:
+    """Limpia cachés de paneles, estado del breaker y cierra el cliente compartido."""
+    global _BAPI_CIRCUIT_BREAKER_UNTIL, _SHARED_PUBLIC_CLIENT
+    with _PANEL_CACHE_LOCK:
+        _PANEL_ADS_CACHE.clear()
+        _ORDERBOOK_CACHE.clear()
+        _BAPI_CIRCUIT_BREAKER_UNTIL = 0.0
+        for pending in list(_PANEL_INFLIGHT.values()):
+            pending.event.set()
+        _PANEL_INFLIGHT.clear()
+    with _SHARED_CLIENT_LOCK:
+        if _SHARED_PUBLIC_CLIENT is not None:
+            _SHARED_PUBLIC_CLIENT.close()
+            _SHARED_PUBLIC_CLIENT = None
+
+
+atexit.register(reset_panel_runtime_state)
 
 
 @dataclass
@@ -586,7 +712,7 @@ class SpreadMonitor:
                     quotes.append(quote_obj)
 
             return quotes
-        except (httpx.RequestError, ValueError, KeyError, OSError, RuntimeError) as e:
+        except (httpx.HTTPError, ValueError, KeyError, OSError, RuntimeError) as e:
             logger.debug(f"No se pudo consultar PitbullChain API ({e})")
             return []
 
@@ -600,7 +726,7 @@ class SpreadMonitor:
                     data = resp.json()
                     val = data.get("usd")
                     return float(val) if val is not None else None
-        except (httpx.RequestError, ValueError, KeyError, OSError, RuntimeError) as e:
+        except (httpx.HTTPError, ValueError, KeyError, OSError, RuntimeError) as e:
             logger.debug(f"Error consultando Yadio API: {e}")
         return None
 
@@ -622,7 +748,7 @@ class SpreadMonitor:
                     bid = float(data.get("bid", 0.0) or 0.0)
                     if ask > 0 and bid > 0:
                         return {"ask": ask, "bid": bid}
-        except (httpx.RequestError, ValueError, KeyError, OSError, RuntimeError) as e:
+        except (httpx.HTTPError, ValueError, KeyError, OSError, RuntimeError) as e:
             logger.debug(f"Error consultando CriptoYa API: {e}")
         return None
 
@@ -777,7 +903,7 @@ class SpreadMonitor:
                     return quotes
                 logger.warning("No se encontraron órdenes P2P para los bancos especificados.")
                 return []
-            except (httpx.RequestError, RuntimeError, ValueError, KeyError, OSError, TypeError) as e:
+            except _UPSTREAM_RECOVERABLE_ERRORS as e:
                 logger.warning(f"Fallo consultando cliente Binance P2P ({e}).")
                 return []
 
@@ -806,11 +932,9 @@ class SpreadMonitor:
 
         # Si el usuario filtró por monto específico (trans_amount_ves) o solo verificados,
         # consultar el libro real de Binance P2P con ese filtro exacto para ajustar las puntas de cada banco
-        if has_volume_filter:
+        if has_volume_filter and not _is_bapi_breaker_open():
             try:
-                from src.core.binance_client import BinanceP2PClient
-
-                bapi_client = BinanceP2PClient()
+                bapi_client = _get_shared_public_binance_client()
                 live_filtered = self.fetch_live_quotes(
                     client=bapi_client,
                     asset=asset,
@@ -834,7 +958,9 @@ class SpreadMonitor:
                 elif live_filtered:
                     _VOLUME_QUOTES_CACHE[cache_key] = (now_ts, [replace(q) for q in live_filtered])
                     return live_filtered
-            except (ImportError, ValueError, KeyError, OSError, RuntimeError) as e:
+            except _LIVE_QUOTE_FALLBACK_ERRORS as e:
+                if _is_rate_limit_error(e):
+                    _trip_bapi_breaker(e)
                 logger.debug(f"Enriquecimiento BAPI por volumen omitido: {e}")
 
         if pitbull_quotes:
@@ -842,11 +968,10 @@ class SpreadMonitor:
             return pitbull_quotes
 
         # Nivel 2: Binance P2P BAPI / SAPI con credenciales si están disponibles
+        b_client: BinanceP2PClient | None = None
+        owns_auth_client = False
         try:
-            from sqlalchemy.exc import SQLAlchemyError
-
             from config.settings import Settings
-            from src.core.binance_client import BinanceP2PClient
             from src.security.api_key_manager import ApiKeyManager
 
             settings = Settings()
@@ -860,21 +985,32 @@ class SpreadMonitor:
                 api_key = ""
                 private_key = ""
 
-            b_client = BinanceP2PClient(api_key=api_key, private_key_pem=private_key)
-            binance_quotes = self.fetch_live_quotes(
-                client=b_client,
-                asset=asset,
-                fiat=fiat,
-                banks=banks,
-                use_public_bapi=True,
-                trans_amount_ves=trans_amount_ves,
-                merchant_only=merchant_only,
-            )
-            if binance_quotes:
-                _VOLUME_QUOTES_CACHE[cache_key] = (now_ts, [replace(q) for q in binance_quotes])
-                return binance_quotes
-        except (ImportError, ValueError, KeyError, OSError, RuntimeError) as e:
+            if api_key or private_key:
+                b_client = BinanceP2PClient(api_key=api_key, private_key_pem=private_key)
+                owns_auth_client = True
+            elif not _is_bapi_breaker_open():
+                b_client = _get_shared_public_binance_client()
+
+            if b_client is not None:
+                binance_quotes = self.fetch_live_quotes(
+                    client=b_client,
+                    asset=asset,
+                    fiat=fiat,
+                    banks=banks,
+                    use_public_bapi=True,
+                    trans_amount_ves=trans_amount_ves,
+                    merchant_only=merchant_only,
+                )
+                if binance_quotes:
+                    _VOLUME_QUOTES_CACHE[cache_key] = (now_ts, [replace(q) for q in binance_quotes])
+                    return binance_quotes
+        except _LIVE_QUOTE_FALLBACK_ERRORS as e:
+            if _is_rate_limit_error(e):
+                _trip_bapi_breaker(e)
             logger.debug(f"Fallo Nivel 2 Binance Client: {e}")
+        finally:
+            if owns_auth_client and b_client is not None:
+                b_client.close()
 
         # Fail-closed: Si no se obtuvieron cotizaciones de los libros reales P2P, no fabricar datos sintéticos
         logger.warning("FAIL-CLOSED: No se obtuvieron cotizaciones P2P reales ni de PitbullChain ni de Binance API.")
@@ -900,7 +1036,7 @@ class SpreadMonitor:
             finish0 = float(candidates[0].get("finish_rate_pct") or 0.0)
             if finish0 < 85.0 and p1 > 0:
                 gap_ratio = ((p0 - p1) / p1) if is_sell_tab else ((p1 - p0) / p1)
-                if gap_ratio > 0.004:
+                if gap_ratio > ORGANIC_DECOY_GAP_TOLERANCE:
                     candidates = candidates[1:]
         return candidates
 
@@ -969,11 +1105,8 @@ class SpreadMonitor:
                 _ORDERBOOK_CACHE[fast_cache_key] = cached
                 return cached[1]
 
-        from src.core.binance_client import BinanceP2PClient
-
-        active_client = client
-        if active_client is None:
-            active_client = BinanceP2PClient()
+        owns_client = client is None
+        active_client: Any = _get_shared_public_binance_client() if owns_client else client
 
         buy_ads: list[dict[str, Any]] = []
         sell_ads: list[dict[str, Any]] = []
@@ -984,10 +1117,15 @@ class SpreadMonitor:
         trans_arg: float | None = trans_amount_ves if trans_amount_ves > 0 else None
 
         try:
-            if isinstance(active_client, BinanceP2PClient):
+            if owns_client and _is_bapi_breaker_open():
+                source_label = "error_fallback"
+                buy_resp: Any = None
+                sell_resp: Any = None
+            elif isinstance(active_client, BinanceP2PClient):
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     fut_buy = pool.submit(
-                        active_client.search_p2p_ads,
+                        _search_ads_fast,
+                        active_client,
                         asset="USDT",
                         fiat="VES",
                         trade_type="BUY",
@@ -998,7 +1136,8 @@ class SpreadMonitor:
                         use_public_bapi=True,
                     )
                     fut_sell = pool.submit(
-                        active_client.search_p2p_ads,
+                        _search_ads_fast,
+                        active_client,
                         asset="USDT",
                         fiat="VES",
                         trade_type="SELL",
@@ -1032,29 +1171,32 @@ class SpreadMonitor:
                     use_public_bapi=True,
                 )
 
-            raw_buy_total = int(getattr(buy_resp, "total", 0) or 0)
-            raw_sell_total = int(getattr(sell_resp, "total", 0) or 0)
+            if buy_resp is not None and sell_resp is not None:
+                raw_buy_total = int(getattr(buy_resp, "total", 0) or 0)
+                raw_sell_total = int(getattr(sell_resp, "total", 0) or 0)
 
-            for item in buy_resp.data:
-                serialized_buy = self._serialize_orderbook_ad(
-                    item=item,
-                    trade_type="BUY",
-                    asset="USDT",
-                    fiat="VES",
-                )
-                if serialized_buy is not None:
-                    buy_ads.append(serialized_buy)
+                for item in buy_resp.data:
+                    serialized_buy = self._serialize_orderbook_ad(
+                        item=item,
+                        trade_type="BUY",
+                        asset="USDT",
+                        fiat="VES",
+                    )
+                    if serialized_buy is not None:
+                        buy_ads.append(serialized_buy)
 
-            for item in sell_resp.data:
-                serialized_sell = self._serialize_orderbook_ad(
-                    item=item,
-                    trade_type="SELL",
-                    asset="USDT",
-                    fiat="VES",
-                )
-                if serialized_sell is not None:
-                    sell_ads.append(serialized_sell)
-        except (httpx.RequestError, RuntimeError, ValueError, KeyError, OSError, TypeError) as e:
+                for item in sell_resp.data:
+                    serialized_sell = self._serialize_orderbook_ad(
+                        item=item,
+                        trade_type="SELL",
+                        asset="USDT",
+                        fiat="VES",
+                    )
+                    if serialized_sell is not None:
+                        sell_ads.append(serialized_sell)
+        except _UPSTREAM_RECOVERABLE_ERRORS as e:
+            if owns_client and _is_rate_limit_error(e):
+                _trip_bapi_breaker(e)
             logger.warning(f"Fallo consultando orderbook filtrado Binance P2P ({e})")
             source_label = "error_fallback"
 
@@ -1269,12 +1411,27 @@ class SpreadMonitor:
         raw_tradable = getattr(item.adv, "isTradable", None)
         is_tradable = True if raw_tradable is None else bool(raw_tradable)
 
+        raw_grade = getattr(item.advertiser, "userGrade", None)
+        try:
+            parsed_grade = int(raw_grade) if raw_grade is not None else None
+        except (TypeError, ValueError):
+            parsed_grade = None
+        user_grade = parsed_grade if parsed_grade is not None and parsed_grade > 0 else None
+        if user_grade is not None and user_grade >= 3:
+            merchant_tier = "GOLD"
+        elif user_grade == 2:
+            merchant_tier = "SILVER"
+        elif user_grade == 1:
+            merchant_tier = "BRONZE"
+        else:
+            merchant_tier = "NONE"
+
         return {
             "adv_no": str(item.adv.advNo),
             "trade_type": trade_type,
             "asset": asset,
             "fiat": fiat,
-            "price": round(price_f, 2),
+            "price": _round_ad_price_3(item.adv.price or price_f),
             "surplus_usdt": round(surplus, 2),
             "min_ves": round(min_ves, 2),
             "max_ves": round(max_ves, 2),
@@ -1285,6 +1442,8 @@ class SpreadMonitor:
             "finish_rate_pct": round(float(item.advertiser.monthFinishRate or 0.0) * 100, 1),
             "is_merchant": is_verified_merchant,
             "is_pro_merchant": is_pro_merchant,
+            "user_grade": user_grade,
+            "merchant_tier": merchant_tier,
             "is_promoted": is_promoted,
             "positive_rate_pct": pos_pct,
             "pay_time_limit_min": pay_limit_min,
@@ -1328,8 +1487,7 @@ class SpreadMonitor:
         client: Any | None = None,
         use_cache: bool = False,
     ) -> tuple[int, list[dict[str, Any]], str]:
-        """Ejecuta (o recupera de caché TTL ultra corta <=1s) una consulta de un solo lado en Binance P2P."""
-        now_ts = time.monotonic()
+        """Ejecuta (con caché TTL <= 2s, Singleflight y Circuit Breaker) una consulta P2P pública."""
         cache_key = (
             asset,
             fiat,
@@ -1340,22 +1498,38 @@ class SpreadMonitor:
             rows,
         )
         should_cache = use_cache or client is None
+        own_inflight: _InFlightPanelCall | None = None
+
         if should_cache:
-            cached = _PANEL_ADS_CACHE.get(cache_key)
-            if cached and (now_ts - cached[0]) < PANEL_CACHE_TTL_SECONDS:
-                return cached[1]
+            while True:
+                wait_call: _InFlightPanelCall | None = None
+                with _PANEL_CACHE_LOCK:
+                    now_ts = time.monotonic()
+                    cached = _PANEL_ADS_CACHE.get(cache_key)
+                    if cached and (now_ts - cached[0]) < PANEL_CACHE_TTL_SECONDS:
+                        return cached[1]
+                    if now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL:
+                        return (0, [], "error_fallback")
+                    existing_inflight = _PANEL_INFLIGHT.get(cache_key)
+                    if existing_inflight is not None:
+                        wait_call = existing_inflight
+                    else:
+                        own_inflight = _InFlightPanelCall()
+                        _PANEL_INFLIGHT[cache_key] = own_inflight
+                        break
+                wait_call.event.wait(timeout=15.0)
+                if wait_call.result is not None:
+                    return wait_call.result
 
-        from src.core.binance_client import BinanceP2PClient
-
-        owns_client = client is None
-        active_client: Any = BinanceP2PClient() if client is None else client
+        active_client: Any = _get_shared_public_binance_client() if client is None else client
         ads: list[dict[str, Any]] = []
         raw_total = 0
         source_label = "binance_bapi"
         trans_arg: float | None = trans_amount_ves if trans_amount_ves > 0 else None
 
         try:
-            resp = active_client.search_p2p_ads(
+            resp = _search_ads_fast(
+                active_client,
                 asset=asset,
                 fiat=fiat,
                 trade_type=trade_type,
@@ -1375,16 +1549,33 @@ class SpreadMonitor:
                 )
                 if serialized is not None:
                     ads.append(serialized)
-        except (httpx.RequestError, RuntimeError, ValueError, KeyError, OSError, TypeError) as e:
+        except _UPSTREAM_RECOVERABLE_ERRORS as e:
+            if should_cache and _is_rate_limit_error(e):
+                _trip_bapi_breaker(e)
             logger.warning(f"Fallo consultando panel P2P ({asset}/{fiat} {trade_type}): {e}")
             source_label = "error_fallback"
         finally:
-            if owns_client and isinstance(active_client, BinanceP2PClient):
-                active_client.close()
+            payload = (raw_total, ads, source_label)
+            if should_cache:
+                with _PANEL_CACHE_LOCK:
+                    finish_ts = time.monotonic()
+                    if ads:
+                        expired_keys = [
+                            k
+                            for k, (ts_val, _val) in _PANEL_ADS_CACHE.items()
+                            if (finish_ts - ts_val) >= PANEL_CACHE_TTL_SECONDS
+                        ]
+                        for k in expired_keys:
+                            _PANEL_ADS_CACHE.pop(k, None)
+                        while len(_PANEL_ADS_CACHE) >= MAX_PANEL_CACHE_ENTRIES:
+                            oldest_key = next(iter(_PANEL_ADS_CACHE))
+                            _PANEL_ADS_CACHE.pop(oldest_key, None)
+                        _PANEL_ADS_CACHE[cache_key] = (finish_ts, payload)
+                    if own_inflight is not None:
+                        own_inflight.result = payload
+                        _PANEL_INFLIGHT.pop(cache_key, None)
+                        own_inflight.event.set()
 
-        payload = (raw_total, ads, source_label)
-        if should_cache and ads:
-            _PANEL_ADS_CACHE[cache_key] = (now_ts, payload)
         return payload
 
     def _build_panel_response(
@@ -1456,7 +1647,7 @@ class SpreadMonitor:
 
         total_liq = round(sum(float(a.get("surplus_usdt") or 0.0) for a in working), 2)
         weighted_sum = sum(float(a["price"]) * float(a.get("surplus_usdt") or 0.0) for a in working)
-        vwap_price = round(weighted_sum / total_liq, 2) if total_liq > 0 else round(best_price, 2)
+        vwap_price = _round_ad_price_3(weighted_sum / total_liq) if total_liq > 0 else _round_ad_price_3(best_price)
         verified_count = sum(1 for a in working if a.get("is_merchant"))
         unverified_count = len(working) - verified_count
 
@@ -1474,7 +1665,7 @@ class SpreadMonitor:
             "min_available_time_min": min_available_time,
             "sort_by": norm_sort,
             "total_ads": max(raw_total, len(working)),
-            "best_price": round(best_price, 2),
+            "best_price": _round_ad_price_3(best_price),
             "vwap_price": vwap_price,
             "visible_liquidity_crypto": total_liq,
             "verified_count": verified_count,
@@ -1568,8 +1759,6 @@ class SpreadMonitor:
         if not panels:
             return []
 
-        from src.core.binance_client import BinanceP2PClient
-
         prepared: list[dict[str, Any]] = []
         unique_keys: dict[tuple[Any, ...], dict[str, Any]] = {}
 
@@ -1640,32 +1829,14 @@ class SpreadMonitor:
             )
 
         owns_client = client is None
-        shared_client = BinanceP2PClient() if owns_client else client
+        shared_client = _get_shared_public_binance_client() if owns_client else client
         upstream_results: dict[tuple[Any, ...], tuple[int, list[dict[str, Any]], str]] = {}
 
-        try:
-            if owns_client and len(unique_keys) > 1:
-                with ThreadPoolExecutor(max_workers=min(8, len(unique_keys))) as pool:
-                    fut_map = {
-                        u_key: pool.submit(
-                            self._fetch_raw_panel_upstream,
-                            asset=u_params["asset"],
-                            fiat=u_params["fiat"],
-                            trade_type=u_params["trade_type"],
-                            pay_types=u_params["pay_types"],
-                            trans_amount_ves=u_params["trans_amount_ves"],
-                            merchant_only=u_params["merchant_only"],
-                            rows=u_params["rows"],
-                            client=shared_client,
-                            use_cache=True,
-                        )
-                        for u_key, u_params in unique_keys.items()
-                    }
-                    for u_key, fut in fut_map.items():
-                        upstream_results[u_key] = fut.result()
-            else:
-                for u_key, u_params in unique_keys.items():
-                    upstream_results[u_key] = self._fetch_raw_panel_upstream(
+        if owns_client and len(unique_keys) > 1:
+            with ThreadPoolExecutor(max_workers=min(4, len(unique_keys))) as pool:
+                fut_map = {
+                    u_key: pool.submit(
+                        self._fetch_raw_panel_upstream,
                         asset=u_params["asset"],
                         fiat=u_params["fiat"],
                         trade_type=u_params["trade_type"],
@@ -1674,11 +1845,25 @@ class SpreadMonitor:
                         merchant_only=u_params["merchant_only"],
                         rows=u_params["rows"],
                         client=shared_client,
-                        use_cache=owns_client,
+                        use_cache=True,
                     )
-        finally:
-            if owns_client and isinstance(shared_client, BinanceP2PClient):
-                shared_client.close()
+                    for u_key, u_params in unique_keys.items()
+                }
+                for u_key, fut in fut_map.items():
+                    upstream_results[u_key] = fut.result()
+        else:
+            for u_key, u_params in unique_keys.items():
+                upstream_results[u_key] = self._fetch_raw_panel_upstream(
+                    asset=u_params["asset"],
+                    fiat=u_params["fiat"],
+                    trade_type=u_params["trade_type"],
+                    pay_types=u_params["pay_types"],
+                    trans_amount_ves=u_params["trans_amount_ves"],
+                    merchant_only=u_params["merchant_only"],
+                    rows=u_params["rows"],
+                    client=shared_client,
+                    use_cache=owns_client,
+                )
 
         output: list[dict[str, Any]] = []
         for item in prepared:
