@@ -120,6 +120,8 @@ export interface OrderbookAd {
   finish_rate_pct: number;
   is_merchant: boolean;
   is_pro_merchant?: boolean;
+  user_grade?: number | null;
+  merchant_tier?: "BRONZE" | "SILVER" | "GOLD" | "NONE" | string;
   is_promoted?: boolean;
   positive_rate_pct?: number | null;
   pay_time_limit_min?: number | null;

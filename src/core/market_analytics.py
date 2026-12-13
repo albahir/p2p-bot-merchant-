@@ -343,7 +343,7 @@ def compute_vwap_for_ticket(
             p0 = float(effective_ads[0]["price"])
             p1 = float(effective_ads[1]["price"])
             finish0 = float(effective_ads[0].get("finish_rate_pct") or 0.0)
-            if finish0 < 85.0 and p1 > 0 and (abs(p0 - p1) / p1) > 0.004:
+            if finish0 < 85.0 and p1 > 0 and (abs(p0 - p1) / p1) > 0.005:
                 effective_ads = effective_ads[1:]
 
     if not effective_ads:

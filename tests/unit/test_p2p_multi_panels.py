@@ -260,10 +260,10 @@ def test_single_panel_hide_promoted_and_sorting_modes() -> None:
 
 
 def test_single_panel_time_filter_and_fast_panel_cache_ttl() -> None:
-    """max_time_min debe filtrar por 15 min o 3 min (avg_pay/release o pay_time_limit) y caché <= 1.0s."""
+    """max_time_min debe filtrar por 15 min o 3 min (avg_pay/release o pay_time_limit) y caché <= 2.0s (Fase 1)."""
     from src.core import spread_monitor as sm_mod
 
-    assert sm_mod.PANEL_CACHE_TTL_SECONDS <= 1.0
+    assert 1.0 <= sm_mod.PANEL_CACHE_TTL_SECONDS <= 2.0
 
     client = StubMultiPanelBinanceClient()
     monitor = SpreadMonitor()
@@ -368,3 +368,244 @@ def test_api_batch_panels_route_and_schema_validation(monkeypatch: pytest.Monkey
     assert resp.panels[0].panel_id == "tab-1"
     assert resp.panels[0].max_time_min == 15
     assert len(resp.panels[0].ads) == 3
+
+
+def test_spreads_endpoints_handle_binance_http_rate_limit_and_db_errors_without_500(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ante 429/403/503/-1021 de Binance o fallo transitorio de BD en BCV, la Matriz no debe devolver HTTP 500."""
+    import httpx
+    from fastapi.testclient import TestClient
+    from sqlalchemy.exc import OperationalError
+
+    from src.api.main import create_app
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import (
+        BinanceAuthError,
+        BinanceP2PClient,
+        BinanceTransientError,
+        BinanceWeightExceededError,
+    )
+    from src.core.spread_monitor import BankRateQuote
+
+    sm_mod.reset_panel_runtime_state()
+
+    app = create_app(skip_lifespan=True)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    req = httpx.Request("POST", "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search")
+    res_503 = httpx.Response(503, request=req)
+    http_503 = httpx.HTTPStatusError("Upstream 503", request=req, response=res_503)
+
+    for exc in (
+        http_503,
+        BinanceWeightExceededError("Rate limit 429"),
+        BinanceAuthError("WAF 403"),
+        BinanceTransientError("-1021 drift"),
+    ):
+        sm_mod.reset_panel_runtime_state()
+        monkeypatch.setattr(
+            BinanceP2PClient,
+            "search_p2p_ads",
+            lambda *a, _exc=exc, **kw: (_ for _ in ()).throw(_exc),
+        )
+        r_panels = client.post(
+            "/api/spreads/panels",
+            json={
+                "panels": [
+                    {
+                        "panel_id": "p1",
+                        "asset": "USDT",
+                        "fiat": "VES",
+                        "trade_type": "SELL",
+                        "bank": "Banesco",
+                    }
+                ]
+            },
+        )
+        assert r_panels.status_code == 200, f"HTTP 500 inesperado en /panels para {type(exc).__name__}: {r_panels.text}"
+        body_panels = r_panels.json()
+        assert body_panels["panels"][0]["source"] == "error_fallback"
+        assert body_panels["panels"][0]["ads"] == []
+
+        r_book = client.get("/api/spreads/orderbook?amount_usdt=100&bank=Todos")
+        assert r_book.status_code == 200, f"HTTP 500 inesperado en /orderbook para {type(exc).__name__}: {r_book.text}"
+        body_book = r_book.json()
+        assert body_book["source"] == "error_fallback"
+        assert body_book["buy_ads"] == []
+        assert body_book["sell_ads"] == []
+
+    # Resiliencia ante fallo de BD al resolver BCV en /api/spreads/matrix
+    monkeypatch.setattr(
+        SpreadMonitor,
+        "fetch_live_quotes",
+        lambda *a, **kw: [BankRateQuote("Banesco", buy_rate=1095.0, sell_rate=1102.0, total_ads=10)],
+    )
+    monkeypatch.setattr(
+        "src.reporting.bcv_history_service.BCVHistoryService.get_or_fetch_current_rates",
+        lambda *a, **kw: (_ for _ in ()).throw(OperationalError("SELECT 1", {}, Exception("Neon timeout"))),
+    )
+    monkeypatch.setattr(
+        "src.reporting.bcv_service.BCVService.fetch_full_rates",
+        lambda self: {"usd": 939.32, "eur": 1016.66, "fecha_valor": "2026-12-12", "source": "bcv_live"},
+    )
+    r_matrix = client.get("/api/spreads/matrix?amount_usdt=100&merchant_only=false")
+    assert r_matrix.status_code == 200, f"HTTP 500 inesperado en /matrix: {r_matrix.text}"
+    assert r_matrix.json()["bcv_official_usd"] == 939.32
+
+
+def test_phase1_singleflight_coalesces_concurrent_identical_panel_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """10 solicitudes simultáneas por el mismo panel sin caché deben disparar solo 1 llamada upstream a Binance."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import BinanceP2PClient
+
+    sm_mod.reset_panel_runtime_state()
+    stub = StubMultiPanelBinanceClient()
+    call_lock = threading.Lock()
+    call_count = 0
+
+    def slow_search(self, **kwargs):
+        nonlocal call_count
+        with call_lock:
+            call_count += 1
+        time.sleep(0.12)
+        return stub.search_p2p_ads(**kwargs)
+
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", slow_search)
+
+    panel_cfg = [{"panel_id": "p1", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Banesco", "amount_ves": 100000.0}]
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        futures = [pool.submit(lambda: SpreadMonitor().fetch_multi_panels(panel_cfg)) for _ in range(10)]
+        responses = [f.result() for f in futures]
+
+    assert call_count == 1, f"Singleflight esperaba 1 consulta upstream, pero ejecutó {call_count}"
+    assert all(len(r) == 1 and len(r[0]["ads"]) > 0 and r[0]["source"] == "binance_bapi" for r in responses)
+
+
+def test_phase1_circuit_breaker_opens_on_429_and_recovers_after_cooldown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ante HTTP 429/WeightExceeded, el circuit breaker corta ráfagas y se recupera al vencer cooldown."""
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import BinanceP2PClient, BinanceWeightExceededError
+
+    sm_mod.reset_panel_runtime_state()
+    stub = StubMultiPanelBinanceClient()
+    call_count = 0
+    should_fail = True
+
+    def mocked_search(self, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if should_fail:
+            raise BinanceWeightExceededError("429 Too Many Requests")
+        return stub.search_p2p_ads(**kwargs)
+
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", mocked_search)
+
+    panel_cfg = [{"panel_id": "p1", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Banesco", "amount_ves": 100000.0}]
+    first = SpreadMonitor().fetch_multi_panels(panel_cfg)
+    assert first[0]["source"] == "error_fallback"
+    assert call_count == 1
+
+    # Llamada inmediata con breaker abierto NO debe volver a golpear a Binance
+    second = SpreadMonitor().fetch_multi_panels(panel_cfg)
+    assert second[0]["source"] == "error_fallback"
+    assert call_count == 1, "El circuit breaker abierto debe evitar golpear a Binance durante el cooldown"
+
+    # Al vencer el cooldown y recuperarse Binance, retoma lecturas normales
+    should_fail = False
+    sm_mod._BAPI_CIRCUIT_BREAKER_UNTIL = 0.0
+    third = SpreadMonitor().fetch_multi_panels(panel_cfg)
+    assert third[0]["source"] == "binance_bapi"
+    assert len(third[0]["ads"]) > 0
+    assert call_count == 2
+
+
+def test_phase1_shared_keepalive_public_client_reused_across_calls() -> None:
+    """El cliente público Keep-Alive debe reutilizarse entre peticiones sin cerrarse tras cada llamada."""
+    from src.core import spread_monitor as sm_mod
+
+    sm_mod.reset_panel_runtime_state()
+    c1 = sm_mod._get_shared_public_binance_client()
+    c2 = sm_mod._get_shared_public_binance_client()
+    assert c1 is c2
+    sm_mod.reset_panel_runtime_state()
+
+
+def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
+    """Los anuncios deben exponer userGrade (Bronce/Plata/Oro) y preservar decimales .005 sin truncarlos."""
+    item_bronze = BinanceSearchOrderItem(
+        adv=BinanceAdDetail(
+            advNo="B-1",
+            tradeType=TradeTypeEnum.BUY,
+            asset="USDT",
+            fiatUnit="VES",
+            price="1095.405",
+            surplusAmount="5988.02",
+            minSingleTransAmount="5000.00",
+            maxSingleTransAmount="6556.00",
+            payTimeLimit=15,
+            tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
+        ),
+        advertiser=BinanceAdvertiserInfo(
+            nickName="ElMuSa30",
+            monthOrderCount=1709,
+            monthFinishRate=0.989,
+            positiveRate=0.9968,
+            userType="merchant",
+            userGrade=1,
+        ),
+    )
+    item_gold = BinanceSearchOrderItem(
+        adv=BinanceAdDetail(
+            advNo="G-1",
+            tradeType=TradeTypeEnum.BUY,
+            asset="USDT",
+            fiatUnit="VES",
+            price="1095.005",
+            surplusAmount="1200.00",
+            minSingleTransAmount="1000.00",
+            maxSingleTransAmount="100000.00",
+            payTimeLimit=15,
+            tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
+        ),
+        advertiser=BinanceAdvertiserInfo(
+            nickName="GoldDesk",
+            monthOrderCount=5000,
+            monthFinishRate=0.995,
+            userType="merchant",
+            userGrade=3,
+        ),
+    )
+
+    sm = SpreadMonitor()
+    ser_bronze = sm._serialize_orderbook_ad(item_bronze, "BUY", "USDT", "VES")
+    ser_gold = sm._serialize_orderbook_ad(item_gold, "BUY", "USDT", "VES")
+    assert ser_bronze["user_grade"] == 1
+    assert ser_bronze["merchant_tier"] == "BRONZE"
+    assert ser_bronze["price"] == 1095.405
+    assert ser_gold["user_grade"] == 3
+    assert ser_gold["merchant_tier"] == "GOLD"
+    assert ser_gold["price"] == 1095.005
+
+    # Tolerancia 0.005 en filtro anti-señuelo: 0.45% (<0.005) NO se filtra; 0.60% (>0.005) SÍ se filtra
+    ads_within_tol = [
+        {"price": 100.00, "finish_rate_pct": 80.0, "is_promoted": False},
+        {"price": 100.45, "finish_rate_pct": 99.0, "is_promoted": False},
+        {"price": 100.50, "finish_rate_pct": 99.0, "is_promoted": False},
+    ]
+    assert SpreadMonitor.select_organic_orderbook_ads(ads_within_tol, is_sell_tab=False)[0]["price"] == 100.00
+
+    ads_over_tol = [
+        {"price": 100.00, "finish_rate_pct": 80.0, "is_promoted": False},
+        {"price": 100.60, "finish_rate_pct": 99.0, "is_promoted": False},
+        {"price": 100.70, "finish_rate_pct": 99.0, "is_promoted": False},
+    ]
+    assert SpreadMonitor.select_organic_orderbook_ads(ads_over_tol, is_sell_tab=False)[0]["price"] == 100.60

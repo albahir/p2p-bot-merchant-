@@ -8,11 +8,15 @@ import {
   P2P_TIME_LIMIT_OPTIONS,
   addP2PPanel,
   buildCalculatorAdHref,
+  buildWebSocketLiveUrl,
   computeAutoPanelGridStyle,
+  computeNextPollDelayMs,
   createDefaultP2PPanels,
   duplicateP2PPanel,
+  formatP2PRate,
   removeP2PPanel,
   resolvePanelActionDescriptor,
+  sanitizeStoredLayoutRows,
   sanitizeStoredP2PPanels,
   sanitizeStoredRefreshRateMs,
   updateP2PPanel,
@@ -148,12 +152,85 @@ test("sanitizeStoredP2PPanels recovers safely from corrupted localStorage data",
   assert.equal(customValid[0].maxTimeMin, 15);
 });
 
-test("time limit filter presets include 3 min and 15 min, and refresh options support 1s live rate", () => {
+test("time limit filter presets include 3 min and 15 min, and refresh cadence is fixed at 2s with Pause option", () => {
   assert.ok(P2P_TIME_LIMIT_OPTIONS.includes(3));
   assert.ok(P2P_TIME_LIMIT_OPTIONS.includes(15));
-  assert.ok(P2P_REFRESH_RATE_OPTIONS.some((opt) => opt.ms === 1000));
-  assert.ok(DEFAULT_P2P_REFRESH_MS <= 2000);
-  assert.equal(sanitizeStoredRefreshRateMs("1000"), 1000);
+  assert.equal(DEFAULT_P2P_REFRESH_MS, 2000);
+  assert.deepEqual(
+    P2P_REFRESH_RATE_OPTIONS.map((opt) => opt.ms),
+    [2000, 0]
+  );
+  assert.equal(sanitizeStoredRefreshRateMs("1000"), 2000);
+  assert.equal(sanitizeStoredRefreshRateMs("2000"), 2000);
+  assert.equal(sanitizeStoredRefreshRateMs("10000"), 2000);
   assert.equal(sanitizeStoredRefreshRateMs("0"), 0);
   assert.equal(sanitizeStoredRefreshRateMs("garbage"), DEFAULT_P2P_REFRESH_MS);
+  assert.equal(sanitizeStoredRefreshRateMs(null), DEFAULT_P2P_REFRESH_MS);
+});
+
+test("computeNextPollDelayMs adds desync jitter on healthy cycles and applies backoff on failures or fallback", () => {
+  assert.equal(
+    computeNextPollDelayMs({ baseRefreshMs: 0, consecutiveFailures: 0, degradedRatio: 0, randomUnit: 0.5 }),
+    0
+  );
+
+  // Jitter suave entre ciclos saludables para evitar sincronización exacta entre clientes
+  const lowJitter = computeNextPollDelayMs({
+    baseRefreshMs: 2000,
+    consecutiveFailures: 0,
+    degradedRatio: 0,
+    randomUnit: 0,
+  });
+  const highJitter = computeNextPollDelayMs({
+    baseRefreshMs: 2000,
+    consecutiveFailures: 0,
+    degradedRatio: 0,
+    randomUnit: 1,
+  });
+  assert.ok(lowJitter >= 1800 && lowJitter < 2000);
+  assert.ok(highJitter > 2000 && highJitter <= 2400);
+
+  // Degradación parcial (>=50% fallback) o fallos consecutivos aplican backoff exponencial acotado
+  const degradedDelay = computeNextPollDelayMs({
+    baseRefreshMs: 2000,
+    consecutiveFailures: 1,
+    degradedRatio: 0.6,
+    randomUnit: 0.5,
+  });
+  assert.ok(degradedDelay >= 4000 && degradedDelay <= 4500);
+
+  const maxBackoff = computeNextPollDelayMs({
+    baseRefreshMs: 2000,
+    consecutiveFailures: 5,
+    degradedRatio: 1,
+    randomUnit: 1,
+  });
+  assert.ok(maxBackoff >= 12000 && maxBackoff <= 12500);
+});
+
+test("buildWebSocketLiveUrl converts http/https API base URLs to ws/wss /ws/live", () => {
+  assert.equal(buildWebSocketLiveUrl("https://api.example.com"), "wss://api.example.com/ws/live");
+  assert.equal(buildWebSocketLiveUrl("http://127.0.0.1:8000/"), "ws://127.0.0.1:8000/ws/live");
+});
+
+test("formatP2PRate preserves .005 third decimal precision without banker rounding truncation", () => {
+  assert.equal(formatP2PRate(1095.4), "1095.40");
+  assert.equal(formatP2PRate(1095.405), "1095.405");
+  assert.equal(formatP2PRate(1095.005), "1095.005");
+  assert.equal(formatP2PRate(0), "0.00");
+});
+
+test("computeAutoPanelGridStyle splits into 2 rows only when layoutRows === 2", () => {
+  const singleRow = computeAutoPanelGridStyle(8, 1);
+  assert.match(singleRow.gridTemplateColumns, /^repeat\(8, minmax\(\d+px, 1fr\)\)$/);
+
+  const twoRows8 = computeAutoPanelGridStyle(8, 2);
+  assert.match(twoRows8.gridTemplateColumns, /^repeat\(4, minmax\(\d+px, 1fr\)\)$/);
+
+  const twoRows7 = computeAutoPanelGridStyle(7, 2);
+  assert.match(twoRows7.gridTemplateColumns, /^repeat\(4, minmax\(\d+px, 1fr\)\)$/);
+
+  assert.equal(sanitizeStoredLayoutRows("2"), 2);
+  assert.equal(sanitizeStoredLayoutRows("1"), 1);
+  assert.equal(sanitizeStoredLayoutRows("invalid"), 1);
 });

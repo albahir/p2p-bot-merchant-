@@ -86,6 +86,8 @@ class OrderbookAdItem(BaseModel):
     finish_rate_pct: float
     is_merchant: bool
     is_pro_merchant: bool = False
+    user_grade: int | None = None
+    merchant_tier: str = "NONE"
     is_promoted: bool = False
     positive_rate_pct: float | None = None
     pay_time_limit_min: int | None = None

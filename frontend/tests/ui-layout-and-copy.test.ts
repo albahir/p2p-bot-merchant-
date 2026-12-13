@@ -186,6 +186,48 @@ test("/ Matriz simplifies labels, fixes 3-routes mobile grid, integrates 4 KPIs,
     !watchBoardSrc.includes("transition-all"),
     "P2PWatchBoard must avoid transition-all"
   );
+  assert.ok(
+    !watchBoardSrc.includes("p2p-refresh-rate") &&
+      !watchBoardSrc.includes("P2P_REFRESH_RATE_OPTIONS") &&
+      watchBoardSrc.includes("Pausar (2s)") &&
+      watchBoardSrc.includes("Reanudar (2s)"),
+    "P2PWatchBoard must replace adjustable refresh dropdown with fixed 2s live/pause toggle"
+  );
+  assert.ok(
+    !watchBoardSrc.includes("handleResetDefaultSeven") &&
+      !watchBoardSrc.includes("Base 7") &&
+      !watchBoardSrc.includes("Restablecer los 7 paneles predeterminados"),
+    "P2PWatchBoard must remove the Base 7 reset-to-default button"
+  );
+  assert.ok(
+    !watchBoardSrc.includes("#{panelNumber}") &&
+      !watchBoardSrc.includes("#{organicRank}") &&
+      !watchBoardSrc.includes("#{idx + 1}"),
+    "P2PWatchBoard must remove #1/#2 badges from panels, ad cards, and mobile tabs"
+  );
+  assert.ok(
+    watchBoardSrc.includes("BinanceTierBadge") &&
+      watchBoardSrc.includes("formatP2PRate") &&
+      watchBoardSrc.includes("Vista limpia") &&
+      watchBoardSrc.includes("2 filas"),
+    "P2PWatchBoard must render BinanceTierBadge, formatP2PRate (.005), Vista limpia toggle, and 2 filas option"
+  );
+  assert.ok(
+    !src.includes("Por banco") &&
+      !src.includes("Por precio") &&
+      !src.includes('placeholder="Buscar banco..."') &&
+      src.includes("Mis bancos"),
+    "Matriz must remove legacy filter bar while preserving Mis bancos control"
+  );
+
+  const cssSrc = readSource("src/app/globals.css");
+  const panelCssSlice = cssSrc.slice(cssSrc.indexOf(".p2p-panel-list"));
+  assert.ok(
+    !panelCssSlice.includes("scrollbar-gutter: stable;") &&
+      cssSrc.includes(".p2p-panel-list::-webkit-scrollbar") &&
+      cssSrc.includes("touch-action: pan-x pan-y"),
+    "globals.css must hide vertical panel scrollbars cleanly while keeping horizontal scroller and 2-finger pan"
+  );
 
   for (const verbose of [
     "Tu Margen Maker (Anuncio)",
@@ -655,19 +697,26 @@ test("All views follow Compra (left/top, green) -> Venta (right/bottom, red) ord
   const marketSrc = readSource("src/app/market/page.tsx");
   const calcSrc = readSource("src/app/calculator/page.tsx");
 
-  // 1. Matriz y P2PWatchBoard: Tu compra izquierda verde -> Tu venta derecha roja; Flujo verde/rojo
+  // 1. Matriz y P2PWatchBoard: Tu compra izquierda (dot emerald) -> Tu venta derecha (dot rose) con precios en blanco neutro
   const tuCompraKpiIdx = boardSrc.indexOf('{isMaker ? "Tu compra" : "Compra directa"}');
   const tuVentaKpiIdx = boardSrc.indexOf('{isMaker ? "Tu venta" : "Venta directa"}');
   assert.ok(tuCompraKpiIdx !== -1 && tuVentaKpiIdx !== -1 && tuCompraKpiIdx < tuVentaKpiIdx);
+  const compraSlice = boardSrc.slice(Math.max(0, tuCompraKpiIdx - 120), tuVentaKpiIdx);
+  const ventaSlice = boardSrc.slice(Math.max(0, tuVentaKpiIdx - 120), tuVentaKpiIdx + 700);
   assert.ok(
-    boardSrc.slice(tuCompraKpiIdx, tuVentaKpiIdx).includes("text-emerald-400"),
-    "P2PWatchBoard Tu compra KPI must use emerald-400"
+    compraSlice.includes("bg-emerald-400") && compraSlice.includes("text-white"),
+    "P2PWatchBoard Tu compra KPI must use emerald indicator and neutral white rate"
   );
   assert.ok(
-    boardSrc.slice(tuVentaKpiIdx, tuVentaKpiIdx + 700).includes("text-rose-400"),
-    "P2PWatchBoard Tu venta KPI must use rose-400"
+    ventaSlice.includes("bg-rose-400") && ventaSlice.includes("text-white"),
+    "P2PWatchBoard Tu venta KPI must use rose indicator and neutral white rate"
   );
-  assert.ok(boardSrc.includes("isRoseTone"), "P2PWatchBoard panels must style Sell as rose");
+  assert.ok(
+    boardSrc.includes("bg-emerald-500 text-slate-950") &&
+      boardSrc.includes("bg-rose-500 text-white") &&
+      boardSrc.includes("isRoseTone"),
+    "P2PWatchBoard panel tabs must use solid Taker colors and action buttons must style Sell as rose"
+  );
   assert.ok(
     matrizSrc.indexOf("Compras en") < matrizSrc.indexOf("Vendes en"),
     "Mejores 3 rutas must place Compras en left and Vendes en right"
@@ -701,4 +750,11 @@ test("All views follow Compra (left/top, green) -> Venta (right/bottom, red) ord
   assert.ok(calcSrc.includes("Tasa Recompra (Bs/USDT)"), "/calculator must label Recompra rate accurately in USDT cycle");
   assert.ok(calcSrc.includes("Paso 3 • Venta P2P"), "/calculator Bs->USDT->Bs must label Step 3 clearly as Venta P2P");
   assert.ok(!calcSrc.includes("Paso 3 • Liquidación P2P"), "/calculator must replace Liquidación P2P with Venta P2P");
+});
+
+test("P2PWatchBoard avoids mount-time double fetch abort and gracefully handles AbortError and partial fallbacks", () => {
+  const boardSrc = readSource("src/components/p2p-watch-board.tsx");
+  assert.ok(boardSrc.includes("isHydrated"), "P2PWatchBoard must wait for localStorage hydration before first poll");
+  assert.ok(boardSrc.includes("isAbortLikeError("), "P2PWatchBoard must normalize AbortError detection beyond DOMException");
+  assert.ok(boardSrc.includes("error_fallback"), "P2PWatchBoard must surface non-fatal partial Binance fallback count cleanly");
 });
