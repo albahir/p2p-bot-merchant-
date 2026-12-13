@@ -131,9 +131,21 @@ class BinanceAdvertiserInfo(BaseModel):
     userIdentity: str | None = None
     positiveRate: float | None = None
     userGrade: int | None = None
+    vipLevel: int | None = None
+    badges: list[str] | None = None
+    proMerchant: dict[str, Any] | None = None
     avgReleaseTimeOfLatest30day: float | None = None
     avgPayTimeOfLatest30day: float | None = None
     activeTimeInSecond: int | None = None
+
+    @field_validator("badges", mode="before")
+    @classmethod
+    def _coerce_badges(cls, value: Any) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, (list, tuple)):
+            return [str(v) for v in value if v is not None]
+        return None
 
     @field_validator("nickName", mode="before")
     @classmethod

@@ -1286,7 +1286,7 @@ function CalculatorContent() {
                       }
                       className={`px-2.5 py-1 rounded text-[10px] font-mono font-bold hover:brightness-110 cursor-pointer ${
                         isUsdCycle
-                          ? "bg-emerald-500 text-slate-950"
+                          ? "bg-emerald-500 text-black"
                           : "bg-rose-600 text-white"
                       }`}
                     >

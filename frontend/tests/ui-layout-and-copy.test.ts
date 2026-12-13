@@ -717,10 +717,10 @@ test("All views follow Compra (left/top, green) -> Venta (right/bottom, red) ord
     "P2PWatchBoard Tu venta KPI must use rose indicator and neutral white rate"
   );
   assert.ok(
-    boardSrc.includes("bg-emerald-500 text-slate-950") &&
+    boardSrc.includes("bg-emerald-500 text-black") &&
       boardSrc.includes("bg-rose-500 text-white") &&
       boardSrc.includes("isRoseTone"),
-    "P2PWatchBoard panel tabs must use solid Taker colors and action buttons must style Sell as rose"
+    "P2PWatchBoard panel tabs and solid green action buttons must use black text on emerald-500 and sell as rose"
   );
   assert.ok(
     matrizSrc.indexOf("Compras en") < matrizSrc.indexOf("Vendes en"),
@@ -775,16 +775,30 @@ test("P2PWatchBoard gates merchant tier badges strictly on is_merchant and keeps
     "P2PWatchBoard must order filtered bank first and toggle extra banks via +N más"
   );
   assert.ok(
-    boardSrc.includes("}, [isHydrated, refreshRateMs]);") && boardSrc.includes("stale_cache"),
+    boardSrc.includes("}, [isHydrated, refreshRateMs, wsRetryNonce]);") && boardSrc.includes("stale_cache"),
     "P2PWatchBoard must keep WS connection open across panel filter edits and support stale_cache SWR fallback"
+  );
+  assert.ok(
+    boardSrc.includes("wsRetryNonce") &&
+      boardSrc.includes('"ping"') &&
+      boardSrc.includes("lastWsSyncClock"),
+    "P2PWatchBoard WebSocket must auto-reconnect, send ping keepalive, and display live sync clock"
   );
   assert.ok(
     boardSrc.includes("bg-amber-500 border-amber-400 text-slate-950") &&
       boardSrc.includes("bg-sky-600 border-sky-500 text-white") &&
-      boardSrc.includes("bg-emerald-600 border border-emerald-500") &&
+      boardSrc.includes("bg-emerald-500 border border-emerald-400") &&
+      !boardSrc.includes("bg-emerald-600") &&
       boardSrc.includes("scrollPanelsBy(") &&
       boardSrc.includes("gap-3.5"),
-    "P2PWatchBoard must use solid pill colors, clear panel spacing, and horizontal remote/TV scroll buttons"
+    "P2PWatchBoard must use solid emerald-500 with black text, clear panel spacing, and horizontal remote/TV scroll buttons"
+  );
+  assert.ok(
+    boardSrc.includes("haveStructuralPanelFiltersChanged") &&
+      boardSrc.includes("resolveBoardAutoPair") &&
+      boardSrc.includes("displayResult") &&
+      !boardSrc.includes("} U · ${"),
+    "P2PWatchBoard must guard stale asset switches (USDT<->USDC), avoid hardcoded U labels, and dispatch structural filter updates immediately"
   );
 
   const layoutSrc = readSource("src/app/layout.tsx");

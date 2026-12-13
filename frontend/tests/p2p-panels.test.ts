@@ -14,8 +14,10 @@ import {
   createDefaultP2PPanels,
   duplicateP2PPanel,
   formatP2PRate,
+  haveStructuralPanelFiltersChanged,
   orderPanelBanks,
   removeP2PPanel,
+  resolveBoardAutoPair,
   resolvePanelActionDescriptor,
   sanitizeStoredLayoutRows,
   sanitizeStoredP2PPanels,
@@ -255,4 +257,75 @@ test("orderPanelBanks puts filtered panel bank first and isolates extra banks cl
   );
   assert.equal(orderedTransfer.primaryBank, "Bank Transfer");
   assert.deepEqual(orderedTransfer.extraBanks, ["Mercantil"]);
+});
+
+test("haveStructuralPanelFiltersChanged triggers immediate refresh on USDC/bank/filter edits but debounces amount typing", () => {
+  const base = createDefaultP2PPanels(3);
+  const amountOnly = updateP2PPanel(base, base[1].id, { amountVes: 250000 });
+  assert.equal(haveStructuralPanelFiltersChanged(base, amountOnly), false);
+
+  const assetChanged = updateP2PPanel(base, base[1].id, { asset: "USDC" });
+  assert.equal(haveStructuralPanelFiltersChanged(base, assetChanged), true);
+
+  const bankChanged = updateP2PPanel(base, base[0].id, { bank: "Mercantil" });
+  assert.equal(haveStructuralPanelFiltersChanged(base, bankChanged), true);
+});
+
+test("resolveBoardAutoPair isolates USDT and USDC rates unless explicitly crossed with pin", () => {
+  const panels = [
+    ...createDefaultP2PPanels(2), // panel-1 USDT SELL Banesco, panel-2 USDT BUY Banesco
+    {
+      ...createDefaultP2PPanels(1)[0],
+      id: "panel-usdc-sell",
+      asset: "USDC" as const,
+      tradeType: "BUY" as const,
+      bank: "Mercantil",
+    },
+  ];
+  const resultsByPanelId = {
+    [panels[0].id]: {
+      asset: "USDT",
+      trade_type: "SELL",
+      ads: [{ adv_no: "u1", nick_name: "U_Buy", price: 1090, is_promoted: false, banks: ["Banesco"], asset: "USDT" }],
+    },
+    [panels[1].id]: {
+      asset: "USDT",
+      trade_type: "BUY",
+      ads: [{ adv_no: "u2", nick_name: "U_Sell", price: 1097, is_promoted: false, banks: ["Banesco"], asset: "USDT" }],
+    },
+    [panels[2].id]: {
+      asset: "USDC",
+      trade_type: "BUY",
+      ads: [{ adv_no: "c1", nick_name: "Mito_USDC", price: 1105, is_promoted: false, banks: ["Mercantil"], asset: "USDC" }],
+    },
+  };
+
+  // Sin pin, mantiene el par homogéneo USDT (1090 -> 1097) sin contaminarlo con USDC (1105)
+  const autoPair = resolveBoardAutoPair({
+    panels,
+    resultsByPanelId,
+    perspective: "MAKER",
+    isMaker: true,
+    pinnedBuy: null,
+    pinnedSell: null,
+    dedupeBanksFn: (b: string[]) => b,
+  });
+  assert.equal(autoPair.effBuyAsset, "USDT");
+  assert.equal(autoPair.effSellAsset, "USDT");
+  assert.equal(autoPair.effSellRate, 1097);
+  assert.equal(autoPair.hasMixedAssets, false);
+
+  // Con pin manual en USDC, reporta USDC y señala cruce mixto si la otra pierna sigue en USDT
+  const pinnedPair = resolveBoardAutoPair({
+    panels,
+    resultsByPanelId,
+    perspective: "MAKER",
+    isMaker: true,
+    pinnedBuy: null,
+    pinnedSell: { advNo: "c1", nickName: "Mito_USDC", bank: "Mercantil", price: 1105, asset: "USDC" },
+    dedupeBanksFn: (b: string[]) => b,
+  });
+  assert.equal(pinnedPair.effSellAsset, "USDC");
+  assert.equal(pinnedPair.effSellRate, 1105);
+  assert.equal(pinnedPair.hasMixedAssets, true);
 });

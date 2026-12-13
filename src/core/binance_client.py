@@ -72,8 +72,8 @@ class BinanceP2PClient:
             with self._http_lock:
                 if self._http_client is None or self._http_client.is_closed:
                     self._http_client = httpx.Client(
-                        timeout=timeout,
-                        limits=httpx.Limits(max_connections=24, max_keepalive_connections=16),
+                        timeout=httpx.Timeout(connect=3.5, read=timeout, write=3.5, pool=2.0),
+                        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
                     )
         return self._http_client
 
@@ -269,7 +269,7 @@ class BinanceP2PClient:
         if self.api_key:
             headers["X-MBX-APIKEY"] = self.api_key
 
-        http_client = self._get_http_client(timeout=10.0)
+        http_client = self._get_http_client(timeout=5.0 if use_public_bapi else 10.0)
         response = http_client.post(url, json=payload, headers=headers)
         self.check_weight(response.headers)
         raw_data = self._handle_response_errors(response)

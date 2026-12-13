@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -58,6 +59,7 @@ def test_connection_manager_deduplicates_and_pushes_subscribed_panels(
                     "best_price": 1095.5,
                     "ads": [],
                     "source": "live_panel",
+                    "timestamp": datetime.now(UTC),
                 }
                 for spec in panel_specs
             ]
@@ -125,6 +127,7 @@ def test_connection_manager_push_client_panels_now_updates_single_client_without
                     "best_price": 1096.25,
                     "ads": [],
                     "source": "binance_bapi",
+                    "timestamp": datetime.now(UTC),
                 }
                 for spec in panel_specs
             ]

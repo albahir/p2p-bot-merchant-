@@ -464,21 +464,32 @@ export function computeNextPollDelayMs(params: {
 }
 
 export function buildWebSocketLiveUrl(apiBaseUrl?: string): string {
-  const raw =
+  const configuredApi =
     (apiBaseUrl && apiBaseUrl.trim()) ||
     (typeof process !== "undefined" && process.env.NEXT_PUBLIC_API_URL
       ? process.env.NEXT_PUBLIC_API_URL.trim()
-      : "") ||
-    (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8000");
+      : "");
+  if (configuredApi) {
+    const clean = configuredApi.replace(/\/+$/, "");
+    if (clean.startsWith("https://")) {
+      return `wss://${clean.slice("https://".length)}/ws/live`;
+    }
+    if (clean.startsWith("http://")) {
+      return `ws://${clean.slice("http://".length)}/ws/live`;
+    }
+    return `${clean}/ws/live`;
+  }
 
-  const clean = raw.replace(/\/+$/, "");
-  if (clean.startsWith("https://")) {
-    return `wss://${clean.slice("https://".length)}/ws/live`;
+  if (typeof window !== "undefined" && window.location?.hostname) {
+    const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const port = window.location.port;
+    if (!port || port === "80" || port === "443") {
+      return `${wsProto}//${window.location.host}/ws/live`;
+    }
+    return `${wsProto}//${window.location.hostname}:8000/ws/live`;
   }
-  if (clean.startsWith("http://")) {
-    return `ws://${clean.slice("http://".length)}/ws/live`;
-  }
-  return `${clean}/ws/live`;
+
+  return "ws://127.0.0.1:8000/ws/live";
 }
 
 export function computeAutoPanelGridStyle(
@@ -557,4 +568,193 @@ export function orderPanelBanks(
   const primaryBank = cleanBanks[matchIdx];
   const extraBanks = cleanBanks.filter((_, idx) => idx !== matchIdx);
   return { primaryBank, extraBanks };
+}
+
+export function haveStructuralPanelFiltersChanged(
+  prev: readonly P2PWatchPanelConfig[],
+  next: readonly P2PWatchPanelConfig[]
+): boolean {
+  if (prev.length !== next.length) return true;
+  for (let i = 0; i < prev.length; i += 1) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.tradeType !== b.tradeType ||
+      a.asset !== b.asset ||
+      a.fiat !== b.fiat ||
+      a.bank !== b.bank ||
+      a.merchantOnly !== b.merchantOnly ||
+      a.hidePromoted !== b.hidePromoted ||
+      a.maxTimeMin !== b.maxTimeMin ||
+      a.sortBy !== b.sortBy ||
+      a.rows !== b.rows
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface BoardLegCandidate {
+  advNo: string;
+  nickName: string;
+  bank: string;
+  price: number;
+  asset: string;
+}
+
+export interface BoardPanelResultLike {
+  asset: string;
+  trade_type: string;
+  ads: Array<{
+    adv_no: string;
+    nick_name: string;
+    price: number;
+    is_promoted?: boolean;
+    banks: string[];
+    asset?: string;
+  }>;
+}
+
+export interface ResolvedBoardAutoPair {
+  effBuyBank: string;
+  effBuyRate: number;
+  effBuyNick: string | null;
+  effBuyAsset: string;
+  effSellBank: string;
+  effSellRate: number;
+  effSellNick: string | null;
+  effSellAsset: string;
+  hasMixedAssets: boolean;
+  spreadVes: number;
+  spreadPct: number;
+  refOppositeVes: number;
+  refOppositePct: number;
+}
+
+export function resolveBoardAutoPair(params: {
+  panels: readonly P2PWatchPanelConfig[];
+  resultsByPanelId: Record<string, BoardPanelResultLike | undefined>;
+  perspective: P2POrderPerspective;
+  isMaker: boolean;
+  pinnedBuy: BoardLegCandidate | null;
+  pinnedSell: BoardLegCandidate | null;
+  fallbackBuyBank?: string;
+  fallbackBuyRate?: number;
+  fallbackSellBank?: string;
+  fallbackSellRate?: number;
+  dedupeBanksFn: (banks: string[]) => string[];
+}): ResolvedBoardAutoPair {
+  const {
+    panels,
+    resultsByPanelId,
+    perspective,
+    isMaker,
+    pinnedBuy,
+    pinnedSell,
+    fallbackBuyBank,
+    fallbackBuyRate,
+    fallbackSellBank,
+    fallbackSellRate,
+    dedupeBanksFn,
+  } = params;
+
+  const targetAutoAsset =
+    pinnedBuy && !pinnedSell
+      ? pinnedBuy.asset
+      : pinnedSell && !pinnedBuy
+      ? pinnedSell.asset
+      : panels.some((p) => p.asset === "USDT")
+      ? "USDT"
+      : panels[0]?.asset ?? "USDT";
+
+  const scanLegs = (filterAsset?: string) => {
+    let bestBuy: BoardLegCandidate | null = null;
+    let bestSell: BoardLegCandidate | null = null;
+    for (const panel of panels) {
+      if (filterAsset && panel.asset !== filterAsset) continue;
+      const res = resultsByPanelId[panel.id];
+      if (!res || !res.ads.length) continue;
+      if (res.asset !== panel.asset || res.trade_type !== panel.tradeType) continue;
+      const action = resolvePanelActionDescriptor(panel.tradeType, perspective);
+      const organicAd = res.ads.find((a) => !a.is_promoted) ?? res.ads[0];
+      if (!organicAd || organicAd.price <= 0) continue;
+      const cleanBank =
+        dedupeBanksFn(organicAd.banks)[0] ||
+        (panel.bank !== "Todos" ? panel.bank : "Pago Móvil");
+      const adAsset = organicAd.asset || res.asset || panel.asset;
+
+      if (action.leg === "BUY") {
+        const isBetter =
+          !bestBuy ||
+          (isMaker ? organicAd.price > bestBuy.price : organicAd.price < bestBuy.price);
+        if (isBetter) {
+          bestBuy = {
+            advNo: organicAd.adv_no,
+            nickName: organicAd.nick_name,
+            bank: cleanBank,
+            price: organicAd.price,
+            asset: adAsset,
+          };
+        }
+      } else {
+        const isBetter =
+          !bestSell ||
+          (isMaker ? organicAd.price < bestSell.price : organicAd.price > bestSell.price);
+        if (isBetter) {
+          bestSell = {
+            advNo: organicAd.adv_no,
+            nickName: organicAd.nick_name,
+            bank: cleanBank,
+            price: organicAd.price,
+            asset: adAsset,
+          };
+        }
+      }
+    }
+    return { bestBuy, bestSell };
+  };
+
+  const primaryLegs = scanLegs(targetAutoAsset);
+  const fallbackLegs =
+    !primaryLegs.bestBuy || !primaryLegs.bestSell ? scanLegs(undefined) : primaryLegs;
+  const autoBuy = primaryLegs.bestBuy ?? fallbackLegs.bestBuy;
+  const autoSell = primaryLegs.bestSell ?? fallbackLegs.bestSell;
+
+  const effBuyBank = pinnedBuy?.bank || autoBuy?.bank || fallbackBuyBank || "Banesco";
+  const effBuyRate = pinnedBuy?.price || autoBuy?.price || fallbackBuyRate || 0;
+  const effBuyNick = pinnedBuy?.nickName || autoBuy?.nickName || null;
+  const effBuyAsset = pinnedBuy?.asset || autoBuy?.asset || targetAutoAsset;
+
+  const effSellBank = pinnedSell?.bank || autoSell?.bank || fallbackSellBank || "Banesco";
+  const effSellRate = pinnedSell?.price || autoSell?.price || fallbackSellRate || 0;
+  const effSellNick = pinnedSell?.nickName || autoSell?.nickName || null;
+  const effSellAsset = pinnedSell?.asset || autoSell?.asset || targetAutoAsset;
+
+  const hasMixedAssets =
+    effBuyRate > 0 && effSellRate > 0 && effBuyAsset !== effSellAsset;
+  const spreadVes =
+    effBuyRate > 0 && effSellRate > 0 ? effSellRate - effBuyRate : 0;
+  const spreadPct =
+    effBuyRate > 0 && effSellRate > 0 ? (spreadVes / effBuyRate) * 100 : 0;
+  const refOppositeVes = -spreadVes;
+  const refOppositePct =
+    effSellRate > 0 && effBuyRate > 0 ? (refOppositeVes / effSellRate) * 100 : 0;
+
+  return {
+    effBuyBank,
+    effBuyRate,
+    effBuyNick,
+    effBuyAsset,
+    effSellBank,
+    effSellRate,
+    effSellNick,
+    effSellAsset,
+    hasMixedAssets,
+    spreadVes,
+    spreadPct,
+    refOppositeVes,
+    refOppositePct,
+  };
 }
