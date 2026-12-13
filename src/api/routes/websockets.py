@@ -38,6 +38,7 @@ class ConnectionManager:
         self.active_connections: list[WebSocket] = []
         self.panel_subscriptions: dict[WebSocket, list[dict[str, Any]]] = {}
         self._broadcaster_task: asyncio.Task[None] | None = None
+        self._client_push_tasks: dict[WebSocket, asyncio.Task[None]] = {}
 
     async def connect(self, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -49,6 +50,9 @@ class ConnectionManager:
             self.active_connections.remove(websocket)
             logger.debug("Conexión WebSocket cerrada. Total activas: %d", len(self.active_connections))
         self.panel_subscriptions.pop(websocket, None)
+        pending_task = self._client_push_tasks.pop(websocket, None)
+        if pending_task is not None and not pending_task.done():
+            pending_task.cancel()
 
     def set_panel_subscription(self, websocket: WebSocket, panels: list[dict[str, Any]]) -> None:
         """Registra o actualiza la lista de paneles P2P suscritos para una conexión."""
@@ -77,9 +81,13 @@ class ConnectionManager:
         else:
             self.panel_subscriptions.pop(websocket, None)
 
+    def is_panel_broadcaster_running(self) -> bool:
+        """Indica si el bucle periódico de difusión de paneles está activo."""
+        return self._broadcaster_task is not None and not self._broadcaster_task.done()
+
     def ensure_panel_broadcaster_running(self) -> None:
         """Inicia la tarea de difusión periódica de paneles si hay suscriptores y no está corriendo."""
-        if self._broadcaster_task is not None and not self._broadcaster_task.done():
+        if self.is_panel_broadcaster_running():
             return
         with contextlib.suppress(RuntimeError):
             loop = asyncio.get_running_loop()
@@ -141,6 +149,46 @@ class ConnectionManager:
         for dead in dead_connections:
             self.disconnect(dead)
 
+    async def push_client_panels_now(
+        self,
+        websocket: WebSocket,
+        monitor: Any = None,
+    ) -> None:
+        """Actualiza de inmediato los paneles suscritos de un cliente reutilizando caché y Singleflight."""
+        specs = self.panel_subscriptions.get(websocket)
+        if not specs:
+            return
+        if monitor is None:
+            from src.core.spread_monitor import SpreadMonitor
+
+            monitor = SpreadMonitor()
+
+        client_specs = [dict(spec) for spec in specs]
+        results = await asyncio.to_thread(monitor.fetch_multi_panels, client_specs)
+        try:
+            await websocket.send_text(
+                json.dumps({"type": "panels_update", "panels": results})
+            )
+        except (RuntimeError, OSError, ValueError) as err:
+            logger.debug("Error enviando actualización inmediata WS de paneles: %s", err)
+            self.disconnect(websocket)
+
+    def schedule_client_panels_push(self, websocket: WebSocket) -> None:
+        """Encola sin bloquear el receptor WS una actualización inmediata para el cliente."""
+        prev_task = self._client_push_tasks.pop(websocket, None)
+        if prev_task is not None and not prev_task.done():
+            prev_task.cancel()
+        with contextlib.suppress(RuntimeError):
+            loop = asyncio.get_running_loop()
+            task = loop.create_task(self.push_client_panels_now(websocket))
+            self._client_push_tasks[websocket] = task
+
+            def _cleanup(done_task: asyncio.Task[None]) -> None:
+                if self._client_push_tasks.get(websocket) is done_task:
+                    self._client_push_tasks.pop(websocket, None)
+
+            task.add_done_callback(_cleanup)
+
     async def broadcast(self, message: dict[str, Any]) -> None:
         """Transmite un mensaje en formato JSON a todos los clientes conectados."""
         payload_str = json.dumps(message)
@@ -183,8 +231,11 @@ async def websocket_live_endpoint(websocket: WebSocket) -> None:
                 elif action == "subscribe_panels":
                     panels = msg.get("panels")
                     if isinstance(panels, list):
+                        was_running = manager.is_panel_broadcaster_running()
                         manager.set_panel_subscription(websocket, panels)
                         manager.ensure_panel_broadcaster_running()
+                        if was_running:
+                            manager.schedule_client_panels_push(websocket)
                 elif action == "unsubscribe_panels":
                     manager.set_panel_subscription(websocket, [])
             except json.JSONDecodeError:

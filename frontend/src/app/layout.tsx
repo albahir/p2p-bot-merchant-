@@ -1,4 +1,4 @@
-import type { Metadata } from "next";
+import type { Metadata, Viewport } from "next";
 import localFont from "next/font/local";
 import "./globals.css";
 import { ThemeProvider } from "@/lib/theme-context";
@@ -50,6 +50,12 @@ const materialSymbols = localFont({
 export const metadata: Metadata = {
   title: "Comerciante P2P — Binance & Contabilidad",
   description: "Arbitraje P2P en vivo, órdenes, conciliación bancaria y Google Sheets.",
+};
+
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
 };
 
 export default function RootLayout({

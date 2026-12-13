@@ -63,10 +63,12 @@ def _search_ads_fast(client: Any, **kwargs: Any) -> Any:
 
 _ORDERBOOK_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
 _PANEL_ADS_CACHE: dict[tuple[Any, ...], tuple[float, tuple[int, list[dict[str, Any]], str]]] = {}
+_PANEL_STALE_CACHE: dict[tuple[Any, ...], tuple[float, tuple[int, list[dict[str, Any]], str]]] = {}
 _VOLUME_QUOTES_CACHE: dict[tuple[Any, ...], tuple[float, list["BankRateQuote"]]] = {}
 _REF_RATE_CACHE: dict[str, tuple[float, float]] = {}
 CACHE_TTL_SECONDS: float = 12.0
 PANEL_CACHE_TTL_SECONDS: float = 1.8
+PANEL_STALE_TTL_SECONDS: float = 45.0
 MAX_PANEL_CACHE_ENTRIES: int = 256
 BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 12.0
 REF_RATE_TTL_SECONDS: float = 30.0
@@ -128,11 +130,46 @@ def _trip_bapi_breaker(reason: BaseException) -> None:
         )
 
 
+def _read_stale_panel_cache_locked(
+    cache_key: tuple[Any, ...],
+    now_ts: float,
+) -> tuple[int, list[dict[str, Any]], str] | None:
+    """Retorna el último snapshot válido dentro de PANEL_STALE_TTL_SECONDS (debe llamarse bajo _PANEL_CACHE_LOCK)."""
+    entry = _PANEL_STALE_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    ts_val, (raw_total, ads, _src) = entry
+    if (now_ts - ts_val) >= PANEL_STALE_TTL_SECONDS:
+        _PANEL_STALE_CACHE.pop(cache_key, None)
+        return None
+    return (raw_total, [dict(ad) for ad in ads], "stale_cache")
+
+
+def _store_panel_cache_entry_locked(
+    store: dict[tuple[Any, ...], tuple[float, tuple[int, list[dict[str, Any]], str]]],
+    cache_key: tuple[Any, ...],
+    now_ts: float,
+    payload: tuple[int, list[dict[str, Any]], str],
+    ttl_seconds: float,
+) -> None:
+    """Almacena un snapshot en caché expirando entradas vencidas y acotando a MAX_PANEL_CACHE_ENTRIES."""
+    expired_keys = [
+        k for k, (ts_val, _val) in store.items() if (now_ts - ts_val) >= ttl_seconds
+    ]
+    for k in expired_keys:
+        store.pop(k, None)
+    while len(store) >= MAX_PANEL_CACHE_ENTRIES:
+        oldest_key = next(iter(store))
+        store.pop(oldest_key, None)
+    store[cache_key] = (now_ts, payload)
+
+
 def reset_panel_runtime_state() -> None:
     """Limpia cachés de paneles, estado del breaker y cierra el cliente compartido."""
     global _BAPI_CIRCUIT_BREAKER_UNTIL, _SHARED_PUBLIC_CLIENT
     with _PANEL_CACHE_LOCK:
         _PANEL_ADS_CACHE.clear()
+        _PANEL_STALE_CACHE.clear()
         _ORDERBOOK_CACHE.clear()
         _BAPI_CIRCUIT_BREAKER_UNTIL = 0.0
         for pending in list(_PANEL_INFLIGHT.values()):
@@ -1417,7 +1454,10 @@ class SpreadMonitor:
         except (TypeError, ValueError):
             parsed_grade = None
         user_grade = parsed_grade if parsed_grade is not None and parsed_grade > 0 else None
-        if user_grade is not None and user_grade >= 3:
+        # Regla estricta: cuentas no verificadas (No verif.) nunca heredan medalla de comerciante
+        if not is_verified_merchant:
+            merchant_tier = "NONE"
+        elif user_grade is not None and user_grade >= 3:
             merchant_tier = "GOLD"
         elif user_grade == 2:
             merchant_tier = "SILVER"
@@ -1509,7 +1549,8 @@ class SpreadMonitor:
                     if cached and (now_ts - cached[0]) < PANEL_CACHE_TTL_SECONDS:
                         return cached[1]
                     if now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL:
-                        return (0, [], "error_fallback")
+                        stale = _read_stale_panel_cache_locked(cache_key, now_ts)
+                        return stale if stale is not None else (0, [], "error_fallback")
                     existing_inflight = _PANEL_INFLIGHT.get(cache_key)
                     if existing_inflight is not None:
                         wait_call = existing_inflight
@@ -1559,18 +1600,25 @@ class SpreadMonitor:
             if should_cache:
                 with _PANEL_CACHE_LOCK:
                     finish_ts = time.monotonic()
-                    if ads:
-                        expired_keys = [
-                            k
-                            for k, (ts_val, _val) in _PANEL_ADS_CACHE.items()
-                            if (finish_ts - ts_val) >= PANEL_CACHE_TTL_SECONDS
-                        ]
-                        for k in expired_keys:
-                            _PANEL_ADS_CACHE.pop(k, None)
-                        while len(_PANEL_ADS_CACHE) >= MAX_PANEL_CACHE_ENTRIES:
-                            oldest_key = next(iter(_PANEL_ADS_CACHE))
-                            _PANEL_ADS_CACHE.pop(oldest_key, None)
-                        _PANEL_ADS_CACHE[cache_key] = (finish_ts, payload)
+                    if source_label == "binance_bapi" and ads:
+                        _store_panel_cache_entry_locked(
+                            _PANEL_ADS_CACHE,
+                            cache_key,
+                            finish_ts,
+                            payload,
+                            PANEL_CACHE_TTL_SECONDS,
+                        )
+                        _store_panel_cache_entry_locked(
+                            _PANEL_STALE_CACHE,
+                            cache_key,
+                            finish_ts,
+                            payload,
+                            PANEL_STALE_TTL_SECONDS,
+                        )
+                    elif source_label == "error_fallback":
+                        stale = _read_stale_panel_cache_locked(cache_key, finish_ts)
+                        if stale is not None:
+                            payload = stale
                     if own_inflight is not None:
                         own_inflight.result = payload
                         _PANEL_INFLIGHT.pop(cache_key, None)
@@ -1706,7 +1754,8 @@ class SpreadMonitor:
             if max_time_min is not None and int(max_time_min) > 0
             else None
         )
-        upstream_rows = 20 if (safe_time is not None or hide_promoted) else safe_rows
+        # Unificar consulta base de 20 anuncios para compartir caché entre filtros locales (Sin promo, Tiempo, Orden)
+        upstream_rows = max(20, safe_rows)
         bank_label, pay_types = self._resolve_panel_pay_types(bank, banks)
 
         trans_ves = float(amount_ves) if (amount_ves is not None and float(amount_ves) > 0) else 0.0
@@ -1777,7 +1826,8 @@ class SpreadMonitor:
                 if raw_max_time is not None and int(raw_max_time) > 0
                 else None
             )
-            upstream_rows = 20 if (safe_time is not None or bool(cfg.get("hide_promoted", False))) else safe_rows
+            # Unificar consulta base a 20 filas para que Sin promo/Tiempo/Orden reutilicen la misma caché sin reconsultar Binance
+            upstream_rows = max(20, safe_rows)
             bank_label, pay_types = self._resolve_panel_pay_types(
                 cfg.get("bank"),
                 cfg.get("banks"),
@@ -1833,7 +1883,7 @@ class SpreadMonitor:
         upstream_results: dict[tuple[Any, ...], tuple[int, list[dict[str, Any]], str]] = {}
 
         if owns_client and len(unique_keys) > 1:
-            with ThreadPoolExecutor(max_workers=min(4, len(unique_keys))) as pool:
+            with ThreadPoolExecutor(max_workers=min(8, len(unique_keys))) as pool:
                 fut_map = {
                     u_key: pool.submit(
                         self._fetch_raw_panel_upstream,
