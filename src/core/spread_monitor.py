@@ -69,8 +69,8 @@ _VOLUME_QUOTES_CACHE: dict[tuple[Any, ...], tuple[float, list["BankRateQuote"]]]
 _REF_RATE_CACHE: dict[str, tuple[float, float]] = {}
 CACHE_TTL_SECONDS: float = 12.0
 PANEL_CACHE_TTL_SECONDS: float = 2.0
-PANEL_MAX_ADAPTIVE_CACHE_TTL_SECONDS: float = 4.0
-PANEL_STALE_TTL_SECONDS: float = 15.0
+PANEL_MAX_ADAPTIVE_CACHE_TTL_SECONDS: float = 6.0
+PANEL_STALE_TTL_SECONDS: float = 60.0
 MAX_PANEL_CACHE_ENTRIES: int = 256
 BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 4.0
 GLOBAL_BAPI_CASCADE_COOLDOWN_SECONDS: float = 5.0
@@ -82,11 +82,30 @@ ALLOWED_P2P_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", 
 ALLOWED_P2P_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
 
 
+def quantize_panel_amount_ves(amount_ves: float) -> float:
+    """Agrupa montos cercanos en buckets de caché para compartir consultas entre usuarios."""
+    if amount_ves <= 0:
+        return 0.0
+    if amount_ves < 10_000:
+        return float(round(amount_ves / 1_000.0) * 1_000)
+    if amount_ves < 50_000:
+        return float(round(amount_ves / 5_000.0) * 5_000)
+    return float(round(amount_ves / 10_000.0) * 10_000)
+
+
+def resolve_bapi_proxy_pool() -> list[str]:
+    """Lee P2P_BAPI_PROXY_URLS (ej. 'direct,socks5://127.0.0.1:40000' para WARP gratuito)."""
+    raw = os.getenv("P2P_BAPI_PROXY_URLS", "").strip()
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
 def compute_effective_panel_cache_ttl(active_unique_books: int) -> float:
-    """Escala suavemente el TTL fresco (2.0s -> 4.0s) bajo alta presión multiusuario (>16 libros únicos)."""
-    if active_unique_books <= 16:
+    """Escala suavemente el TTL fresco (2.0s -> 6.0s) bajo carga multiusuario (>12 libros únicos)."""
+    if active_unique_books <= 12:
         return PANEL_CACHE_TTL_SECONDS
-    extra_ratio = min(1.0, float(active_unique_books - 16) / 16.0)
+    extra_ratio = min(1.0, float(active_unique_books - 12) / 20.0)
     return round(
         PANEL_CACHE_TTL_SECONDS
         + (PANEL_MAX_ADAPTIVE_CACHE_TTL_SECONDS - PANEL_CACHE_TTL_SECONDS) * extra_ratio,
@@ -126,10 +145,23 @@ def _get_shared_bapi_executor() -> ThreadPoolExecutor:
         return _BAPI_SHARED_EXECUTOR
 
 
-def _get_shared_public_binance_client() -> BinanceP2PClient:
-    """Retorna la instancia persistente Keep-Alive para consultas públicas BAPI."""
+_SHARED_PROXY_CLIENTS: dict[str, BinanceP2PClient] = {}
+
+
+def _get_shared_public_binance_client(route_key: tuple[Any, ...] | None = None) -> BinanceP2PClient:
+    """Retorna una instancia persistente Keep-Alive, rotando salidas si P2P_BAPI_PROXY_URLS está configurado."""
     global _SHARED_PUBLIC_CLIENT
+    pool = resolve_bapi_proxy_pool()
     with _SHARED_CLIENT_LOCK:
+        if pool:
+            idx = abs(hash(route_key)) % len(pool) if route_key is not None else 0
+            proxy_entry = pool[idx]
+            norm_proxy = "" if proxy_entry.lower() == "direct" else proxy_entry
+            client = _SHARED_PROXY_CLIENTS.get(norm_proxy)
+            if client is None:
+                client = BinanceP2PClient(proxy_url=norm_proxy or None)
+                _SHARED_PROXY_CLIENTS[norm_proxy] = client
+            return client
         if _SHARED_PUBLIC_CLIENT is None:
             _SHARED_PUBLIC_CLIENT = BinanceP2PClient()
         return _SHARED_PUBLIC_CLIENT
@@ -1632,7 +1664,7 @@ class SpreadMonitor:
             fiat,
             trade_type,
             tuple(sorted(pay_types)),
-            round(trans_amount_ves, -1),
+            round(trans_amount_ves, 2),
             bool(merchant_only),
             rows,
         )
@@ -1672,7 +1704,11 @@ class SpreadMonitor:
                     stale = _read_stale_panel_cache_locked(cache_key, time.monotonic())
                 return stale if stale is not None else (0, [], "error_fallback")
 
-        active_client: Any = _get_shared_public_binance_client() if client is None else client
+        active_client: Any = (
+            _get_shared_public_binance_client(route_key=breaker_key)
+            if client is None
+            else client
+        )
         ads: list[dict[str, Any]] = []
         raw_total = 0
         source_label = "binance_bapi"
