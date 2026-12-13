@@ -26,6 +26,7 @@ import {
   P2PPanelSortBy,
   P2PWatchPanelConfig,
   P2P_CLEAN_VIEW_STORAGE_KEY,
+  P2P_FOLLOWED_MERCHANTS_KEY,
   P2P_LAYOUT_ROWS_STORAGE_KEY,
   P2P_PANELS_STORAGE_KEY,
   P2P_PANEL_BANK_OPTIONS,
@@ -34,6 +35,7 @@ import {
   addP2PPanel,
   buildCalculatorAdHref,
   buildWebSocketLiveUrl,
+  clearAllPanelAlerts,
   computeAutoPanelGridStyle,
   computeNextPollDelayMs,
   createDefaultP2PPanels,
@@ -45,21 +47,70 @@ import {
   removeP2PPanel,
   resolveBoardAutoPair,
   resolvePanelActionDescriptor,
+  sanitizeFollowedMerchants,
   sanitizeStoredLayoutRows,
   sanitizeStoredP2PPanels,
   sanitizeStoredRefreshRateMs,
   setP2PPanelCount,
+  togglePanelAlerts,
   updateP2PPanel,
 } from "@/lib/p2p-panels";
 import {
   PositioningGoalRank,
   buildPositioningHudState,
+  evaluateCriticalAlertSound,
+  parseMerchantNickList,
 } from "@/lib/p2p-positioning";
 
 const P2P_MERCHANT_NICK_KEY = "p2p_merchant_nick_v1";
 const P2P_POSITIONING_GOAL_KEY = "p2p_positioning_goal_v1";
 const P2P_POSITIONING_ORG_KEY = "p2p_positioning_org_v1";
 const P2P_POSITIONING_HUD_OPEN_KEY = "p2p_positioning_hud_open_v1";
+const P2P_POSITIONING_SOUND_KEY = "p2p_positioning_sound_v1";
+const WS_STALE_FALLBACK_MS = 5500;
+const WS_HARD_RECONNECT_MS = 11000;
+
+function playCriticalAlertTone(severity: "MARGIN" | "OUTRANKED"): void {
+  if (typeof window === "undefined") return;
+  try {
+    const AudioCtx =
+      window.AudioContext ||
+      (window as unknown as { webkitAudioContext?: typeof AudioContext })
+        .webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      void ctx.resume().catch(() => null);
+    }
+    const now = ctx.currentTime;
+    const scheduleBeep = (startOffset: number, freq: number, duration: number) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.11, now + startOffset + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration + 0.02);
+    };
+
+    if (severity === "MARGIN") {
+      scheduleBeep(0, 880, 0.12);
+      scheduleBeep(0.15, 660, 0.16);
+    } else {
+      scheduleBeep(0, 740, 0.12);
+    }
+
+    window.setTimeout(() => {
+      void ctx.close().catch(() => null);
+    }, 600);
+  } catch {
+    // Ignorar si el navegador bloquea AudioContext antes de interacción
+  }
+}
 
 interface PinnedLegState {
   advNo: string;
@@ -179,8 +230,13 @@ export function P2PWatchBoard({
   const [hudOpen, setHudOpen] = useState<boolean>(true);
   const [hudMinimized, setHudMinimized] = useState<boolean>(false);
   const [hudShowAll, setHudShowAll] = useState<boolean>(false);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [followedNicks, setFollowedNicks] = useState<string[]>([]);
+  const [highlightedPanelId, setHighlightedPanelId] = useState<string | null>(null);
 
   const hydratedRef = useRef<boolean>(false);
+  const lastSoundAtRef = useRef<number>(0);
+  const lastSoundSigRef = useRef<string | null>(null);
   const wasLiveRef = useRef<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
   const panelsRef = useRef<P2PWatchPanelConfig[]>(panels);
@@ -188,11 +244,15 @@ export function P2PWatchBoard({
   const debouncedPanelsRef = useRef<P2PWatchPanelConfig[]>(debouncedPanels);
   debouncedPanelsRef.current = debouncedPanels;
   const pendingWsSyncAtRef = useRef<number | null>(null);
+  const lastWsSignalAtRef = useRef<number>(0);
+  const lastWatchdogFetchRef = useRef<number>(0);
   const latestReqRef = useRef<number>(0);
   const inFlightControllerRef = useRef<AbortController | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
   const expandBtnRef = useRef<HTMLButtonElement | null>(null);
   const desktopScrollerRef = useRef<HTMLDivElement | null>(null);
+  const panelElementRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const highlightTimerRef = useRef<number | null>(null);
 
   function scrollPanelsBy(direction: -1 | 1) {
     const el = desktopScrollerRef.current;
@@ -223,6 +283,14 @@ export function P2PWatchBoard({
       rawGoal === 2 || rawGoal === 3 || rawGoal === 5 ? rawGoal : 1;
     const initialOrg = window.localStorage.getItem(P2P_POSITIONING_ORG_KEY) !== "0";
     const initialHudOpen = window.localStorage.getItem(P2P_POSITIONING_HUD_OPEN_KEY) !== "0";
+    const initialSoundEnabled = window.localStorage.getItem(P2P_POSITIONING_SOUND_KEY) !== "0";
+    let initialFollowed: string[] = [];
+    try {
+      const rawFollowed = window.localStorage.getItem(P2P_FOLLOWED_MERCHANTS_KEY);
+      initialFollowed = rawFollowed ? sanitizeFollowedMerchants(JSON.parse(rawFollowed)) : [];
+    } catch {
+      initialFollowed = [];
+    }
 
     hydratedRef.current = true;
     setPanels(stored);
@@ -235,6 +303,8 @@ export function P2PWatchBoard({
     setGoalRank(initialGoal);
     setIgnorePromotedRank(initialOrg);
     setHudOpen(initialHudOpen);
+    setSoundEnabled(initialSoundEnabled);
+    setFollowedNicks(initialFollowed);
     setIsHydrated(true);
   }, []);
 
@@ -261,7 +331,7 @@ export function P2PWatchBoard({
     setResultsByPanelId((prev) => mergePanelResults(prev, [], panels));
   }, [panels]);
 
-  // Persistir preferencia de posicionamiento
+  // Persistir preferencia de posicionamiento y comerciantes seguidos
   useEffect(() => {
     if (!hydratedRef.current || typeof window === "undefined") return;
     try {
@@ -269,10 +339,14 @@ export function P2PWatchBoard({
       window.localStorage.setItem(P2P_POSITIONING_GOAL_KEY, String(goalRank));
       window.localStorage.setItem(P2P_POSITIONING_ORG_KEY, ignorePromotedRank ? "1" : "0");
       window.localStorage.setItem(P2P_POSITIONING_HUD_OPEN_KEY, hudOpen ? "1" : "0");
+      window.localStorage.setItem(
+        P2P_FOLLOWED_MERCHANTS_KEY,
+        JSON.stringify(followedNicks)
+      );
     } catch {
       // Ignorar errores de almacenamiento
     }
-  }, [merchantNick, goalRank, ignorePromotedRank, hudOpen]);
+  }, [merchantNick, goalRank, ignorePromotedRank, hudOpen, followedNicks]);
 
   function commitMerchantNick(raw: string) {
     const clean = raw.replace(/\s+/g, " ").trim().slice(0, 80);
@@ -459,13 +533,14 @@ export function P2PWatchBoard({
 
     ws.onopen = () => {
       if (closedByEffect) return;
+      lastWsSignalAtRef.current = Date.now();
       setWsConnected(true);
       sendSubscription();
       pingTimer = window.setInterval(() => {
         if (ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ action: "ping" }));
         }
-      }, 20000);
+      }, 15000);
     };
 
     ws.onmessage = (evt) => {
@@ -475,7 +550,12 @@ export function P2PWatchBoard({
           type?: string;
           panels?: PanelOrderbookResult[];
         };
+        if (msg?.type === "pong" || msg?.type === "connected") {
+          lastWsSignalAtRef.current = Date.now();
+          return;
+        }
         if (msg?.type === "panels_update" && Array.isArray(msg.panels)) {
+          lastWsSignalAtRef.current = Date.now();
           const incomingPanels = msg.panels;
           if (pendingWsSyncAtRef.current !== null) {
             const nowMs =
@@ -532,6 +612,27 @@ export function P2PWatchBoard({
       if (wsRef.current === ws) wsRef.current = null;
     };
   }, [isHydrated, refreshRateMs, wsRetryNonce]);
+
+  // Watchdog anti-congelamiento: si WebSocket no entrega actualización ni pong en >5.5s, activa respaldo HTTP y reconecta si supera 11s
+  useEffect(() => {
+    if (!isHydrated || !wsConnected || refreshRateMs <= 0) return;
+    const timer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      const now = Date.now();
+      const silenceMs = now - lastWsSignalAtRef.current;
+      if (silenceMs >= WS_STALE_FALLBACK_MS && now - lastWatchdogFetchRef.current >= 2200) {
+        lastWatchdogFetchRef.current = now;
+        void fetchAllPanels(debouncedPanelsRef.current, { isBackground: true });
+      }
+      if (silenceMs >= WS_HARD_RECONNECT_MS) {
+        lastWsSignalAtRef.current = now;
+        setWsRetryNonce((n) => n + 1);
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [fetchAllPanels, isHydrated, refreshRateMs, wsConnected]);
 
   // Sincronizar cambios de filtros sobre el WebSocket abierto sin disparar POST HTTP ni spinner
   useEffect(() => {
@@ -660,12 +761,94 @@ export function P2PWatchBoard({
     ]
   );
 
-  const cleanMerchantNick = merchantNick.trim().toLowerCase();
+  const ownNicks = useMemo(
+    () => parseMerchantNickList(merchantNick),
+    [merchantNick]
+  );
+  const ownNickSet = useMemo(
+    () => new Set(ownNicks.map((n) => n.toLowerCase())),
+    [ownNicks]
+  );
+  const followedNickSet = useMemo(
+    () => new Set(followedNicks.map((n) => n.toLowerCase())),
+    [followedNicks]
+  );
+  const cleanMerchantNick = ownNicks.length > 0 ? ownNicks[0].toLowerCase() : "";
+
+  useEffect(() => {
+    if (!hydratedRef.current || typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(P2P_POSITIONING_SOUND_KEY, soundEnabled ? "1" : "0");
+    } catch {
+      // Ignorar si almacenamiento local está restringido
+    }
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    if (!isHydrated || ownNickSet.size === 0) return;
+    const decision = evaluateCriticalAlertSound({
+      primaryAlert: hudState.primaryAlert,
+      soundEnabled,
+      isPaused: refreshRateMs <= 0,
+      nowMs: Date.now(),
+      lastPlayedAtMs: lastSoundAtRef.current,
+      lastSignature: lastSoundSigRef.current,
+    });
+    if (decision.shouldPlay && decision.severity) {
+      lastSoundAtRef.current = Date.now();
+      lastSoundSigRef.current = decision.signature;
+      playCriticalAlertTone(decision.severity);
+    }
+  }, [isHydrated, ownNickSet.size, hudState.primaryAlert, soundEnabled, refreshRateMs]);
+  const hasExplicitWatchFilter = useMemo(
+    () => panels.some((p) => Boolean(p.alertsEnabled)),
+    [panels]
+  );
 
   const gridStyle = useMemo(
     () => computeAutoPanelGridStyle(panels.length, layoutRows),
     [panels.length, layoutRows]
   );
+
+  useEffect(() => {
+    if (layoutRows === 2 && desktopScrollerRef.current) {
+      desktopScrollerRef.current.scrollLeft = 0;
+    }
+  }, [layoutRows]);
+
+  function handleToggleFollowMerchant(rawNick: string) {
+    const clean = rawNick.replace(/\s+/g, " ").trim().slice(0, 80);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    setFollowedNicks((prev) => {
+      const exists = prev.some((n) => n.toLowerCase() === key);
+      if (exists) {
+        return prev.filter((n) => n.toLowerCase() !== key);
+      }
+      return sanitizeFollowedMerchants([...prev, clean]);
+    });
+  }
+
+  function focusPanelFromHud(panelId: string, panelIndex: number) {
+    if (panelIndex >= 0 && panelIndex < panelsRef.current.length) {
+      setActiveMobilePanelIdx(panelIndex);
+    }
+    setHighlightedPanelId(panelId);
+    if (highlightTimerRef.current !== null && typeof window !== "undefined") {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    if (typeof window !== "undefined") {
+      highlightTimerRef.current = window.setTimeout(() => {
+        setHighlightedPanelId((cur) => (cur === panelId ? null : cur));
+      }, 2400);
+      window.requestAnimationFrame(() => {
+        const el = panelElementRefs.current[panelId];
+        if (el && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+        }
+      });
+    }
+  }
 
   function handleAddPanel() {
     setPanels((prev) => {
@@ -761,8 +944,9 @@ export function P2PWatchBoard({
     }
   }
 
-  function renderSinglePanel(panel: P2PWatchPanelConfig) {
-    const panelDesc = `${panel.bank === "Todos" ? "Todos pagos" : panel.bank} (${
+  function renderSinglePanel(panel: P2PWatchPanelConfig, panelIndex: number) {
+    const panelTag = `P${panelIndex + 1}`;
+    const panelDesc = `${panelTag} ${panel.bank === "Todos" ? "Todos pagos" : panel.bank} (${
       panel.tradeType === "BUY" ? "Comprar" : "Vender"
     })`;
     const rawPanelResult = resultsByPanelId[panel.id];
@@ -772,6 +956,10 @@ export function P2PWatchBoard({
         rawPanelResult.trade_type === panel.tradeType
     );
     const displayResult = hasMatchingResult ? rawPanelResult : undefined;
+    const isStalePanel = displayResult?.source === "stale_cache";
+    const isPanelWatched = Boolean(panel.alertsEnabled);
+    const isPanelMutedByWatch = hasExplicitWatchFilter && !isPanelWatched;
+    const isPanelHighlighted = highlightedPanelId === panel.id;
     const ads = displayResult?.ads ?? [];
     const panelPos = hudState.byPanelId[panel.id];
     const actionDesc = resolvePanelActionDescriptor(panel.tradeType, perspective);
@@ -786,11 +974,11 @@ export function P2PWatchBoard({
     const isTwoRow = layoutRows === 2;
     const minAvailableTime = displayResult?.min_available_time_min ?? null;
 
-    const myRankPillEl = cleanMerchantNick && panelPos ? (
+    const myRankPillEl = ownNickSet.size > 0 && panelPos ? (
       panelPos.myRank !== null ? (
         <span
           title={panelPos.actionHint}
-          className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold tabular-nums shrink-0 ${
+          className={`px-1 py-0.5 rounded text-[9px] font-mono font-bold tabular-nums shrink-0 ${
             panelPos.kind === "MARGIN_ALERT"
               ? "bg-rose-600 text-white"
               : panelPos.kind === "OUTRANKED" || panelPos.kind === "TIE_OUTRANKED"
@@ -798,12 +986,12 @@ export function P2PWatchBoard({
               : "bg-cyan-400 text-black"
           }`}
         >
-          Tú: #{panelPos.myRank}
+          Tú:#{panelPos.myRank}
         </span>
       ) : (
         <span
-          title="Tu usuario no aparece en el Top 20 de este filtro"
-          className="px-1.5 py-0.5 rounded bg-[#111722] border border-[#2d384c] text-[9.5px] font-mono text-slate-400 shrink-0"
+          title="Ninguno de tus nicks aparece en el Top 20 de este filtro"
+          className="px-1 py-0.5 rounded bg-[#111722] border border-[#2d384c] text-[9px] font-mono text-slate-400 shrink-0"
         >
           --
         </span>
@@ -829,7 +1017,7 @@ export function P2PWatchBoard({
               updateP2PPanel(prev, panel.id, { tradeType: "BUY" })
             )
           }
-          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+          className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold transition-colors cursor-pointer ${
             panel.tradeType === "BUY"
               ? "bg-emerald-500 text-black font-bold"
               : "text-slate-300 hover:text-white"
@@ -850,7 +1038,7 @@ export function P2PWatchBoard({
               updateP2PPanel(prev, panel.id, { tradeType: "SELL" })
             )
           }
-          className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+          className={`px-1.5 py-0.5 rounded-md text-[10.5px] font-semibold transition-colors cursor-pointer ${
             panel.tradeType === "SELL"
               ? "bg-rose-500 text-white font-bold"
               : "text-slate-300 hover:text-white"
@@ -865,14 +1053,38 @@ export function P2PWatchBoard({
       <div className="flex items-center gap-0.5 shrink-0">
         <button
           type="button"
+          aria-pressed={isPanelWatched}
+          onClick={() => setPanels((prev) => togglePanelAlerts(prev, panel.id))}
+          aria-label={`Alertas HUD para ${panelDesc}`}
+          title={
+            isPanelWatched
+              ? "Alertas activas solo en este/estos panel(es) fijados (clic para soltar)"
+              : isPanelMutedByWatch
+              ? "Silenciado (tienes otros paneles fijados). Clic para incluir este panel"
+              : "Fijar alertas HUD en este panel (silencia los demás automáticamente)"
+          }
+          className={`p-0.5 rounded bg-[#111722] border transition-colors cursor-pointer ${
+            isPanelWatched
+              ? "!bg-amber-500 border-amber-400 text-slate-950 font-bold"
+              : isPanelMutedByWatch
+              ? "border-[#263042] text-slate-500 opacity-65 hover:opacity-100 hover:text-white"
+              : "border-[#2c3648] text-slate-300 hover:text-amber-300 hover:bg-[#1e2738]"
+          }`}
+        >
+          <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+            {isPanelMutedByWatch ? "notifications_off" : "notifications_active"}
+          </span>
+        </button>
+        <button
+          type="button"
           onClick={() => setPanels((prev) => duplicateP2PPanel(prev, panel.id))}
           disabled={panels.length >= MAX_P2P_PANELS}
           aria-label={`Duplicar ${panelDesc}`}
           title="Duplicar este panel"
-          className="p-1 rounded-md bg-[#111722] border border-[#2c3648] text-slate-300 hover:text-white hover:bg-[#1e2738] disabled:opacity-40 transition-colors cursor-pointer"
+          className="p-0.5 rounded bg-[#111722] border border-[#2c3648] text-slate-300 hover:text-white hover:bg-[#1e2738] disabled:opacity-40 transition-colors cursor-pointer"
         >
           <span
-            className="material-symbols-outlined text-[13px]"
+            className="material-symbols-outlined text-[12px]"
             aria-hidden="true"
           >
             content_copy
@@ -884,10 +1096,10 @@ export function P2PWatchBoard({
           disabled={panels.length <= 1}
           aria-label={`Cerrar ${panelDesc}`}
           title="Quitar panel"
-          className="p-1 rounded-md bg-[#111722] border border-[#2c3648] text-slate-300 hover:text-white hover:bg-rose-600 hover:border-rose-500 disabled:opacity-30 transition-colors cursor-pointer"
+          className="p-0.5 rounded bg-[#111722] border border-[#2c3648] text-slate-300 hover:text-white hover:bg-rose-600 hover:border-rose-500 disabled:opacity-30 transition-colors cursor-pointer"
         >
           <span
-            className="material-symbols-outlined text-[14px]"
+            className="material-symbols-outlined text-[12px]"
             aria-hidden="true"
           >
             close
@@ -1045,21 +1257,21 @@ export function P2PWatchBoard({
             })
           )
         }
-        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono inline-flex items-center gap-0.5 transition-colors cursor-pointer shrink-0 ${
+        className={`p-1 rounded border text-[10px] font-mono inline-flex items-center justify-center transition-colors cursor-pointer shrink-0 ${
           panel.merchantOnly
             ? "bg-amber-500 border-amber-400 text-slate-950 font-bold"
             : "bg-[#111722] border-[#2d384c] text-slate-300 hover:text-white hover:border-[#435370]"
         }`}
       >
         <span
-          className={`material-symbols-outlined text-[12px] ${
+          className={`material-symbols-outlined text-[13px] ${
             panel.merchantOnly ? "text-slate-950" : "text-amber-400"
           }`}
           aria-hidden="true"
         >
           verified
         </span>
-        <span>Verif.</span>
+        <span className="sr-only">Verificados</span>
       </button>
     );
 
@@ -1076,7 +1288,7 @@ export function P2PWatchBoard({
             })
           )
         }
-        className={`px-1.5 py-0.5 rounded border text-[10px] font-mono transition-colors cursor-pointer shrink-0 ${
+        className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono transition-colors cursor-pointer shrink-0 ${
           panel.hidePromoted
             ? "bg-sky-600 border-sky-500 text-white font-bold"
             : "bg-[#111722] border-[#2d384c] text-slate-300 hover:text-white hover:border-[#435370]"
@@ -1086,20 +1298,58 @@ export function P2PWatchBoard({
       </button>
     );
 
+    const panelTagBadgeEl = (
+      <span
+        className={`px-1 py-0.5 rounded text-[9px] font-mono font-bold tabular-nums shrink-0 ${
+          isPanelHighlighted
+            ? "bg-cyan-400 text-black"
+            : isPanelWatched
+            ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+            : "bg-[#111722] text-slate-400 border border-[#263042]"
+        }`}
+        title={panelDesc}
+      >
+        {panelTag}
+      </span>
+    );
+
+    const staleBadgeEl = isStalePanel ? (
+      <span
+        className="px-1 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 inline-flex items-center shrink-0"
+        title="Respaldo reciente en caché mientras Binance recupera señal fresca"
+      >
+        <span className="material-symbols-outlined text-[11px]" aria-hidden="true">
+          cached
+        </span>
+        <span className="sr-only">Caché</span>
+      </span>
+    ) : null;
+
     return (
       <div
         key={panel.id}
-        className={`p2p-panel-container rounded-xl bg-[#0e131c] border-2 border-[#313e54] border-t-[3px] ${
+        data-panel-id={panel.id}
+        ref={(el) => {
+          panelElementRefs.current[panel.id] = el;
+        }}
+        className={`p2p-panel-container rounded-xl bg-[#0e131c] border-2 ${
+          isPanelHighlighted
+            ? "border-cyan-400 ring-2 ring-cyan-400/50"
+            : "border-[#313e54]"
+        } border-t-[3px] ${
           panel.tradeType === "BUY"
             ? "border-t-emerald-500"
             : "border-t-rose-500"
-        } flex flex-col overflow-hidden ${isExpanded ? "h-full min-h-0" : ""}`}
+        } flex flex-col overflow-hidden transition-[border-color,box-shadow] duration-200 ${
+          isExpanded ? "h-full min-h-0" : ""
+        }`}
       >
         {isCleanView ? (
-          <div className="px-2.5 py-1.5 bg-[#171f2e] border-b-2 border-[#313e54] flex items-center justify-between gap-1.5 shrink-0">
-            <div className="flex items-center gap-1.5 min-w-0">
+          <div className="px-2 py-1.5 bg-[#171f2e] border-b-2 border-[#313e54] flex items-center justify-between gap-1 shrink-0">
+            <div className="flex items-center gap-1 min-w-0 flex-1">
+              {panelTagBadgeEl}
               <span
-                className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
+                className={`px-1 py-0.5 rounded text-[9.5px] font-bold shrink-0 ${
                   panel.tradeType === "BUY"
                     ? "bg-emerald-500 text-black"
                     : "bg-rose-500 text-white"
@@ -1109,21 +1359,22 @@ export function P2PWatchBoard({
               </span>
               {panel.bank !== "Todos" && (
                 <span className="shrink-0">
-                  <BankLogo bankName={panel.bank} size={14} />
+                  <BankLogo bankName={panel.bank} size={13} />
                 </span>
               )}
-              <span className="text-[11px] font-medium text-slate-100 truncate">
+              <span className="text-[10.5px] font-medium text-slate-100 truncate min-w-0">
                 {panel.bank === "Todos" ? "Todos" : panel.bank}
               </span>
               {panel.maxTimeMin !== null && (
-                <span className="text-[10px] font-mono text-amber-400 font-bold shrink-0">
+                <span className="text-[9.5px] font-mono text-amber-400 font-bold shrink-0">
                   ≤{panel.maxTimeMin}m
                 </span>
               )}
             </div>
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex items-center gap-1 shrink-0">
+              {staleBadgeEl}
               {myRankPillEl}
-              <span className="text-[11px] font-mono font-bold text-white tabular-nums">
+              <span className="text-[10.5px] font-mono font-bold text-white tabular-nums">
                 {displayResult && displayResult.best_price > 0
                   ? `Bs. ${formatP2PRate(displayResult.best_price)}`
                   : "—"}
@@ -1131,54 +1382,72 @@ export function P2PWatchBoard({
             </div>
           </div>
         ) : isTwoRow ? (
-          /* Cabecera compacta (2 filas de filtros + 1 línea métricas) para aprovechar altura en grid de 2 filas */
+          /* Cabecera compacta sin colisiones para 2 filas (228px-303px) */
           <div className="p-2 bg-[#171f2e] border-b-2 border-[#313e54] space-y-1.5 shrink-0">
-            <div className="flex items-center gap-1.5 min-w-0">
-              {sideTabsEl}
-              <div className="w-[66px] shrink-0">{assetSelectEl}</div>
-              <div className="flex-1 min-w-[70px]">{amountInputEl}</div>
+            <div className="flex items-center justify-between gap-1 min-w-0">
+              <div className="flex items-center gap-1 min-w-0">
+                {panelTagBadgeEl}
+                {sideTabsEl}
+              </div>
               {copyCloseEl}
             </div>
 
-            <div className="flex items-center gap-1 flex-wrap">
-              {bankSelectEl}
-              <div className="w-[68px] shrink-0">{timeSelectEl}</div>
-              <div className="w-[64px] shrink-0">{sortSelectEl}</div>
-              {verifBtnEl}
-              {noPromoBtnEl}
+            <div className="grid grid-cols-12 gap-1 items-center">
+              <div className="col-span-5">{assetSelectEl}</div>
+              <div className="col-span-7">{amountInputEl}</div>
             </div>
 
-            <div className="pt-1 border-t border-[#283449] flex items-center justify-between gap-1.5 text-[10px] font-mono tabular-nums">
-              <div className="flex items-center gap-1 min-w-0">
-                <span className="font-semibold text-slate-300 truncate">
+            <div className="grid grid-cols-12 gap-1 items-center">
+              <div className="col-span-7 flex items-center min-w-0">{bankSelectEl}</div>
+              <div className="col-span-5">{timeSelectEl}</div>
+            </div>
+
+            <div className="flex items-center justify-between gap-1">
+              <div className="min-w-0 flex-1">{sortSelectEl}</div>
+              <div className="flex items-center gap-1 shrink-0">
+                {verifBtnEl}
+                {noPromoBtnEl}
+              </div>
+            </div>
+
+            <div className="pt-1 border-t border-[#283449] flex flex-col gap-0.5 text-[10px] font-mono tabular-nums">
+              <div className="flex items-center justify-between gap-1 min-w-0">
+                <span className="font-semibold text-slate-300 truncate min-w-0">
                   {actionDesc.badgeLabel}
                 </span>
-                {myRankPillEl}
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <span className="text-white font-bold">
+                <span className="text-white font-bold shrink-0">
                   {displayResult && displayResult.best_price > 0
                     ? `Bs. ${formatP2PRate(displayResult.best_price)}`
                     : "—"}
                 </span>
-                <span className="text-slate-500">·</span>
-                <span className="text-slate-300">
+              </div>
+              <div className="flex items-center justify-between gap-1 text-slate-300 min-w-0">
+                <div className="flex items-center gap-1 min-w-0 truncate">
+                  {myRankPillEl}
+                  {staleBadgeEl}
+                  <span className="truncate">
+                    {displayResult
+                      ? `${displayResult.visible_liquidity_crypto.toLocaleString("es-VE", {
+                          maximumFractionDigits: 0,
+                        })} ${displayResult.asset || panel.asset}`
+                      : "—"}
+                  </span>
+                </div>
+                <span className="shrink-0">
                   {displayResult
-                    ? `${displayResult.visible_liquidity_crypto.toLocaleString("es-VE", {
-                        maximumFractionDigits: 0,
-                      })} ${displayResult.asset || panel.asset} · ${displayResult.verified_count}V/${displayResult.unverified_count}NV`
+                    ? `${displayResult.verified_count}V/${displayResult.unverified_count}NV`
                     : "..."}
                 </span>
               </div>
             </div>
           </div>
         ) : (
-          /* Cabecera estándar en 1 fila continua */
-          <div className="p-2.5 bg-[#171f2e] border-b-2 border-[#313e54] space-y-2 shrink-0">
-            <div className="flex items-center justify-between gap-1.5">
-              <div className="flex items-center gap-1.5 min-w-0">
+          /* Cabecera estándar en 1 fila continua (sin solapamiento entre Comprar/Vender y botones) */
+          <div className="p-2 bg-[#171f2e] border-b-2 border-[#313e54] space-y-1.5 shrink-0">
+            <div className="flex items-center justify-between gap-1 min-w-0">
+              <div className="flex items-center gap-1 min-w-0">
+                {panelTagBadgeEl}
                 {sideTabsEl}
-                {myRankPillEl}
               </div>
               {copyCloseEl}
             </div>
@@ -1204,8 +1473,8 @@ export function P2PWatchBoard({
             </div>
 
             <div className="pt-1.5 border-t border-[#283449] flex flex-col gap-1 text-[10px] font-mono tabular-nums">
-              <div className="flex items-center justify-between gap-1">
-                <span className="font-semibold text-slate-300 truncate">
+              <div className="flex items-center justify-between gap-1 min-w-0">
+                <span className="font-semibold text-slate-300 truncate min-w-0">
                   {actionDesc.badgeLabel}
                 </span>
                 <span className="text-white font-bold shrink-0">
@@ -1214,18 +1483,22 @@ export function P2PWatchBoard({
                     : "—"}
                 </span>
               </div>
-              <div className="flex items-center justify-between gap-1 text-slate-300">
-                <span title="Liquidez disponible visible en este panel">
-                  Liq:{" "}
-                  <strong className="text-white">
-                    {displayResult
-                      ? `${displayResult.visible_liquidity_crypto.toLocaleString("es-VE", {
-                          maximumFractionDigits: 0,
-                        })} ${displayResult.asset || panel.asset}`
-                      : "—"}
-                  </strong>
-                </span>
-                <span title="Comerciantes verificados (V) vs no verificados (NV) y total de anuncios">
+              <div className="flex items-center justify-between gap-1 text-slate-300 min-w-0">
+                <div className="flex items-center gap-1 min-w-0 truncate" title="Liquidez disponible visible en este panel">
+                  {myRankPillEl}
+                  {staleBadgeEl}
+                  <span className="truncate">
+                    {ownNickSet.size === 0 && !isStalePanel ? "Liq: " : ""}
+                    <strong className="text-white">
+                      {displayResult
+                        ? `${displayResult.visible_liquidity_crypto.toLocaleString("es-VE", {
+                            maximumFractionDigits: 0,
+                          })} ${displayResult.asset || panel.asset}`
+                        : "—"}
+                    </strong>
+                  </span>
+                </div>
+                <span className="shrink-0" title="Comerciantes verificados (V) vs no verificados (NV) y total de anuncios">
                   {displayResult
                     ? `${displayResult.verified_count}V/${displayResult.unverified_count}NV · ${displayResult.total_ads.toLocaleString("es-VE")} an.`
                     : "..."}
@@ -1319,10 +1592,9 @@ export function P2PWatchBoard({
                 asset: ad.asset || panel.asset,
               });
 
-              const isMine = Boolean(
-                cleanMerchantNick &&
-                  ad.nick_name.trim().toLowerCase() === cleanMerchantNick
-              );
+              const lowerNick = ad.nick_name.trim().toLowerCase();
+              const isMine = ownNickSet.has(lowerNick);
+              const isFollowed = !isMine && followedNickSet.has(lowerNick);
               const isPinned =
                 actionDesc.leg === "BUY"
                   ? pinnedBuy?.advNo === ad.adv_no
@@ -1348,6 +1620,8 @@ export function P2PWatchBoard({
                   } ${
                     isMine
                       ? "!border-cyan-400 !bg-cyan-950/35 ring-1 ring-cyan-400/50"
+                      : isFollowed
+                      ? "!border-violet-400 !bg-violet-950/35 ring-1 ring-violet-400/50"
                       : isPromo
                       ? "!border-amber-500 !bg-[#231d12]"
                       : isPinned
@@ -1355,11 +1629,16 @@ export function P2PWatchBoard({
                       : ""
                   }`}
                 >
-                  {(isPromo || isMine) && (
+                  {(isPromo || isMine || isFollowed) && (
                     <div className="flex items-center justify-between gap-1 flex-wrap">
                       {isMine && (
                         <span className="px-1.5 py-0.2 rounded bg-cyan-400 text-[9px] font-mono font-bold uppercase tracking-wider text-black">
                           {panelPos?.myRank ? `TÚ · #${panelPos.myRank}` : "TÚ"}
+                        </span>
+                      )}
+                      {isFollowed && (
+                        <span className="px-1.5 py-0.2 rounded bg-violet-500 text-[9px] font-mono font-bold uppercase tracking-wider text-white">
+                          Seguido · #{adIdx + 1}
                         </span>
                       )}
                       {isPromo && (
@@ -1539,7 +1818,37 @@ export function P2PWatchBoard({
                       )}
                     </div>
 
-                    <div className="flex items-center justify-end gap-1.5">
+                    <div className="flex items-center justify-end gap-1">
+                      {!isMine && (
+                        <button
+                          type="button"
+                          aria-pressed={isFollowed}
+                          aria-label={
+                            isFollowed
+                              ? `Dejar de seguir visualmente a ${ad.nick_name}`
+                              : `Seguir visualmente a ${ad.nick_name} en el tablero`
+                          }
+                          title={
+                            isFollowed
+                              ? "Comerciante fijado visualmente (clic para soltar)"
+                              : "Seguir visualmente a este comerciante (sin alertas)"
+                          }
+                          onClick={() => handleToggleFollowMerchant(ad.nick_name)}
+                          className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
+                            isFollowed
+                              ? "bg-violet-500 text-white border-violet-400"
+                              : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-violet-300 hover:border-violet-400/60"
+                          }`}
+                        >
+                          <span
+                            className="material-symbols-outlined text-[12px]"
+                            aria-hidden="true"
+                          >
+                            {isFollowed ? "visibility" : "person_add"}
+                          </span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         aria-pressed={isPinned}
@@ -1662,27 +1971,31 @@ export function P2PWatchBoard({
           >
             view_column
           </span>
-          <h2 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
+          <h2 className="text-sm font-bold text-white flex items-center gap-1.5">
             <span>Libro de anuncios</span>
-            <span className="px-2 py-0.5 rounded bg-[#232c3d] border border-[#3a4760] text-slate-100 text-[10px] font-mono font-bold tabular-nums">
-              {panels.length} {panels.length === 1 ? "panel" : "paneles"}
+            <span
+              title={`${panels.length} ${panels.length === 1 ? "panel activo" : "paneles activos"}`}
+              className="px-1.5 py-0.5 rounded bg-[#232c3d] border border-[#3a4760] text-slate-100 text-[10px] font-mono font-bold tabular-nums"
+            >
+              {panels.length}
             </span>
           </h2>
           {!isPaused ? (
             <span
-              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-emerald-500 border border-emerald-400 text-[10px] font-mono font-bold text-black tabular-nums"
-              title="Señal en tiempo real y última latencia medida"
+              className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500 border border-emerald-400 text-[10px] font-mono font-bold text-black tabular-nums"
+              title={`Señal en tiempo real${lastWsSyncClock ? ` · Última sincronización: ${lastWsSyncClock}` : ""}${
+                lastLatencyMs !== null ? ` · ${lastLatencyMs}ms` : ""
+              }`}
             >
               <span className="w-1.5 h-1.5 rounded-full bg-black animate-pulse motion-reduce:animate-none" />
-              <span>
-                En vivo
-                {lastWsSyncClock ? ` · ${lastWsSyncClock}` : ""}
-                {lastLatencyMs !== null ? ` · ${lastLatencyMs}ms` : ""}
-              </span>
+              <span>En vivo</span>
+              {lastWsSyncClock && (
+                <span className="sr-only">{lastWsSyncClock}</span>
+              )}
             </span>
           ) : (
             <span
-              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-amber-500 border border-amber-400 text-[10px] font-mono font-bold text-slate-950 tabular-nums"
+              className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500 border border-amber-400 text-[10px] font-mono font-bold text-slate-950 tabular-nums"
               title="Actualización automática en pausa; usa Reanudar o Actualizar ahora"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-slate-950" />
@@ -1691,8 +2004,8 @@ export function P2PWatchBoard({
           )}
         </div>
 
-        {/* Controles: Nick + Meta + Cantidad + Agregar + 1/2 filas + Vista limpia + Pausa/Reanudar + Actualizar + Scroll TV + Pantalla completa + Simular */}
-        <div className="flex items-center gap-1.5 flex-wrap">
+        {/* Controles compactos con iconos + tooltips accesibles */}
+        <div className="flex items-center gap-1 flex-wrap">
           <div className="inline-flex items-center rounded-lg bg-[#151c27] border border-[#313e54] p-0.5 gap-1">
             <label htmlFor="p2p-merchant-nick-input" className="sr-only">
               Tu usuario comerciante Binance P2P
@@ -1711,9 +2024,9 @@ export function P2PWatchBoard({
                   commitMerchantNick(nickDraft);
                 }
               }}
-              placeholder="Tu nick Binance..."
-              title="Tu alias de comerciante en Binance P2P para detectar posición y alertas"
-              className="w-28 sm:w-32 px-2 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] focus:border-cyan-400 focus:outline-none text-[10.5px] font-mono text-white placeholder:text-slate-500"
+              placeholder="Nick(s)..."
+              title="Tu(s) alias de comerciante en Binance P2P (separa varios con coma) para detectar posición y alertas"
+              className="w-24 sm:w-28 px-1.5 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] focus:border-cyan-400 focus:outline-none text-[10.5px] font-mono text-white placeholder:text-slate-500"
             />
             {nickDraft.trim() !== merchantNick && (
               <button
@@ -1732,36 +2045,50 @@ export function P2PWatchBoard({
               value={goalRank}
               onChange={(e) => setGoalRank(Number(e.target.value) as PositioningGoalRank)}
               title="Meta de posicionamiento para calcular recomendación"
-              className="px-1.5 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] text-[10.5px] font-mono font-bold text-cyan-300 cursor-pointer"
+              className="px-1 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] text-[10.5px] font-mono font-bold text-cyan-300 cursor-pointer"
             >
-              <option value={1}>Meta #1</option>
-              <option value={2}>Meta #2</option>
-              <option value={3}>Meta #3</option>
+              <option value={1}>#1</option>
+              <option value={2}>#2</option>
+              <option value={3}>#3</option>
               <option value={5}>Top 5</option>
             </select>
             <button
               type="button"
               aria-pressed={ignorePromotedRank}
+              aria-label={ignorePromotedRank ? "Modo Orgánico (ignora promocionados)" : "Modo Global (incluye promocionados)"}
               onClick={() => setIgnorePromotedRank((v) => !v)}
-              title="Orgánico ignora anuncios promocionados; Global incluye todos"
-              className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors cursor-pointer ${
+              title={
+                ignorePromotedRank
+                  ? "Orgánico: ignora anuncios promocionados al calcular tu posición (clic para Global)"
+                  : "Global: incluye anuncios promocionados al calcular tu posición (clic para Orgánico)"
+              }
+              className={`px-1.5 py-0.5 rounded text-[10px] font-mono inline-flex items-center gap-0.5 transition-colors cursor-pointer ${
                 ignorePromotedRank
                   ? "bg-sky-600 text-white font-bold"
                   : "text-slate-300 hover:text-white"
               }`}
             >
-              {ignorePromotedRank ? "Orgánico" : "Global"}
+              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
+                {ignorePromotedRank ? "verified_user" : "public"}
+              </span>
+              <span>{ignorePromotedRank ? "Org." : "All"}</span>
+              <span className="sr-only">{ignorePromotedRank ? "Orgánico" : "Global"}</span>
             </button>
             {cleanMerchantNick && (
               <button
                 type="button"
                 aria-pressed={hudOpen}
+                aria-label="Mostrar u ocultar ventana flotante HUD de posicionamiento"
                 onClick={() => {
                   setHudOpen((prev) => !prev);
                   setHudMinimized(false);
                 }}
-                title="Mostrar u ocultar ventana flotante de posicionamiento"
-                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold cursor-pointer ${
+                title={
+                  hudState.summary.isFilteredByWatch
+                    ? `HUD · Vigilando ${hudState.summary.watchedCount} de ${panels.length} paneles (los demás silenciados)`
+                    : "Mostrar u ocultar ventana flotante de posicionamiento (HUD)"
+                }
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold inline-flex items-center gap-0.5 cursor-pointer tabular-nums ${
                   hudState.summary.marginAlertCount > 0
                     ? "bg-rose-600 text-white"
                     : hudState.summary.outrankedCount > 0
@@ -1769,7 +2096,27 @@ export function P2PWatchBoard({
                     : "bg-cyan-400 text-black"
                 }`}
               >
-                HUD {hudState.summary.actionableCount > 0 ? `(${hudState.summary.actionableCount})` : "OK"}
+                <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+                  radar
+                </span>
+                <span>{hudState.summary.actionableCount > 0 ? hudState.summary.actionableCount : "OK"}</span>
+                {hudState.summary.isFilteredByWatch && (
+                  <span className="text-[9px]">{hudState.summary.watchedCount}🔔</span>
+                )}
+              </button>
+            )}
+            {followedNicks.length > 0 && (
+              <button
+                type="button"
+                aria-label={`Dejar de seguir ${followedNicks.length} competidor(es)`}
+                onClick={() => setFollowedNicks([])}
+                title={`Siguiendo visualmente (${followedNicks.join(", ")}). Clic para limpiar lista`}
+                className="px-1.5 py-0.5 rounded bg-violet-500/25 border border-violet-400/50 text-violet-200 hover:bg-violet-500/40 text-[10px] font-mono font-semibold inline-flex items-center gap-0.5 cursor-pointer tabular-nums"
+              >
+                <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+                  visibility
+                </span>
+                <span>{followedNicks.length}×</span>
               </button>
             )}
           </div>
@@ -1779,18 +2126,24 @@ export function P2PWatchBoard({
             aria-label="Cantidad rápida de paneles P2P"
             className="inline-flex items-center rounded-lg bg-[#151c27] border border-[#313e54] p-0.5 gap-0.5"
           >
-            <span className="px-1.5 text-[10px] font-mono text-slate-300 hidden sm:inline">
-              Paneles:
+            <span
+              className="material-symbols-outlined text-[14px] text-slate-400 px-1 hidden sm:inline"
+              title="Cantidad rápida de paneles"
+              aria-hidden="true"
+            >
+              view_week
             </span>
             {PANEL_COUNT_PRESETS.map((countPreset) => (
               <button
                 key={countPreset}
                 type="button"
                 aria-pressed={panels.length === countPreset}
+                aria-label={`Mostrar ${countPreset} paneles`}
+                title={`Mostrar ${countPreset} paneles`}
                 onClick={() =>
                   setPanels((prev) => setP2PPanelCount(prev, countPreset))
                 }
-                className={`px-2 py-0.5 rounded text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
+                className={`px-1.5 py-0.5 rounded text-[11px] font-mono tabular-nums transition-colors cursor-pointer ${
                   panels.length === countPreset
                     ? "bg-primary-container text-on-primary font-bold"
                     : "text-slate-300 hover:text-white hover:bg-[#222d40]"
@@ -1805,7 +2158,9 @@ export function P2PWatchBoard({
             type="button"
             onClick={handleAddPanel}
             disabled={panels.length >= MAX_P2P_PANELS}
-            className="px-2.5 py-1 rounded-lg bg-[#1c2433] hover:bg-[#273348] border border-[#33415a] text-xs font-mono font-semibold text-white inline-flex items-center gap-1 disabled:opacity-40 transition-colors cursor-pointer"
+            aria-label="Agregar un nuevo panel P2P"
+            title={`Agregar panel (${panels.length}/${MAX_P2P_PANELS})`}
+            className="px-2 py-1 rounded-lg bg-[#1c2433] hover:bg-[#273348] border border-[#33415a] text-xs font-mono font-semibold text-white inline-flex items-center gap-0.5 disabled:opacity-40 transition-colors cursor-pointer"
           >
             <span
               className="material-symbols-outlined text-[15px] text-primary"
@@ -1813,10 +2168,10 @@ export function P2PWatchBoard({
             >
               add
             </span>
-            <span>Panel</span>
+            <span className="sr-only">Agregar panel</span>
           </button>
 
-          {/* Selector opcional de partición 1 fila / 2 filas */}
+          {/* Selector compacto por iconos: 1 fila vs 2 filas */}
           <div
             role="group"
             aria-label="Distribución de paneles por filas"
@@ -1825,28 +2180,36 @@ export function P2PWatchBoard({
             <button
               type="button"
               aria-pressed={layoutRows === 1}
+              aria-label="Distribución en 1 fila continua"
               onClick={() => setLayoutRows(1)}
-              title="Mostrar todos los paneles en 1 fila continua"
-              className={`px-2 py-0.5 rounded text-[10.5px] font-mono transition-colors cursor-pointer ${
+              title="1 fila: mostrar todos los paneles en 1 fila continua"
+              className={`px-1.5 py-0.5 rounded inline-flex items-center transition-colors cursor-pointer ${
                 layoutRows === 1
                   ? "bg-slate-200 text-slate-950 font-bold"
                   : "text-slate-300 hover:text-white"
               }`}
             >
-              1 fila
+              <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                view_column
+              </span>
+              <span className="sr-only">1 fila</span>
             </button>
             <button
               type="button"
               aria-pressed={layoutRows === 2}
+              aria-label="Distribución en 2 filas"
               onClick={() => setLayoutRows(2)}
-              title="Particionar paneles en 2 filas para aprovechar pantalla"
-              className={`px-2 py-0.5 rounded text-[10.5px] font-mono transition-colors cursor-pointer ${
+              title="2 filas: particionar paneles en 2 filas para aprovechar pantalla"
+              className={`px-1.5 py-0.5 rounded inline-flex items-center transition-colors cursor-pointer ${
                 layoutRows === 2
                   ? "bg-primary-container text-on-primary font-bold"
                   : "text-slate-300 hover:text-white"
               }`}
             >
-              2 filas
+              <span className="material-symbols-outlined text-[14px]" aria-hidden="true">
+                grid_view
+              </span>
+              <span className="sr-only">2 filas</span>
             </button>
           </div>
 
@@ -1880,13 +2243,14 @@ export function P2PWatchBoard({
             </button>
           </div>
 
-          {/* Botón único que oculta los filtros de cada panel + la barra superior Libro de anuncios */}
+          {/* Botón icono Vista limpia */}
           <button
             type="button"
             aria-pressed={isCleanView}
+            aria-label="Activar Vista limpia (oculta filtros y cabecera)"
             onClick={() => setIsCleanView(true)}
-            title="Ocultar la barra superior y los filtros de cada panel para ampliar los anuncios"
-            className="px-2.5 py-1 rounded-lg bg-[#1c2433] hover:bg-[#273348] border border-[#33415a] text-[11px] font-mono text-slate-100 inline-flex items-center gap-1 transition-colors cursor-pointer"
+            title="Vista limpia: ocultar barra superior y filtros para ampliar anuncios"
+            className="px-2 py-1 rounded-lg bg-[#1c2433] hover:bg-[#273348] border border-[#33415a] text-[11px] font-mono text-slate-100 inline-flex items-center gap-1 transition-colors cursor-pointer"
           >
             <span
               className="material-symbols-outlined text-[14px] text-slate-200"
@@ -1894,10 +2258,10 @@ export function P2PWatchBoard({
             >
               visibility_off
             </span>
-            <span>Vista limpia</span>
+            <span className="sr-only">Vista limpia</span>
           </button>
 
-          {/* Botón único para pausar o reanudar actualización en vivo */}
+          {/* Botón icono Pausar / Reanudar */}
           <button
             type="button"
             aria-pressed={isPaused}
@@ -1916,7 +2280,7 @@ export function P2PWatchBoard({
                 prev <= 0 ? DEFAULT_P2P_REFRESH_MS : 0
               )
             }
-            className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono inline-flex items-center gap-1 transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/70 ${
+            className={`px-2 py-1 rounded-lg border text-[11px] font-mono inline-flex items-center gap-1 transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/70 ${
               isPaused
                 ? "bg-emerald-500 hover:bg-emerald-400 border-emerald-400 text-black font-bold"
                 : "bg-[#1c2433] hover:bg-[#273348] border-[#33415a] text-slate-100 font-semibold"
@@ -1930,7 +2294,7 @@ export function P2PWatchBoard({
             >
               {isPaused ? "play_arrow" : "pause"}
             </span>
-            <span>{isPaused ? "Reanudar" : "Pausar"}</span>
+            <span className="sr-only">{isPaused ? "Reanudar" : "Pausar"}</span>
           </button>
 
           <button
@@ -1956,7 +2320,7 @@ export function P2PWatchBoard({
             </span>
           </button>
 
-          {/* Botón expandir tablero a toda la pantalla */}
+          {/* Botón icono expandir tablero a toda la pantalla */}
           <button
             ref={expandBtnRef}
             type="button"
@@ -1966,8 +2330,13 @@ export function P2PWatchBoard({
                 ? "Salir de pantalla completa del tablero"
                 : "Expandir tablero a toda la pantalla"
             }
+            title={
+              isExpanded
+                ? "Salir de pantalla completa (Esc)"
+                : "Pantalla completa: expandir tablero"
+            }
             onClick={handleToggleExpandedBoard}
-            className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono font-bold inline-flex items-center gap-1 transition-colors cursor-pointer ${
+            className={`px-2 py-1 rounded-lg border text-[11px] font-mono font-bold inline-flex items-center gap-1 transition-colors cursor-pointer ${
               isExpanded
                 ? "bg-rose-600 hover:bg-rose-500 border-rose-500 text-white"
                 : "bg-[#1c2433] hover:bg-[#273348] border-[#33415a] text-slate-100"
@@ -1979,12 +2348,13 @@ export function P2PWatchBoard({
             >
               {isExpanded ? "fullscreen_exit" : "fullscreen"}
             </span>
-            <span>{isExpanded ? "Salir (Esc)" : "Pantalla completa"}</span>
+            <span className="sr-only">{isExpanded ? "Salir (Esc)" : "Pantalla completa"}</span>
           </button>
 
           {isExpanded && (
             <button
               type="button"
+              aria-label="Alternar pantalla completa del navegador (F11)"
               onClick={() => void handleToggleMonitorFullscreen()}
               title="Alternar pantalla completa del navegador (F11)"
               className="hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#1c2433] hover:bg-[#273348] border border-[#33415a] text-[11px] font-mono text-slate-100 transition-colors cursor-pointer"
@@ -1995,7 +2365,7 @@ export function P2PWatchBoard({
               >
                 {isOsFullscreen ? "close_fullscreen" : "open_in_full"}
               </span>
-              <span>Monitor</span>
+              <span className="sr-only">Monitor</span>
             </button>
           )}
 
@@ -2014,15 +2384,17 @@ export function P2PWatchBoard({
                     ? "USDC"
                     : "USDT",
               })}
-              className="px-3 py-1 rounded-lg bg-primary-container text-on-primary text-xs font-mono font-bold inline-flex items-center gap-1.5 hover:brightness-110 transition-[filter] duration-150"
+              aria-label="Simular ciclo completo en la calculadora"
+              title="Simular ciclo completo en la calculadora"
+              className="px-2.5 py-1 rounded-lg bg-primary-container text-on-primary text-xs font-mono font-bold inline-flex items-center gap-1 hover:brightness-110 transition-[filter] duration-150"
             >
-              <span>Simular</span>
               <span
                 className="material-symbols-outlined text-[15px]"
                 aria-hidden="true"
               >
                 calculate
               </span>
+              <span className="hidden xl:inline">Simular</span>
             </Link>
           )}
         </div>
@@ -2249,7 +2621,8 @@ export function P2PWatchBoard({
         const staleCount = panels.filter(
           (p) => resultsByPanelId[p.id]?.source === "stale_cache"
         ).length;
-        if (fallbackCount === 0 && staleCount === 0) return null;
+        // Solo mostrar banner global si hay caída múltiple (>=3 paneles en caché o algún error_fallback real); 1-2 paneles usan su pill discreto
+        if (fallbackCount === 0 && staleCount < 3) return null;
         if (fallbackCount > 0) {
           return (
             <div
@@ -2302,6 +2675,7 @@ export function P2PWatchBoard({
                     : "bg-surface-container border-[#1e2430] text-slate-300"
                 }`}
               >
+                <span className="opacity-75">P{idx + 1}</span>
                 <span>{p.tradeType === "BUY" ? "C" : "V"}</span>
                 <span>·</span>
                 <span>{shortBank}</span>
@@ -2313,7 +2687,7 @@ export function P2PWatchBoard({
 
         <div className={isExpanded ? "flex-1 min-h-0 flex flex-col" : ""}>
           {panels[activeMobilePanelIdx] &&
-            renderSinglePanel(panels[activeMobilePanelIdx])}
+            renderSinglePanel(panels[activeMobilePanelIdx], activeMobilePanelIdx)}
         </div>
       </div>
 
@@ -2340,15 +2714,15 @@ export function P2PWatchBoard({
           }`}
           style={{ gridTemplateColumns: gridStyle.gridTemplateColumns }}
         >
-          {panels.map((panel) => renderSinglePanel(panel))}
+          {panels.map((panel, panelIndex) => renderSinglePanel(panel, panelIndex))}
         </div>
       </div>
 
       {/* Ventana emergente flotante no bloqueante (HUD) priorizada para USDT y USDC sin saturar */}
-      {cleanMerchantNick && hudOpen && (
+      {ownNickSet.size > 0 && hudOpen && (
         <aside
           aria-label="Recomendaciones de posicionamiento P2P"
-          className="fixed bottom-4 right-4 z-[110] w-[345px] max-w-[calc(100vw-1.5rem)]"
+          className="fixed bottom-16 md:bottom-4 right-2 md:right-4 z-[110] w-[calc(100vw-1rem)] sm:w-[360px]"
         >
           {hudMinimized ? (
             <button
@@ -2367,12 +2741,12 @@ export function P2PWatchBoard({
               <span className="w-2 h-2 rounded-full bg-current" aria-hidden="true" />
               <span>
                 {hudState.primaryAlert
-                  ? `Posición: ${hudState.summary.actionableCount} ${
+                  ? `${hudState.primaryAlert.panelTag} · ${hudState.summary.actionableCount} ${
                       hudState.summary.actionableCount === 1 ? "alerta" : "alertas"
                     } · ${hudState.primaryAlert.bank} ${hudState.primaryAlert.asset}`
                   : hudState.summary.onTargetCount > 0
-                  ? `En meta #${goalRank} (${hudState.summary.onTargetCount})`
-                  : `${merchantNick} · Monitoreando`}
+                  ? `En meta #${goalRank} (${hudState.summary.onTargetCount} OK)`
+                  : `${ownNicks[0]} · Monitoreando`}
               </span>
             </button>
           ) : (
@@ -2387,20 +2761,62 @@ export function P2PWatchBoard({
                   : "border-cyan-400"
               }`}
             >
-              {/* Nivel 1 HUD: Identidad + resumen compacto + controles */}
+              {/* Nivel 1 HUD: Identidad + modo vigilancia + controles */}
               <div className="px-3 py-2 bg-[#161e2e] border-b border-[#29354a] flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0">
-                  <span className="px-1.5 py-0.2 rounded bg-cyan-400 text-black text-[9.5px] font-mono font-bold shrink-0">
-                    {merchantNick}
+                  <span
+                    className="px-1.5 py-0.2 rounded bg-cyan-400 text-black text-[9.5px] font-mono font-bold truncate max-w-[120px]"
+                    title={ownNicks.join(", ")}
+                  >
+                    {ownNicks.length > 1
+                      ? `${ownNicks[0]} +${ownNicks.length - 1}`
+                      : ownNicks[0]}
                   </span>
                   {hudState.detectedMerchantTier && (
                     <BinanceTierBadge tier={hudState.detectedMerchantTier} size={14} />
                   )}
-                  <span className="text-[10.5px] font-mono text-slate-300 truncate">
-                    Meta #{goalRank} · {hudState.summary.onTargetCount} OK
+                  <span className="text-[10px] font-mono text-slate-300 truncate">
+                    Meta #{goalRank}
+                    {hudState.summary.isFilteredByWatch
+                      ? ` · ${hudState.summary.watchedCount}🔔`
+                      : ` · ${hudState.summary.onTargetCount} OK`}
                   </span>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
+                  {hudState.summary.isFilteredByWatch && (
+                    <button
+                      type="button"
+                      onClick={() => setPanels((prev) => clearAllPanelAlerts(prev))}
+                      title="Quitar filtro de campana y vigilar todos los paneles"
+                      className="px-1.5 py-0.5 rounded bg-[#232f44] hover:bg-[#31415d] text-[9.5px] font-mono text-amber-300 cursor-pointer"
+                    >
+                      Todos
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-pressed={soundEnabled}
+                    onClick={() => setSoundEnabled((prev) => !prev)}
+                    aria-label={
+                      soundEnabled
+                        ? "Silenciar sonido de alerta crítica"
+                        : "Activar sonido de alerta crítica"
+                    }
+                    title={
+                      soundEnabled
+                        ? "Sonido activo solo para la alerta más crítica (cooldown 15s anti-bot). Clic para silenciar"
+                        : "Sonido de alerta crítica silenciado. Clic para activar"
+                    }
+                    className={`p-0.5 rounded cursor-pointer transition-colors ${
+                      soundEnabled
+                        ? "text-cyan-300 hover:text-white hover:bg-[#232f44]"
+                        : "text-slate-500 hover:text-slate-300 hover:bg-[#232f44]"
+                    }`}
+                  >
+                    <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                      {soundEnabled ? "volume_up" : "volume_off"}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setHudMinimized(true)}
@@ -2431,9 +2847,25 @@ export function P2PWatchBoard({
                 <div className="p-3 space-y-2.5">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="font-mono text-[10.5px] font-bold text-slate-200 truncate">
-                        {hudState.primaryAlert.headline}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          hudState.primaryAlert &&
+                          focusPanelFromHud(
+                            hudState.primaryAlert.panelId,
+                            hudState.primaryAlert.panelIndex
+                          )
+                        }
+                        title={`Ir al panel ${hudState.primaryAlert.panelTag} (${hudState.primaryAlert.tabHintLabel})`}
+                        className="flex items-center gap-1.5 min-w-0 text-left group cursor-pointer"
+                      >
+                        <span className="px-1.5 py-0.2 rounded bg-cyan-400 text-black text-[9.5px] font-mono font-bold shrink-0 group-hover:brightness-110">
+                          {hudState.primaryAlert.panelTag}
+                        </span>
+                        <span className="font-mono text-[10.5px] font-bold text-slate-100 truncate group-hover:text-cyan-300">
+                          {hudState.primaryAlert.bank} · {hudState.primaryAlert.asset} · {hudState.primaryAlert.sideLabel}
+                        </span>
+                      </button>
                       <span
                         className={`px-1.5 py-0.2 rounded text-[9px] font-mono font-bold uppercase shrink-0 ${
                           hudState.primaryAlert.tone === "rose"
@@ -2455,14 +2887,21 @@ export function P2PWatchBoard({
 
                     {/* Nivel 2 HUD: Precio dominante sugerido */}
                     <div className="flex items-baseline justify-between gap-2">
-                      <div className="text-lg font-mono font-bold text-white tabular-nums">
-                        {hudState.primaryAlert.suggestedPrice
-                          ? `Bs. ${formatP2PRate(hudState.primaryAlert.suggestedPrice)}`
-                          : "Ajustar"}
+                      <div className="flex items-baseline gap-2 min-w-0">
+                        <div className="text-lg font-mono font-bold text-white tabular-nums">
+                          {hudState.primaryAlert.suggestedPrice
+                            ? `Bs. ${formatP2PRate(hudState.primaryAlert.suggestedPrice)}`
+                            : "Ajustar"}
+                        </div>
+                        {hudState.primaryAlert.matchedNick && ownNicks.length > 1 && (
+                          <span className="text-[9.5px] font-mono text-cyan-300 truncate">
+                            ({hudState.primaryAlert.matchedNick})
+                          </span>
+                        )}
                       </div>
                       {hudState.primaryAlert.estimatedMarginPct !== null && (
                         <span
-                          className={`text-[10.5px] font-mono font-bold tabular-nums ${
+                          className={`text-[10.5px] font-mono font-bold tabular-nums shrink-0 ${
                             hudState.primaryAlert.estimatedMarginPct >= 0
                               ? "text-emerald-400"
                               : "text-rose-400"
@@ -2478,49 +2917,71 @@ export function P2PWatchBoard({
                       {hudState.primaryAlert.actionHint}
                     </p>
 
-                    {/* Nivel 3 HUD: Filtros exactos + enlace directo a Calculadora */}
+                    {/* Nivel 3 HUD: Ubicación exacta + filtros + botones Ir/Simular */}
                     <div className="pt-1 border-t border-[#222d40] flex items-center justify-between gap-2 text-[10px] font-mono">
-                      <span className="text-slate-400 truncate" title={hudState.primaryAlert.filterContext}>
-                        {hudState.primaryAlert.filterContext}
+                      <span
+                        className="text-slate-400 truncate"
+                        title={`${hudState.primaryAlert.tabHintLabel} · ${hudState.primaryAlert.filterContext}`}
+                      >
+                        {hudState.primaryAlert.tabHintLabel} · {hudState.primaryAlert.filterContext}
                       </span>
-                      {hudState.primaryAlert.calcBuyRate > 0 &&
-                        hudState.primaryAlert.calcSellRate > 0 && (
-                          <Link
-                            href={buildCalculatorAdHref({
-                              leg: hudState.primaryAlert.leg,
-                              adPrice:
-                                hudState.primaryAlert.suggestedPrice ??
-                                hudState.primaryAlert.myPrice ??
-                                0,
-                              adBank: hudState.primaryAlert.bank,
-                              pairedBuyBank: hudState.primaryAlert.calcBuyBank,
-                              pairedBuyRate: hudState.primaryAlert.calcBuyRate,
-                              pairedSellBank: hudState.primaryAlert.calcSellBank,
-                              pairedSellRate: hudState.primaryAlert.calcSellRate,
-                              amountUsdt,
-                              role: perspective,
-                              asset: hudState.primaryAlert.asset,
-                            })}
-                            className="px-2 py-0.5 rounded bg-primary-container text-on-primary font-bold shrink-0 hover:brightness-110"
-                          >
-                            Simular
-                          </Link>
-                        )}
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            hudState.primaryAlert &&
+                            focusPanelFromHud(
+                              hudState.primaryAlert.panelId,
+                              hudState.primaryAlert.panelIndex
+                            )
+                          }
+                          className="px-1.5 py-0.5 rounded bg-[#1d2738] border border-[#32435e] text-cyan-300 hover:bg-[#27344a] font-semibold cursor-pointer"
+                        >
+                          Ver {hudState.primaryAlert.panelTag}
+                        </button>
+                        {hudState.primaryAlert.calcBuyRate > 0 &&
+                          hudState.primaryAlert.calcSellRate > 0 && (
+                            <Link
+                              href={buildCalculatorAdHref({
+                                leg: hudState.primaryAlert.leg,
+                                adPrice:
+                                  hudState.primaryAlert.suggestedPrice ??
+                                  hudState.primaryAlert.myPrice ??
+                                  0,
+                                adBank: hudState.primaryAlert.bank,
+                                pairedBuyBank: hudState.primaryAlert.calcBuyBank,
+                                pairedBuyRate: hudState.primaryAlert.calcBuyRate,
+                                pairedSellBank: hudState.primaryAlert.calcSellBank,
+                                pairedSellRate: hudState.primaryAlert.calcSellRate,
+                                amountUsdt,
+                                role: "MAKER",
+                                asset: hudState.primaryAlert.asset,
+                              })}
+                              className="px-2 py-0.5 rounded bg-primary-container text-on-primary font-bold hover:brightness-110"
+                            >
+                              Simular
+                            </Link>
+                          )}
+                      </div>
                     </div>
                   </div>
 
-                  {/* Lista compacta de prioridades secundarias */}
+                  {/* Lista compacta de prioridades secundarias (clicables para saltar al panel) */}
                   {hudState.secondaryAlerts.length > 0 && (
                     <div className="pt-2 border-t border-[#263246] space-y-1">
                       {(hudShowAll
                         ? hudState.allActionableAlerts.slice(1)
                         : hudState.secondaryAlerts
                       ).map((al) => (
-                        <div
+                        <button
                           key={`hud-sec-${al.panelId}`}
-                          className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#141b28] border border-[#253145] text-[10.5px] font-mono"
+                          type="button"
+                          onClick={() => focusPanelFromHud(al.panelId, al.panelIndex)}
+                          title={`Ir a ${al.panelTag} (${al.tabHintLabel})`}
+                          className="w-full flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#141b28] hover:bg-[#1c2638] border border-[#253145] text-[10.5px] font-mono text-left cursor-pointer transition-colors"
                         >
                           <span className="truncate text-slate-200">
+                            <span className="text-cyan-300 font-bold mr-1">{al.panelTag}</span>
                             <span
                               className={
                                 al.tone === "rose"
@@ -2532,12 +2993,12 @@ export function P2PWatchBoard({
                             >
                               #{al.myRank}
                             </span>{" "}
-                            {al.bank} · {al.asset}
+                            {al.bank} · {al.asset} ({al.sideLabel})
                           </span>
                           <span className="text-white font-bold tabular-nums shrink-0">
                             → Bs. {al.suggestedPrice ? formatP2PRate(al.suggestedPrice) : "—"}
                           </span>
-                        </div>
+                        </button>
                       ))}
 
                       {hudState.remainingAlertsCount > 0 && (
@@ -2558,8 +3019,10 @@ export function P2PWatchBoard({
                 <div className="p-3 text-[11px] font-mono text-slate-200 flex items-center justify-between gap-2">
                   <span>
                     {hudState.summary.onTargetCount > 0
-                      ? `Todos tus anuncios activos (${hudState.summary.onTargetCount}) están en meta #${goalRank}.`
-                      : "Sin anuncios de este usuario en el Top 20 de los filtros activos."}
+                      ? `Tus anuncios vigilados (${hudState.summary.onTargetCount}) están en meta #${goalRank}.`
+                      : hudState.summary.isFilteredByWatch
+                      ? `Sin anuncios tuyos en los ${hudState.summary.watchedCount} paneles fijados con campana.`
+                      : "Sin anuncios propios en el Top 20 de los filtros activos."}
                   </span>
                 </div>
               )}

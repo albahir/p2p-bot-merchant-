@@ -16,11 +16,13 @@ export interface P2PWatchPanelConfig {
   maxTimeMin: number | null;
   sortBy: P2PPanelSortBy;
   rows: number;
+  alertsEnabled?: boolean;
 }
 
 export const DEFAULT_P2P_PANEL_COUNT = 7;
 export const MAX_P2P_PANELS = 16;
 export const P2P_PANELS_STORAGE_KEY = "p2p_watch_panels_v1";
+export const P2P_FOLLOWED_MERCHANTS_KEY = "p2p_followed_merchants_v1";
 export const P2P_REFRESH_STORAGE_KEY = "p2p_panels_refresh_ms";
 export const P2P_LAYOUT_ROWS_STORAGE_KEY = "p2p_panels_layout_rows_v1";
 export const P2P_CLEAN_VIEW_STORAGE_KEY = "p2p_panels_clean_view_v1";
@@ -238,6 +240,7 @@ export function duplicateP2PPanel(
   const copy: P2PWatchPanelConfig = {
     ...src,
     id: nextPanelId(),
+    alertsEnabled: Boolean(src.alertsEnabled),
   };
   return [...current.slice(0, idx + 1), copy, ...current.slice(idx + 1)];
 }
@@ -271,6 +274,50 @@ export function updateP2PPanel(
           : panel.rows,
     };
   });
+}
+
+export function togglePanelAlerts(
+  current: readonly P2PWatchPanelConfig[],
+  targetId: string
+): P2PWatchPanelConfig[] {
+  return current.map((panel) =>
+    panel.id === targetId
+      ? { ...panel, alertsEnabled: !Boolean(panel.alertsEnabled) }
+      : { ...panel, alertsEnabled: Boolean(panel.alertsEnabled) }
+  );
+}
+
+export function clearAllPanelAlerts(
+  current: readonly P2PWatchPanelConfig[]
+): P2PWatchPanelConfig[] {
+  return current.map((panel) => ({ ...panel, alertsEnabled: false }));
+}
+
+export function resolveNotificationPanels(
+  panels: readonly P2PWatchPanelConfig[]
+): P2PWatchPanelConfig[] {
+  const watched = panels.filter((p) => Boolean(p.alertsEnabled));
+  return watched.length > 0 ? watched : [...panels];
+}
+
+export function sanitizeFollowedMerchants(raw: unknown): string[] {
+  const items: string[] = Array.isArray(raw)
+    ? raw.filter((v): v is string => typeof v === "string")
+    : typeof raw === "string"
+    ? raw.split(/[,\n]+/)
+    : [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawNick of items) {
+    const clean = rawNick.replace(/\s+/g, " ").trim().slice(0, 80);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 12) break;
+  }
+  return out;
 }
 
 export function sanitizeStoredP2PPanels(rawJson: string | null): P2PWatchPanelConfig[] {
@@ -328,6 +375,7 @@ export function sanitizeStoredP2PPanels(rawJson: string | null): P2PWatchPanelCo
         maxTimeMin,
         sortBy,
         rows,
+        alertsEnabled: Boolean(item.alertsEnabled),
       });
     }
     return valid.length > 0 ? valid : createDefaultP2PPanels();

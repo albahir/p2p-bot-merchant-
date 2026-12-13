@@ -1,5 +1,6 @@
 import atexit
 import logging
+import os
 import threading
 import time
 from collections.abc import Sequence
@@ -67,14 +68,30 @@ _PANEL_STALE_CACHE: dict[tuple[Any, ...], tuple[float, tuple[int, list[dict[str,
 _VOLUME_QUOTES_CACHE: dict[tuple[Any, ...], tuple[float, list["BankRateQuote"]]] = {}
 _REF_RATE_CACHE: dict[str, tuple[float, float]] = {}
 CACHE_TTL_SECONDS: float = 12.0
-PANEL_CACHE_TTL_SECONDS: float = 1.8
-PANEL_STALE_TTL_SECONDS: float = 45.0
+PANEL_CACHE_TTL_SECONDS: float = 2.0
+PANEL_MAX_ADAPTIVE_CACHE_TTL_SECONDS: float = 4.0
+PANEL_STALE_TTL_SECONDS: float = 15.0
 MAX_PANEL_CACHE_ENTRIES: int = 256
-BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 6.0
+BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 4.0
+GLOBAL_BAPI_CASCADE_COOLDOWN_SECONDS: float = 5.0
+GLOBAL_BAPI_CASCADE_THRESHOLD: int = 3
 REF_RATE_TTL_SECONDS: float = 30.0
-MAX_BAPI_UPSTREAM_CONCURRENCY: int = 4
+_RAW_BAPI_CONC = int(os.getenv("P2P_BAPI_MAX_CONCURRENCY", "8") or "8")
+MAX_BAPI_UPSTREAM_CONCURRENCY: int = max(4, min(16, _RAW_BAPI_CONC))
 ALLOWED_P2P_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", "BNB", "ETH"})
 ALLOWED_P2P_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
+
+
+def compute_effective_panel_cache_ttl(active_unique_books: int) -> float:
+    """Escala suavemente el TTL fresco (2.0s -> 4.0s) bajo alta presión multiusuario (>16 libros únicos)."""
+    if active_unique_books <= 16:
+        return PANEL_CACHE_TTL_SECONDS
+    extra_ratio = min(1.0, float(active_unique_books - 16) / 16.0)
+    return round(
+        PANEL_CACHE_TTL_SECONDS
+        + (PANEL_MAX_ADAPTIVE_CACHE_TTL_SECONDS - PANEL_CACHE_TTL_SECONDS) * extra_ratio,
+        2,
+    )
 
 
 class _InFlightPanelCall:
@@ -88,9 +105,25 @@ class _InFlightPanelCall:
 _PANEL_CACHE_LOCK = threading.Lock()
 _PANEL_INFLIGHT: dict[tuple[Any, ...], _InFlightPanelCall] = {}
 _BAPI_UPSTREAM_SEM = threading.BoundedSemaphore(MAX_BAPI_UPSTREAM_CONCURRENCY)
+_BAPI_SHARED_EXECUTOR_LOCK = threading.Lock()
+_BAPI_SHARED_EXECUTOR: ThreadPoolExecutor | None = None
 _SHARED_CLIENT_LOCK = threading.Lock()
 _SHARED_PUBLIC_CLIENT: BinanceP2PClient | None = None
 _BAPI_CIRCUIT_BREAKER_UNTIL: float = 0.0
+_BAPI_KEY_BREAKERS: dict[tuple[Any, ...], float] = {}
+_RECENT_429_BOOKS: dict[tuple[Any, ...], float] = {}
+
+
+def _get_shared_bapi_executor() -> ThreadPoolExecutor:
+    """Retorna un único ThreadPoolExecutor acotado para BAPI, evitando explosión de hilos bajo carga multiusuario."""
+    global _BAPI_SHARED_EXECUTOR
+    with _BAPI_SHARED_EXECUTOR_LOCK:
+        if _BAPI_SHARED_EXECUTOR is None:
+            _BAPI_SHARED_EXECUTOR = ThreadPoolExecutor(
+                max_workers=MAX_BAPI_UPSTREAM_CONCURRENCY,
+                thread_name_prefix="bapi-panel",
+            )
+        return _BAPI_SHARED_EXECUTOR
 
 
 def _get_shared_public_binance_client() -> BinanceP2PClient:
@@ -110,24 +143,67 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
     return False
 
 
-def _is_bapi_breaker_open() -> bool:
-    with _PANEL_CACHE_LOCK:
-        return time.monotonic() < _BAPI_CIRCUIT_BREAKER_UNTIL
-
-
-def _trip_bapi_breaker(reason: BaseException) -> None:
+def clear_bapi_breakers() -> None:
+    """Restablece manualmente los circuit breakers globales y por libro."""
     global _BAPI_CIRCUIT_BREAKER_UNTIL
+    with _PANEL_CACHE_LOCK:
+        _BAPI_CIRCUIT_BREAKER_UNTIL = 0.0
+        _BAPI_KEY_BREAKERS.clear()
+        _RECENT_429_BOOKS.clear()
+
+
+def _is_bapi_breaker_open(breaker_key: tuple[Any, ...] | None = None) -> bool:
     now_ts = time.monotonic()
     with _PANEL_CACHE_LOCK:
-        was_open = now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL
-        _BAPI_CIRCUIT_BREAKER_UNTIL = max(
-            _BAPI_CIRCUIT_BREAKER_UNTIL,
-            now_ts + BAPI_RATE_LIMIT_COOLDOWN_SECONDS,
-        )
-    if not was_open:
+        if now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL:
+            return True
+        if breaker_key is not None:
+            return now_ts < _BAPI_KEY_BREAKERS.get(breaker_key, 0.0)
+        return False
+
+
+def _trip_bapi_breaker(reason: BaseException, breaker_key: tuple[Any, ...] | None = None) -> None:
+    """Abre cooldown aislado para un libro concreto; solo activa bloqueo global ante cascada real de >=3 libros."""
+    global _BAPI_CIRCUIT_BREAKER_UNTIL
+    now_ts = time.monotonic()
+    tripped_global = False
+    with _PANEL_CACHE_LOCK:
+        if breaker_key is None:
+            was_open = now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL
+            _BAPI_CIRCUIT_BREAKER_UNTIL = max(
+                _BAPI_CIRCUIT_BREAKER_UNTIL,
+                now_ts + BAPI_RATE_LIMIT_COOLDOWN_SECONDS,
+            )
+            tripped_global = not was_open
+        else:
+            prev_until = _BAPI_KEY_BREAKERS.get(breaker_key, 0.0)
+            _BAPI_KEY_BREAKERS[breaker_key] = max(prev_until, now_ts + BAPI_RATE_LIMIT_COOLDOWN_SECONDS)
+            # Limpiar fallos vencidos fuera de la ventana de 5s
+            expired_recent = [k for k, ts_v in _RECENT_429_BOOKS.items() if (now_ts - ts_v) > 5.0]
+            for k in expired_recent:
+                _RECENT_429_BOOKS.pop(k, None)
+            _RECENT_429_BOOKS[breaker_key] = now_ts
+            # Evitar fuga de memoria en diccionario de breakers
+            for k in [k for k, until_ts in _BAPI_KEY_BREAKERS.items() if now_ts >= until_ts]:
+                _BAPI_KEY_BREAKERS.pop(k, None)
+            if len(_RECENT_429_BOOKS) >= GLOBAL_BAPI_CASCADE_THRESHOLD:
+                was_open = now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL
+                _BAPI_CIRCUIT_BREAKER_UNTIL = max(
+                    _BAPI_CIRCUIT_BREAKER_UNTIL,
+                    now_ts + GLOBAL_BAPI_CASCADE_COOLDOWN_SECONDS,
+                )
+                tripped_global = not was_open
+    if tripped_global:
         logger.warning(
-            "Circuit Breaker BAPI abierto por %.1fs tras límite de Binance (%s).",
+            "Circuit Breaker BAPI global abierto por %.1fs tras cascada multi-libro (%s).",
+            GLOBAL_BAPI_CASCADE_COOLDOWN_SECONDS,
+            reason,
+        )
+    elif breaker_key is not None:
+        logger.warning(
+            "Cooldown aislado BAPI (%ss) para libro %s (%s).",
             BAPI_RATE_LIMIT_COOLDOWN_SECONDS,
+            breaker_key,
             reason,
         )
 
@@ -167,16 +243,22 @@ def _store_panel_cache_entry_locked(
 
 
 def reset_panel_runtime_state() -> None:
-    """Limpia cachés de paneles, estado del breaker y cierra el cliente compartido."""
-    global _BAPI_CIRCUIT_BREAKER_UNTIL, _SHARED_PUBLIC_CLIENT
+    """Limpia cachés de paneles, estado de breakers, ejecutor compartido y cliente Keep-Alive."""
+    global _BAPI_CIRCUIT_BREAKER_UNTIL, _BAPI_SHARED_EXECUTOR, _SHARED_PUBLIC_CLIENT
     with _PANEL_CACHE_LOCK:
         _PANEL_ADS_CACHE.clear()
         _PANEL_STALE_CACHE.clear()
         _ORDERBOOK_CACHE.clear()
         _BAPI_CIRCUIT_BREAKER_UNTIL = 0.0
+        _BAPI_KEY_BREAKERS.clear()
+        _RECENT_429_BOOKS.clear()
         for pending in list(_PANEL_INFLIGHT.values()):
             pending.event.set()
         _PANEL_INFLIGHT.clear()
+    with _BAPI_SHARED_EXECUTOR_LOCK:
+        if _BAPI_SHARED_EXECUTOR is not None:
+            _BAPI_SHARED_EXECUTOR.shutdown(wait=False, cancel_futures=True)
+            _BAPI_SHARED_EXECUTOR = None
     with _SHARED_CLIENT_LOCK:
         if _SHARED_PUBLIC_CLIENT is not None:
             _SHARED_PUBLIC_CLIENT.close()
@@ -1542,8 +1624,9 @@ class SpreadMonitor:
         rows: int,
         client: Any | None = None,
         use_cache: bool = False,
+        cache_ttl_seconds: float | None = None,
     ) -> tuple[int, list[dict[str, Any]], str]:
-        """Ejecuta (con caché TTL <= 2s, Singleflight y Circuit Breaker) una consulta P2P pública."""
+        """Ejecuta (con caché TTL adaptativo, Singleflight y Circuit Breaker aislado por libro) una consulta P2P pública."""
         cache_key = (
             asset,
             fiat,
@@ -1553,18 +1636,25 @@ class SpreadMonitor:
             bool(merchant_only),
             rows,
         )
+        breaker_key = (asset, fiat, trade_type, tuple(sorted(pay_types)))
+        eff_ttl = (
+            float(cache_ttl_seconds)
+            if cache_ttl_seconds is not None and cache_ttl_seconds > 0
+            else PANEL_CACHE_TTL_SECONDS
+        )
         should_cache = use_cache or client is None
         own_inflight: _InFlightPanelCall | None = None
 
         if should_cache:
-            while True:
+            for _ in range(2):
                 wait_call: _InFlightPanelCall | None = None
                 with _PANEL_CACHE_LOCK:
                     now_ts = time.monotonic()
                     cached = _PANEL_ADS_CACHE.get(cache_key)
-                    if cached and (now_ts - cached[0]) < PANEL_CACHE_TTL_SECONDS:
+                    if cached and (now_ts - cached[0]) < eff_ttl:
                         return cached[1]
-                    if now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL:
+                    book_breaker_until = _BAPI_KEY_BREAKERS.get(breaker_key, 0.0)
+                    if now_ts < _BAPI_CIRCUIT_BREAKER_UNTIL or now_ts < book_breaker_until:
                         stale = _read_stale_panel_cache_locked(cache_key, now_ts)
                         return stale if stale is not None else (0, [], "error_fallback")
                     existing_inflight = _PANEL_INFLIGHT.get(cache_key)
@@ -1574,9 +1664,13 @@ class SpreadMonitor:
                         own_inflight = _InFlightPanelCall()
                         _PANEL_INFLIGHT[cache_key] = own_inflight
                         break
-                wait_call.event.wait(timeout=6.0)
+                wait_call.event.wait(timeout=6.5)
                 if wait_call.result is not None:
                     return wait_call.result
+            if own_inflight is None:
+                with _PANEL_CACHE_LOCK:
+                    stale = _read_stale_panel_cache_locked(cache_key, time.monotonic())
+                return stale if stale is not None else (0, [], "error_fallback")
 
         active_client: Any = _get_shared_public_binance_client() if client is None else client
         ads: list[dict[str, Any]] = []
@@ -1609,7 +1703,7 @@ class SpreadMonitor:
                     ads.append(serialized)
         except _UPSTREAM_RECOVERABLE_ERRORS as e:
             if should_cache and _is_rate_limit_error(e):
-                _trip_bapi_breaker(e)
+                _trip_bapi_breaker(e, breaker_key=breaker_key)
             logger.warning(f"Fallo consultando panel P2P ({asset}/{fiat} {trade_type}): {e}")
             source_label = "error_fallback"
         finally:
@@ -1617,21 +1711,22 @@ class SpreadMonitor:
             if should_cache:
                 with _PANEL_CACHE_LOCK:
                     finish_ts = time.monotonic()
-                    if source_label == "binance_bapi" and ads:
+                    if source_label == "binance_bapi":
                         _store_panel_cache_entry_locked(
                             _PANEL_ADS_CACHE,
                             cache_key,
                             finish_ts,
                             payload,
-                            PANEL_CACHE_TTL_SECONDS,
+                            eff_ttl,
                         )
-                        _store_panel_cache_entry_locked(
-                            _PANEL_STALE_CACHE,
-                            cache_key,
-                            finish_ts,
-                            payload,
-                            PANEL_STALE_TTL_SECONDS,
-                        )
+                        if ads:
+                            _store_panel_cache_entry_locked(
+                                _PANEL_STALE_CACHE,
+                                cache_key,
+                                finish_ts,
+                                payload,
+                                PANEL_STALE_TTL_SECONDS,
+                            )
                     elif source_label == "error_fallback":
                         stale = _read_stale_panel_cache_locked(cache_key, finish_ts)
                         if stale is not None:
@@ -1917,26 +2012,28 @@ class SpreadMonitor:
         owns_client = client is None
         shared_client = _get_shared_public_binance_client() if owns_client else client
         upstream_results: dict[tuple[Any, ...], tuple[int, list[dict[str, Any]], str]] = {}
+        adaptive_ttl = compute_effective_panel_cache_ttl(len(unique_keys))
 
         if owns_client and len(unique_keys) > 1:
-            with ThreadPoolExecutor(max_workers=min(MAX_BAPI_UPSTREAM_CONCURRENCY, len(unique_keys))) as pool:
-                fut_map = {
-                    u_key: pool.submit(
-                        self._fetch_raw_panel_upstream,
-                        asset=u_params["asset"],
-                        fiat=u_params["fiat"],
-                        trade_type=u_params["trade_type"],
-                        pay_types=u_params["pay_types"],
-                        trans_amount_ves=u_params["trans_amount_ves"],
-                        merchant_only=u_params["merchant_only"],
-                        rows=u_params["rows"],
-                        client=shared_client,
-                        use_cache=True,
-                    )
-                    for u_key, u_params in unique_keys.items()
-                }
-                for u_key, fut in fut_map.items():
-                    upstream_results[u_key] = fut.result()
+            shared_pool = _get_shared_bapi_executor()
+            fut_map = {
+                u_key: shared_pool.submit(
+                    self._fetch_raw_panel_upstream,
+                    asset=u_params["asset"],
+                    fiat=u_params["fiat"],
+                    trade_type=u_params["trade_type"],
+                    pay_types=u_params["pay_types"],
+                    trans_amount_ves=u_params["trans_amount_ves"],
+                    merchant_only=u_params["merchant_only"],
+                    rows=u_params["rows"],
+                    client=shared_client,
+                    use_cache=True,
+                    cache_ttl_seconds=adaptive_ttl,
+                )
+                for u_key, u_params in unique_keys.items()
+            }
+            for u_key, fut in fut_map.items():
+                upstream_results[u_key] = fut.result()
         else:
             for u_key, u_params in unique_keys.items():
                 upstream_results[u_key] = self._fetch_raw_panel_upstream(
@@ -1949,6 +2046,7 @@ class SpreadMonitor:
                     rows=u_params["rows"],
                     client=shared_client,
                     use_cache=owns_client,
+                    cache_ttl_seconds=adaptive_ttl,
                 )
 
         output: list[dict[str, Any]] = []

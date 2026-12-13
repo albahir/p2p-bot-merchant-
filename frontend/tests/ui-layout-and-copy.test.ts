@@ -809,6 +809,15 @@ test("P2PWatchBoard gates merchant tier badges strictly on is_merchant and keeps
       boardSrc.includes("z-[110]"),
     "P2PWatchBoard must highlight merchant cards in cyan and render prioritized non-blocking floating HUD"
   );
+  assert.ok(
+    boardSrc.includes("togglePanelAlerts") &&
+      boardSrc.includes("followedNicks") &&
+      boardSrc.includes("border-violet-400") &&
+      boardSrc.includes("focusPanelFromHud") &&
+      boardSrc.includes("WS_STALE_FALLBACK_MS") &&
+      boardSrc.includes("stale_cache"),
+    "P2PWatchBoard must support per-panel alert pinning, visual multi-competitor following, HUD jump-to-panel, and WS freeze watchdog + per-panel stale badge"
+  );
 
   const calcSrc = readSource("src/app/calculator/page.tsx");
   assert.ok(

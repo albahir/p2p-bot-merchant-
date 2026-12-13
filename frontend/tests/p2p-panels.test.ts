@@ -387,3 +387,39 @@ test("buildCalculatorAdHref appends asset=USDC only when USDC is passed, preserv
   });
   assert.ok(usdcHref.includes("asset=USDC"));
 });
+
+test("togglePanelAlerts mutes all other panels once the merchant pins specific ones, and sanitizeFollowedMerchants deduplicates multiple rivals", async () => {
+  const mod = (await import("../src/lib/p2p-panels")) as Record<string, any>;
+  assert.equal(typeof mod.togglePanelAlerts, "function");
+  assert.equal(typeof mod.resolveNotificationPanels, "function");
+  assert.equal(typeof mod.sanitizeFollowedMerchants, "function");
+
+  const base = mod.createDefaultP2PPanels(4);
+  // Sin ningún panel fijado: notifican los 4
+  assert.equal(mod.resolveNotificationPanels(base).length, 4);
+
+  // Apenas se fija el panel #3 (índice 2), los demás quedan silenciados
+  const watchedOne = mod.togglePanelAlerts(base, base[2].id);
+  const resolvedOne = mod.resolveNotificationPanels(watchedOne);
+  assert.deepEqual(
+    resolvedOne.map((p: { id: string }) => p.id),
+    [base[2].id]
+  );
+
+  // Fijar también el panel #1 incluye ambos y silencia #2 y #4
+  const watchedTwo = mod.togglePanelAlerts(watchedOne, base[0].id);
+  assert.deepEqual(
+    mod.resolveNotificationPanels(watchedTwo).map((p: { id: string }) => p.id),
+    [base[0].id, base[2].id]
+  );
+
+  // sanitizeStoredP2PPanels conserva alertsEnabled tras persistir en localStorage
+  const roundTrip = mod.sanitizeStoredP2PPanels(JSON.stringify(watchedTwo));
+  assert.equal(roundTrip[0].alertsEnabled, true);
+  assert.equal(roundTrip[1].alertsEnabled, false);
+  assert.equal(roundTrip[2].alertsEnabled, true);
+
+  // Seguir múltiples comerciantes (visual) sin duplicados ni vacíos
+  const followed = mod.sanitizeFollowedMerchants([" RivalUno ", "rivaluno", "Jat-Import", "  "]);
+  assert.deepEqual(followed, ["RivalUno", "Jat-Import"]);
+});

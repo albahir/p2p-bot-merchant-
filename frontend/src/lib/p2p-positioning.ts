@@ -9,7 +9,7 @@ import {
   P2POrderPerspective,
   P2PWatchPanelConfig,
   formatP2PRate,
-  resolvePanelActionDescriptor,
+  resolveNotificationPanels,
 } from "./p2p-panels";
 
 export type PositioningGoalRank = 1 | 2 | 3 | 5;
@@ -34,16 +34,19 @@ export interface OppositeAssetLeg {
 export interface PanelPositioningEval {
   panelId: string;
   panelIndex: number;
+  panelTag: string;
   asset: P2PAssetSymbol | string;
   tradeType: "BUY" | "SELL";
   bank: string;
   leg: "BUY" | "SELL";
   sideLabel: string;
+  tabHintLabel: string;
   kind: PositioningKind;
   priority: number;
   tone: PositioningTone;
   targetRank: PositioningGoalRank;
   myRank: number | null;
+  matchedNick: string | null;
   isBeyondVisibleTop10: boolean;
   myPrice: number | null;
   targetPrice: number | null;
@@ -74,6 +77,8 @@ export interface PositioningHudSummary {
   onTargetCount: number;
   absentCount: number;
   actionableCount: number;
+  watchedCount: number;
+  isFilteredByWatch: boolean;
 }
 
 export interface PositioningHudState {
@@ -87,6 +92,22 @@ export interface PositioningHudState {
 }
 
 const VALID_DETECTED_TIERS = new Set<string>(["BRONZE", "SILVER", "GOLD"]);
+
+export function parseMerchantNickList(raw: string): string[] {
+  if (!raw || !raw.trim()) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[,\n]+/)) {
+    const clean = part.replace(/\s+/g, " ").trim().slice(0, 80);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 6) break;
+  }
+  return out;
+}
 
 function roundPrice3(value: number): number {
   return Math.round((value + Number.EPSILON) * 1000) / 1000;
@@ -226,32 +247,34 @@ export function evaluatePanelPositioning(params: {
     oppositeLegByAsset,
   } = params;
 
-  const cleanNick = merchantNick.trim().toLowerCase();
+  const ownNicks = parseMerchantNickList(merchantNick);
+  const ownNickSet = new Set(ownNicks.map((n) => n.toLowerCase()));
   const safeStep = stepVes > 0 && Number.isFinite(stepVes) ? stepVes : 0.01;
-  const actionDesc = resolvePanelActionDescriptor(panel.tradeType, perspective);
-  const sideLabel =
-    actionDesc.leg === "BUY"
-      ? perspective === "MAKER"
-        ? "Compra Maker"
-        : "Compra directa"
-      : perspective === "MAKER"
-      ? "Venta Maker"
-      : "Venta directa";
+  const panelTag = `P${panelIndex + 1}`;
+  // Independientemente de si la vista del tablero está en MAKER o TAKER, los anuncios publicados operan como comerciante Maker:
+  // pestaña SELL (Vender) = anunciantes COMPRANDO cripto; pestaña BUY (Comprar) = anunciantes VENDIENDO cripto.
+  const merchantLeg: "BUY" | "SELL" = panel.tradeType === "SELL" ? "BUY" : "SELL";
+  const sideLabel = merchantLeg === "BUY" ? "Tu Compra" : "Tu Venta";
+  const tabHintLabel =
+    panel.tradeType === "SELL" ? "Pestaña Vender → Tu Compra" : "Pestaña Comprar → Tu Venta";
   const filterContext = buildFilterContext(panel, ignorePromoted);
 
   const makeAbsent = (detectedTier: MerchantTier | null = null): PanelPositioningEval => ({
     panelId: panel.id,
     panelIndex,
+    panelTag,
     asset: panel.asset,
     tradeType: panel.tradeType,
     bank: panel.bank,
-    leg: actionDesc.leg,
+    leg: merchantLeg,
     sideLabel,
+    tabHintLabel,
     kind: "ABSENT",
     priority: 0,
     tone: "slate",
     targetRank,
     myRank: null,
+    matchedNick: null,
     isBeyondVisibleTop10: false,
     myPrice: null,
     targetPrice: null,
@@ -264,7 +287,7 @@ export function evaluatePanelPositioning(params: {
     safeAlternativePrice: null,
     safeAlternativeMarginPct: null,
     detectedMerchantTier: detectedTier,
-    headline: `${panel.bank} · ${panel.asset} (${sideLabel})`,
+    headline: `${panelTag} · ${panel.bank} · ${panel.asset} (${sideLabel})`,
     actionHint: "Sin anuncio propio en el Top 20 de este filtro.",
     filterContext,
     calcBuyBank: panel.bank,
@@ -273,28 +296,30 @@ export function evaluatePanelPositioning(params: {
     calcSellRate: 0,
   });
 
-  if (!cleanNick || !result || result.asset !== panel.asset || result.trade_type !== panel.tradeType) {
+  if (ownNickSet.size === 0 || !result || result.asset !== panel.asset || result.trade_type !== panel.tradeType) {
     return makeAbsent(null);
   }
 
   const allEntries = extractRankPool(result);
-  const overallHit = allEntries.find((e) => e.nick_name.trim().toLowerCase() === cleanNick);
+  const overallHit = allEntries.find((e) => ownNickSet.has(e.nick_name.trim().toLowerCase()));
   const detectedTier = overallHit
     ? normalizeDetectedTier(overallHit.is_merchant, overallHit.merchant_tier)
     : null;
 
   const pool = ignorePromoted ? allEntries.filter((e) => !e.is_promoted) : allEntries;
-  const myIdx = pool.findIndex((e) => e.nick_name.trim().toLowerCase() === cleanNick);
+  const myIdx = pool.findIndex((e) => ownNickSet.has(e.nick_name.trim().toLowerCase()));
   if (myIdx === -1) {
     return makeAbsent(detectedTier);
   }
 
   const myEntry = pool[myIdx];
+  const matchedNick = myEntry.nick_name;
   const myRank = myIdx + 1;
   const visibleRows = Math.max(1, panel.rows || 10);
   const isBeyondVisibleTop10 = myRank > visibleRows;
   const effTier = detectedTier && merchantTier === "STANDARD" ? detectedTier : merchantTier;
   const opp = oppositeLegByAsset?.[panel.asset] ?? null;
+  const merchantEvalPerspective: P2POrderPerspective = "MAKER";
 
   // En Binance: pestaña SELL (Compra Maker) ordena DESC (subir precio supera); pestaña BUY (Venta Maker) ordena ASC (bajar precio supera)
   const isSellTab = panel.tradeType === "SELL";
@@ -306,11 +331,11 @@ export function evaluatePanelPositioning(params: {
     const isTie = Math.abs(myEntry.price - targetEntry.price) < safeStep * 0.5;
     const candidatePrice = roundPrice3(targetEntry.price + beatDir * safeStep);
     const roiInfo = computeRoiForLeg({
-      leg: actionDesc.leg,
+      leg: merchantLeg,
       candidatePrice,
       panelBank: panel.bank,
       opposite: opp,
-      perspective,
+      perspective: merchantEvalPerspective,
       merchantTier: effTier,
       capitalCrypto,
     });
@@ -322,16 +347,15 @@ export function evaluatePanelPositioning(params: {
 
       for (let idx = targetIdx + 1; idx < Math.min(pool.length, 10); idx += 1) {
         const rival = pool[idx];
-        const cand =
-          rival.nick_name.trim().toLowerCase() === cleanNick
-            ? myEntry.price
-            : roundPrice3(rival.price + beatDir * safeStep);
+        const cand = ownNickSet.has(rival.nick_name.trim().toLowerCase())
+          ? myEntry.price
+          : roundPrice3(rival.price + beatDir * safeStep);
         const altRoi = computeRoiForLeg({
-          leg: actionDesc.leg,
+          leg: merchantLeg,
           candidatePrice: cand,
           panelBank: panel.bank,
           opposite: opp,
-          perspective,
+          perspective: merchantEvalPerspective,
           merchantTier: effTier,
           capitalCrypto,
         });
@@ -344,11 +368,11 @@ export function evaluatePanelPositioning(params: {
       }
 
       const fallbackCalc = computeRoiForLeg({
-        leg: actionDesc.leg,
+        leg: merchantLeg,
         candidatePrice: safeAltPrice ?? candidatePrice,
         panelBank: panel.bank,
         opposite: opp,
-        perspective,
+        perspective: merchantEvalPerspective,
         merchantTier: effTier,
         capitalCrypto,
       });
@@ -356,16 +380,19 @@ export function evaluatePanelPositioning(params: {
       return {
         panelId: panel.id,
         panelIndex,
+        panelTag,
         asset: panel.asset,
         tradeType: panel.tradeType,
         bank: panel.bank,
-        leg: actionDesc.leg,
+        leg: merchantLeg,
         sideLabel,
+        tabHintLabel,
         kind: "MARGIN_ALERT",
         priority: 100,
         tone: "rose",
         targetRank,
         myRank,
+        matchedNick,
         isBeyondVisibleTop10,
         myPrice: myEntry.price,
         targetPrice: targetEntry.price,
@@ -378,12 +405,12 @@ export function evaluatePanelPositioning(params: {
         safeAlternativePrice: safeAltPrice,
         safeAlternativeMarginPct: safeAltMargin,
         detectedMerchantTier: detectedTier,
-        headline: `${panel.bank} · ${panel.asset} (${sideLabel}) · #${myRank} → Meta #${targetRank}`,
+        headline: `${panelTag} · ${panel.bank} · ${panel.asset} (${sideLabel}) · #${myRank} → #${targetRank}`,
         actionHint:
           safeAltRank && safeAltPrice
-            ? `Meta #${targetRank} (Bs. ${formatP2PRate(candidatePrice)}) da ${roiInfo.roiPct.toFixed(
+            ? `Meta #${targetRank} (Bs. ${formatP2PRate(candidatePrice)}) daría ${roiInfo.roiPct.toFixed(
                 2
-              )}% pérdida. Mejor puesto rentable: #${safeAltRank} a Bs. ${formatP2PRate(
+              )}% pérdida. Seguro en #${safeAltRank}: Bs. ${formatP2PRate(
                 safeAltPrice
               )} (+${(safeAltMargin ?? 0).toFixed(2)}%).`
             : `Meta #${targetRank} (Bs. ${formatP2PRate(candidatePrice)}) rompe equilibrio (${roiInfo.roiPct.toFixed(
@@ -404,16 +431,19 @@ export function evaluatePanelPositioning(params: {
     return {
       panelId: panel.id,
       panelIndex,
+      panelTag,
       asset: panel.asset,
       tradeType: panel.tradeType,
       bank: panel.bank,
-      leg: actionDesc.leg,
+      leg: merchantLeg,
       sideLabel,
+      tabHintLabel,
       kind,
       priority,
       tone: "amber",
       targetRank,
       myRank,
+      matchedNick,
       isBeyondVisibleTop10,
       myPrice: myEntry.price,
       targetPrice: targetEntry.price,
@@ -426,14 +456,14 @@ export function evaluatePanelPositioning(params: {
       safeAlternativePrice: null,
       safeAlternativeMarginPct: null,
       detectedMerchantTier: detectedTier,
-      headline: `${panel.bank} · ${panel.asset} (${sideLabel}) · ${prefixTag} → Meta #${targetRank}`,
+      headline: `${panelTag} · ${panel.bank} · ${panel.asset} (${sideLabel}) · ${prefixTag} → #${targetRank}`,
       actionHint: isTie
-        ? `Empate en Bs. ${formatP2PRate(targetEntry.price)} con ${targetEntry.nick_name}. Ajusta a Bs. ${formatP2PRate(
+        ? `Empate en #${targetRank} (Bs. ${formatP2PRate(targetEntry.price)}) con ${targetEntry.nick_name}. Ajusta a Bs. ${formatP2PRate(
             candidatePrice
-          )} para tomar desempate.`
-        : `Publica a Bs. ${formatP2PRate(candidatePrice)} (${delta >= 0 ? "+" : ""}${delta.toFixed(
-            2
-          )} Bs vs tu tasa) para superar a ${targetEntry.nick_name}.`,
+          )} para pasar arriba.`
+        : `Tú #${myRank} (Bs. ${formatP2PRate(myEntry.price)}) → publica Bs. ${formatP2PRate(candidatePrice)} (${
+            delta >= 0 ? "+" : ""
+          }${delta.toFixed(2)}) para pasar a ${targetEntry.nick_name}.`,
       filterContext,
       calcBuyBank: roiInfo.buyBank,
       calcBuyRate: roiInfo.buyRate,
@@ -451,27 +481,30 @@ export function evaluatePanelPositioning(params: {
     if (gap > safeStep * 2.001) {
       const cushionPrice = roundPrice3(secondEntry.price + beatDir * safeStep);
       const roiInfo = computeRoiForLeg({
-        leg: actionDesc.leg,
+        leg: merchantLeg,
         candidatePrice: cushionPrice,
         panelBank: panel.bank,
         opposite: opp,
-        perspective,
+        perspective: merchantEvalPerspective,
         merchantTier: effTier,
         capitalCrypto,
       });
       return {
         panelId: panel.id,
         panelIndex,
+        panelTag,
         asset: panel.asset,
         tradeType: panel.tradeType,
         bank: panel.bank,
-        leg: actionDesc.leg,
+        leg: merchantLeg,
         sideLabel,
+        tabHintLabel,
         kind: "CUSHION",
         priority: 50,
         tone: "emerald",
         targetRank,
         myRank,
+        matchedNick,
         isBeyondVisibleTop10,
         myPrice: myEntry.price,
         targetPrice: secondEntry.price,
@@ -484,10 +517,10 @@ export function evaluatePanelPositioning(params: {
         safeAlternativePrice: null,
         safeAlternativeMarginPct: null,
         detectedMerchantTier: detectedTier,
-        headline: `${panel.bank} · ${panel.asset} (${sideLabel}) · Líder #1`,
-        actionHint: `Tienes +${gap.toFixed(2)} Bs de colchón sobre #2 (${secondEntry.nick_name}). Ajusta a Bs. ${formatP2PRate(
+        headline: `${panelTag} · ${panel.bank} · ${panel.asset} (${sideLabel}) · #1 c/ colchón`,
+        actionHint: `Tienes +${gap.toFixed(2)} Bs sobre #2 (${secondEntry.nick_name}). Ajusta a Bs. ${formatP2PRate(
           cushionPrice
-        )} sin perder el #1.`,
+        )} sin perder #1.`,
         filterContext,
         calcBuyBank: roiInfo.buyBank,
         calcBuyRate: roiInfo.buyRate,
@@ -498,11 +531,11 @@ export function evaluatePanelPositioning(params: {
   }
 
   const currentRoi = computeRoiForLeg({
-    leg: actionDesc.leg,
+    leg: merchantLeg,
     candidatePrice: myEntry.price,
     panelBank: panel.bank,
     opposite: opp,
-    perspective,
+    perspective: merchantEvalPerspective,
     merchantTier: effTier,
     capitalCrypto,
   });
@@ -510,16 +543,19 @@ export function evaluatePanelPositioning(params: {
   return {
     panelId: panel.id,
     panelIndex,
+    panelTag,
     asset: panel.asset,
     tradeType: panel.tradeType,
     bank: panel.bank,
-    leg: actionDesc.leg,
+    leg: merchantLeg,
     sideLabel,
+    tabHintLabel,
     kind: "ON_TARGET",
     priority: 20,
     tone: "cyan",
     targetRank,
     myRank,
+    matchedNick,
     isBeyondVisibleTop10,
     myPrice: myEntry.price,
     targetPrice: myEntry.price,
@@ -532,7 +568,7 @@ export function evaluatePanelPositioning(params: {
     safeAlternativePrice: null,
     safeAlternativeMarginPct: null,
     detectedMerchantTier: detectedTier,
-    headline: `${panel.bank} · ${panel.asset} (${sideLabel}) · En meta #${myRank}`,
+    headline: `${panelTag} · ${panel.bank} · ${panel.asset} (${sideLabel}) · En meta #${myRank}`,
     actionHint: "Posición calibrada en tu objetivo. Mantener tasa actual.",
     filterContext,
     calcBuyBank: currentRoi.buyBank,
@@ -545,10 +581,10 @@ export function evaluatePanelPositioning(params: {
 function deriveOppositeLegsByAsset(
   panels: readonly P2PWatchPanelConfig[],
   resultsByPanelId: Record<string, PanelOrderbookResult | undefined>,
-  perspective: P2POrderPerspective,
   merchantNick: string
 ): Record<string, OppositeAssetLeg> {
-  const cleanNick = merchantNick.trim().toLowerCase();
+  const ownNicks = parseMerchantNickList(merchantNick);
+  const ownNickSet = new Set(ownNicks.map((n) => n.toLowerCase()));
   const marketMap: Record<string, OppositeAssetLeg> = {};
   const ownMap: Record<string, OppositeAssetLeg> = {};
 
@@ -585,16 +621,17 @@ function deriveOppositeLegsByAsset(
     if (!res || !res.ads.length || res.asset !== panel.asset || res.trade_type !== panel.tradeType) {
       continue;
     }
-    const action = resolvePanelActionDescriptor(panel.tradeType, perspective);
+    // Siempre desde rol de comerciante anunciante: pestaña SELL = Tu Compra; pestaña BUY = Tu Venta
+    const merchantLeg: "BUY" | "SELL" = panel.tradeType === "SELL" ? "BUY" : "SELL";
     const organicAd = res.ads.find((a) => !a.is_promoted) ?? res.ads[0];
     if (organicAd) {
-      recordCandidate(marketMap, panel.asset, panel.bank, action.leg, organicAd.price);
+      recordCandidate(marketMap, panel.asset, panel.bank, merchantLeg, organicAd.price);
     }
-    if (cleanNick) {
+    if (ownNickSet.size > 0) {
       const pool = extractRankPool(res);
-      const ownItem = pool.find((item) => item.nick_name.trim().toLowerCase() === cleanNick);
+      const ownItem = pool.find((item) => ownNickSet.has(item.nick_name.trim().toLowerCase()));
       if (ownItem) {
-        recordCandidate(ownMap, panel.asset, panel.bank, action.leg, ownItem.price);
+        recordCandidate(ownMap, panel.asset, panel.bank, merchantLeg, ownItem.price);
       }
     }
   }
@@ -644,7 +681,6 @@ export function buildPositioningHudState(params: {
   const autoOpposite = deriveOppositeLegsByAsset(
     panels,
     resultsByPanelId,
-    perspective,
     merchantNick
   );
   const mergedOpposite: Partial<Record<string, OppositeAssetLeg>> = {
@@ -677,7 +713,13 @@ export function buildPositioningHudState(params: {
     }
   });
 
-  const actionable = evals
+  // Si el comerciante fijó alertas en uno o más paneles (campana 🔔), silenciar automáticamente los demás
+  const watchedPanels = resolveNotificationPanels(panels);
+  const watchedIds = new Set(watchedPanels.map((p) => p.id));
+  const isFilteredByWatch = panels.some((p) => Boolean(p.alertsEnabled));
+  const watchedEvals = evals.filter((ev) => watchedIds.has(ev.panelId));
+
+  const actionable = watchedEvals
     .filter(
       (ev) =>
         ev.kind === "MARGIN_ALERT" ||
@@ -694,14 +736,16 @@ export function buildPositioningHudState(params: {
     });
 
   const summary: PositioningHudSummary = {
-    totalEvaluated: evals.length,
-    totalMatched: evals.filter((e) => e.kind !== "ABSENT").length,
-    marginAlertCount: evals.filter((e) => e.kind === "MARGIN_ALERT").length,
-    outrankedCount: evals.filter((e) => e.kind === "OUTRANKED" || e.kind === "TIE_OUTRANKED").length,
-    cushionCount: evals.filter((e) => e.kind === "CUSHION").length,
-    onTargetCount: evals.filter((e) => e.kind === "ON_TARGET").length,
-    absentCount: evals.filter((e) => e.kind === "ABSENT").length,
+    totalEvaluated: watchedEvals.length,
+    totalMatched: watchedEvals.filter((e) => e.kind !== "ABSENT").length,
+    marginAlertCount: watchedEvals.filter((e) => e.kind === "MARGIN_ALERT").length,
+    outrankedCount: watchedEvals.filter((e) => e.kind === "OUTRANKED" || e.kind === "TIE_OUTRANKED").length,
+    cushionCount: watchedEvals.filter((e) => e.kind === "CUSHION").length,
+    onTargetCount: watchedEvals.filter((e) => e.kind === "ON_TARGET").length,
+    absentCount: watchedEvals.filter((e) => e.kind === "ABSENT").length,
     actionableCount: actionable.length,
+    watchedCount: watchedPanels.length,
+    isFilteredByWatch,
   };
 
   const capSecondary = Math.max(0, maxSecondaryVisible);
@@ -713,5 +757,69 @@ export function buildPositioningHudState(params: {
     byPanelId,
     detectedMerchantTier: detectedTier,
     summary,
+  };
+}
+
+export const CRITICAL_ALERT_SOUND_COOLDOWN_MS = 15_000;
+
+export interface CriticalAlertSoundDecision {
+  shouldPlay: boolean;
+  severity: "MARGIN" | "OUTRANKED" | null;
+  signature: string | null;
+}
+
+/**
+ * Decide si debe sonar una alerta auditiva para evitar saturación cuando se compite
+ * contra un bot cada 2s: solo evalúa la alerta más crítica (`primaryAlert`) y exige
+ * un cooldown mínimo (`15s` por defecto) entre sonidos.
+ */
+export function evaluateCriticalAlertSound(params: {
+  primaryAlert: PanelPositioningEval | null;
+  soundEnabled: boolean;
+  isPaused: boolean;
+  nowMs: number;
+  lastPlayedAtMs: number;
+  lastSignature: string | null;
+  cooldownMs?: number;
+}): CriticalAlertSoundDecision {
+  const {
+    primaryAlert,
+    soundEnabled,
+    isPaused,
+    nowMs,
+    lastPlayedAtMs,
+    lastSignature,
+    cooldownMs = CRITICAL_ALERT_SOUND_COOLDOWN_MS,
+  } = params;
+
+  if (!soundEnabled || isPaused || !primaryAlert) {
+    return { shouldPlay: false, severity: null, signature: null };
+  }
+
+  const isMargin = primaryAlert.kind === "MARGIN_ALERT";
+  const isOutranked =
+    primaryAlert.kind === "OUTRANKED" || primaryAlert.kind === "TIE_OUTRANKED";
+  if (!isMargin && !isOutranked) {
+    return { shouldPlay: false, severity: null, signature: null };
+  }
+
+  const priceKey =
+    primaryAlert.targetPrice !== null
+      ? primaryAlert.targetPrice.toFixed(3)
+      : "na";
+  const signature = `${primaryAlert.panelId}:${primaryAlert.kind}:${priceKey}`;
+
+  if (lastPlayedAtMs > 0 && nowMs - lastPlayedAtMs < cooldownMs) {
+    return { shouldPlay: false, severity: null, signature };
+  }
+
+  if (signature === lastSignature && lastPlayedAtMs > 0 && nowMs - lastPlayedAtMs < cooldownMs * 2) {
+    return { shouldPlay: false, severity: null, signature };
+  }
+
+  return {
+    shouldPlay: true,
+    severity: isMargin ? "MARGIN" : "OUTRANKED",
+    signature,
   };
 }
