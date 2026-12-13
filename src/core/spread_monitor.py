@@ -70,8 +70,9 @@ CACHE_TTL_SECONDS: float = 12.0
 PANEL_CACHE_TTL_SECONDS: float = 1.8
 PANEL_STALE_TTL_SECONDS: float = 45.0
 MAX_PANEL_CACHE_ENTRIES: int = 256
-BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 12.0
+BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 6.0
 REF_RATE_TTL_SECONDS: float = 30.0
+MAX_BAPI_UPSTREAM_CONCURRENCY: int = 4
 ALLOWED_P2P_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", "BNB", "ETH"})
 ALLOWED_P2P_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
 
@@ -86,6 +87,7 @@ class _InFlightPanelCall:
 
 _PANEL_CACHE_LOCK = threading.Lock()
 _PANEL_INFLIGHT: dict[tuple[Any, ...], _InFlightPanelCall] = {}
+_BAPI_UPSTREAM_SEM = threading.BoundedSemaphore(MAX_BAPI_UPSTREAM_CONCURRENCY)
 _SHARED_CLIENT_LOCK = threading.Lock()
 _SHARED_PUBLIC_CLIENT: BinanceP2PClient | None = None
 _BAPI_CIRCUIT_BREAKER_UNTIL: float = 0.0
@@ -1583,17 +1585,18 @@ class SpreadMonitor:
         trans_arg: float | None = trans_amount_ves if trans_amount_ves > 0 else None
 
         try:
-            resp = _search_ads_fast(
-                active_client,
-                asset=asset,
-                fiat=fiat,
-                trade_type=trade_type,
-                rows=rows,
-                pay_types=pay_types,
-                trans_amount=trans_arg,
-                merchant_check=merchant_only,
-                use_public_bapi=True,
-            )
+            with _BAPI_UPSTREAM_SEM:
+                resp = _search_ads_fast(
+                    active_client,
+                    asset=asset,
+                    fiat=fiat,
+                    trade_type=trade_type,
+                    rows=rows,
+                    pay_types=pay_types,
+                    trans_amount=trans_arg,
+                    merchant_check=merchant_only,
+                    use_public_bapi=True,
+                )
             raw_total = int(getattr(resp, "total", 0) or 0)
             for item in resp.data:
                 serialized = self._serialize_orderbook_ad(
@@ -1693,6 +1696,24 @@ class SpreadMonitor:
             organic.sort(key=lambda a: float(a["price"]), reverse=(trade_type == "SELL"))
             working = [*promo, *organic]
 
+        depth_ranks: list[dict[str, Any]] = []
+        organic_seq = 0
+        for overall_idx, ad_item in enumerate(working[:20], start=1):
+            promoted_flag = bool(ad_item.get("is_promoted"))
+            if not promoted_flag:
+                organic_seq += 1
+            depth_ranks.append({
+                "nick_name": str(ad_item.get("nick_name") or ""),
+                "price": float(ad_item.get("price") or 0.0),
+                "is_promoted": promoted_flag,
+                "is_merchant": bool(ad_item.get("is_merchant")),
+                "merchant_tier": str(ad_item.get("merchant_tier") or "NONE"),
+                "month_orders": int(ad_item.get("month_orders") or 0),
+                "finish_rate_pct": float(ad_item.get("finish_rate_pct") or 0.0),
+                "rank_overall": overall_idx,
+                "rank_organic": None if promoted_flag else organic_seq,
+            })
+
         working = working[:target_rows]
 
         organic_candidates = [a for a in working if not a.get("is_promoted")]
@@ -1733,6 +1754,7 @@ class SpreadMonitor:
             "verified_count": verified_count,
             "unverified_count": unverified_count,
             "ads": working,
+            "depth_ranks": depth_ranks,
             "source": source_label,
             "timestamp": datetime.now(UTC),
         }
@@ -1897,7 +1919,7 @@ class SpreadMonitor:
         upstream_results: dict[tuple[Any, ...], tuple[int, list[dict[str, Any]], str]] = {}
 
         if owns_client and len(unique_keys) > 1:
-            with ThreadPoolExecutor(max_workers=min(8, len(unique_keys))) as pool:
+            with ThreadPoolExecutor(max_workers=min(MAX_BAPI_UPSTREAM_CONCURRENCY, len(unique_keys))) as pool:
                 fut_map = {
                     u_key: pool.submit(
                         self._fetch_raw_panel_upstream,

@@ -396,6 +396,7 @@ export function buildCalculatorAdHref(params: {
   pairedSellRate?: number | null;
   amountUsdt: number;
   role: P2POrderPerspective;
+  asset?: P2PAssetSymbol | string;
 }): string {
   const cleanBank = (params.adBank || "Pago Móvil").trim() || "Pago Móvil";
   const safePrice = Number.isFinite(params.adPrice) && params.adPrice > 0 ? params.adPrice : 0;
@@ -429,6 +430,9 @@ export function buildCalculatorAdHref(params: {
   query.set("sellRate", formatP2PRate(sellRate));
   query.set("amount", String(params.amountUsdt > 0 ? params.amountUsdt : 100));
   query.set("role", params.role);
+  if (params.asset && params.asset.trim().toUpperCase() === "USDC") {
+    query.set("asset", "USDC");
+  }
 
   return `/calculator?${query.toString()}`;
 }
@@ -568,6 +572,26 @@ export function orderPanelBanks(
   const primaryBank = cleanBanks[matchIdx];
   const extraBanks = cleanBanks.filter((_, idx) => idx !== matchIdx);
   return { primaryBank, extraBanks };
+}
+
+export function mergePanelResults<T extends { panel_id: string }>(
+  prev: Record<string, T | undefined>,
+  incoming: readonly T[],
+  activePanels: readonly Pick<P2PWatchPanelConfig, "id">[]
+): Record<string, T> {
+  const activeIds = new Set(activePanels.map((p) => p.id));
+  const merged: Record<string, T> = {};
+  for (const [key, val] of Object.entries(prev)) {
+    if (val && activeIds.has(key)) {
+      merged[key] = val;
+    }
+  }
+  for (const item of incoming) {
+    if (activeIds.has(item.panel_id)) {
+      merged[item.panel_id] = item;
+    }
+  }
+  return merged;
 }
 
 export function haveStructuralPanelFiltersChanged(

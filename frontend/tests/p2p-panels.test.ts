@@ -15,6 +15,7 @@ import {
   duplicateP2PPanel,
   formatP2PRate,
   haveStructuralPanelFiltersChanged,
+  mergePanelResults,
   orderPanelBanks,
   removeP2PPanel,
   resolveBoardAutoPair,
@@ -328,4 +329,61 @@ test("resolveBoardAutoPair isolates USDT and USDC rates unless explicitly crosse
   assert.equal(pinnedPair.effSellAsset, "USDC");
   assert.equal(pinnedPair.effSellRate, 1105);
   assert.equal(pinnedPair.hasMixedAssets, true);
+});
+
+test("mergePanelResults preserves existing panels on partial batches and prunes removed IDs", () => {
+  const panels = createDefaultP2PPanels(5);
+  const mkRes = (id: string, asset: string, tradeType: string) => ({
+    panel_id: id,
+    asset,
+    fiat: "VES",
+    trade_type: tradeType,
+    bank_filter: "Banesco",
+    pay_types: ["Banesco"],
+    trans_amount_ves: 100000,
+    merchant_only: false,
+    hide_promoted: false,
+    sort_by: "PRICE",
+    total_ads: 10,
+    best_price: 1095,
+    vwap_price: 1095,
+    visible_liquidity_crypto: 1000,
+    verified_count: 5,
+    unverified_count: 5,
+    ads: [],
+    source: "binance_bapi",
+    timestamp: "",
+  });
+
+  const initial = mergePanelResults(
+    {},
+    [mkRes(panels[0].id, panels[0].asset, panels[0].tradeType), mkRes(panels[3].id, panels[3].asset, panels[3].tradeType)],
+    panels
+  );
+  // Llega una trama parcial con solo panel[0]: NO debe borrar panel[3] que aún está activo
+  const afterPartial = mergePanelResults(
+    initial,
+    [mkRes(panels[0].id, panels[0].asset, panels[0].tradeType)],
+    panels
+  );
+  assert.ok(afterPartial[panels[0].id]);
+  assert.ok(afterPartial[panels[3].id]);
+
+  // Si se cierra panels[3], se poda limpiamente
+  const pruned = mergePanelResults(afterPartial, [], panels.slice(0, 3));
+  assert.equal(pruned[panels[3].id], undefined);
+});
+
+test("buildCalculatorAdHref appends asset=USDC only when USDC is passed, preserving default USDT URL", () => {
+  const usdcHref = buildCalculatorAdHref({
+    leg: "BUY",
+    adPrice: 1105.0,
+    adBank: "Mercantil",
+    pairedSellBank: "Mercantil",
+    pairedSellRate: 1110.0,
+    amountUsdt: 250,
+    role: "MAKER",
+    asset: "USDC",
+  });
+  assert.ok(usdcHref.includes("asset=USDC"));
 });

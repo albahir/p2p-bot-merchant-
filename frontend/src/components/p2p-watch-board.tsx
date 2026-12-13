@@ -11,8 +11,11 @@ import {
   PanelOrderbookResult,
   PanelQueryRequestItem,
   getBatchOrderbookPanels,
+  getCurrentUser,
+  updateRecoveryProfile,
 } from "@/lib/api";
 import { computeBookFlowSummary, dedupeCanonicalBanks } from "@/lib/matrix-utils";
+import type { MerchantTier } from "@/lib/p2p-calculator";
 import {
   DEFAULT_P2P_PANEL_COUNT,
   DEFAULT_P2P_REFRESH_MS,
@@ -37,6 +40,7 @@ import {
   duplicateP2PPanel,
   formatP2PRate,
   haveStructuralPanelFiltersChanged,
+  mergePanelResults,
   orderPanelBanks,
   removeP2PPanel,
   resolveBoardAutoPair,
@@ -47,6 +51,15 @@ import {
   setP2PPanelCount,
   updateP2PPanel,
 } from "@/lib/p2p-panels";
+import {
+  PositioningGoalRank,
+  buildPositioningHudState,
+} from "@/lib/p2p-positioning";
+
+const P2P_MERCHANT_NICK_KEY = "p2p_merchant_nick_v1";
+const P2P_POSITIONING_GOAL_KEY = "p2p_positioning_goal_v1";
+const P2P_POSITIONING_ORG_KEY = "p2p_positioning_org_v1";
+const P2P_POSITIONING_HUD_OPEN_KEY = "p2p_positioning_hud_open_v1";
 
 interface PinnedLegState {
   advNo: string;
@@ -60,6 +73,7 @@ interface P2PWatchBoardProps {
   perspective: P2POrderPerspective;
   isMaker: boolean;
   amountUsdt: number;
+  merchantTier?: MerchantTier;
   selectedBankChip?: string;
   orderbookFlow?: FilteredOrderbook | null;
   externalRefreshKey?: number;
@@ -120,6 +134,7 @@ export function P2PWatchBoard({
   perspective,
   isMaker,
   amountUsdt,
+  merchantTier = "STANDARD",
   selectedBankChip = "Todos",
   orderbookFlow = null,
   externalRefreshKey = 0,
@@ -157,10 +172,19 @@ export function P2PWatchBoard({
   const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [wsRetryNonce, setWsRetryNonce] = useState<number>(0);
   const [lastWsSyncClock, setLastWsSyncClock] = useState<string | null>(null);
+  const [merchantNick, setMerchantNick] = useState<string>("");
+  const [nickDraft, setNickDraft] = useState<string>("");
+  const [goalRank, setGoalRank] = useState<PositioningGoalRank>(1);
+  const [ignorePromotedRank, setIgnorePromotedRank] = useState<boolean>(true);
+  const [hudOpen, setHudOpen] = useState<boolean>(true);
+  const [hudMinimized, setHudMinimized] = useState<boolean>(false);
+  const [hudShowAll, setHudShowAll] = useState<boolean>(false);
 
   const hydratedRef = useRef<boolean>(false);
   const wasLiveRef = useRef<boolean>(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const panelsRef = useRef<P2PWatchPanelConfig[]>(panels);
+  panelsRef.current = panels;
   const debouncedPanelsRef = useRef<P2PWatchPanelConfig[]>(debouncedPanels);
   debouncedPanelsRef.current = debouncedPanels;
   const pendingWsSyncAtRef = useRef<number | null>(null);
@@ -191,12 +215,26 @@ export function P2PWatchBoard({
     );
     const storedClean =
       window.localStorage.getItem(P2P_CLEAN_VIEW_STORAGE_KEY) === "1";
+    const profileNick = getCurrentUser()?.binance_nickname?.trim() || "";
+    const storedNick = (window.localStorage.getItem(P2P_MERCHANT_NICK_KEY) || "").trim();
+    const initialNick = profileNick || storedNick;
+    const rawGoal = Number(window.localStorage.getItem(P2P_POSITIONING_GOAL_KEY));
+    const initialGoal: PositioningGoalRank =
+      rawGoal === 2 || rawGoal === 3 || rawGoal === 5 ? rawGoal : 1;
+    const initialOrg = window.localStorage.getItem(P2P_POSITIONING_ORG_KEY) !== "0";
+    const initialHudOpen = window.localStorage.getItem(P2P_POSITIONING_HUD_OPEN_KEY) !== "0";
+
     hydratedRef.current = true;
     setPanels(stored);
     setDebouncedPanels(stored);
     setRefreshRateMs(storedRefresh);
     setLayoutRows(storedLayout);
     setIsCleanView(storedClean);
+    setMerchantNick(initialNick);
+    setNickDraft(initialNick);
+    setGoalRank(initialGoal);
+    setIgnorePromotedRank(initialOrg);
+    setHudOpen(initialHudOpen);
     setIsHydrated(true);
   }, []);
 
@@ -217,6 +255,37 @@ export function P2PWatchBoard({
     }, 380);
     return () => window.clearTimeout(timer);
   }, [panels]);
+
+  // Podar resultados de paneles cerrados sin borrar paneles vigentes en espera
+  useEffect(() => {
+    setResultsByPanelId((prev) => mergePanelResults(prev, [], panels));
+  }, [panels]);
+
+  // Persistir preferencia de posicionamiento
+  useEffect(() => {
+    if (!hydratedRef.current || typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(P2P_MERCHANT_NICK_KEY, merchantNick);
+      window.localStorage.setItem(P2P_POSITIONING_GOAL_KEY, String(goalRank));
+      window.localStorage.setItem(P2P_POSITIONING_ORG_KEY, ignorePromotedRank ? "1" : "0");
+      window.localStorage.setItem(P2P_POSITIONING_HUD_OPEN_KEY, hudOpen ? "1" : "0");
+    } catch {
+      // Ignorar errores de almacenamiento
+    }
+  }, [merchantNick, goalRank, ignorePromotedRank, hudOpen]);
+
+  function commitMerchantNick(raw: string) {
+    const clean = raw.replace(/\s+/g, " ").trim().slice(0, 80);
+    setMerchantNick(clean);
+    setNickDraft(clean);
+    if (clean) {
+      setHudOpen(true);
+      setHudMinimized(false);
+    }
+    if (getCurrentUser()) {
+      void updateRecoveryProfile({ binance_nickname: clean }).catch(() => null);
+    }
+  }
 
   // Persistir tasa fija de refresco
   useEffect(() => {
@@ -321,16 +390,16 @@ export function P2PWatchBoard({
 
         const elapsed =
           (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-        const nextMap: Record<string, PanelOrderbookResult> = {};
         let fallbackCount = 0;
         for (const item of response.panels) {
-          nextMap[item.panel_id] = item;
           if (item.source === "error_fallback" || item.source === "stale_cache") {
             fallbackCount += 1;
           }
         }
         const fallbackRatio = response.panels.length > 0 ? fallbackCount / response.panels.length : 0;
-        setResultsByPanelId(nextMap);
+        setResultsByPanelId((prev) =>
+          mergePanelResults(prev, response.panels, panelsRef.current)
+        );
         setLastLatencyMs(Math.max(1, Math.round(elapsed)));
         setLastWsSyncClock(formatLiveClockNow());
         setBoardError(null);
@@ -407,10 +476,7 @@ export function P2PWatchBoard({
           panels?: PanelOrderbookResult[];
         };
         if (msg?.type === "panels_update" && Array.isArray(msg.panels)) {
-          const nextMap: Record<string, PanelOrderbookResult> = {};
-          for (const item of msg.panels) {
-            nextMap[item.panel_id] = item;
-          }
+          const incomingPanels = msg.panels;
           if (pendingWsSyncAtRef.current !== null) {
             const nowMs =
               typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -418,7 +484,9 @@ export function P2PWatchBoard({
             pendingWsSyncAtRef.current = null;
           }
           setLastWsSyncClock(formatLiveClockNow());
-          setResultsByPanelId(nextMap);
+          setResultsByPanelId((prev) =>
+            mergePanelResults(prev, incomingPanels, panelsRef.current)
+          );
           setBoardError(null);
           setLoading(false);
           setRefreshing(false);
@@ -566,6 +634,34 @@ export function P2PWatchBoard({
     ]
   );
 
+  const hudState = useMemo(
+    () =>
+      buildPositioningHudState({
+        panels,
+        resultsByPanelId,
+        merchantNick,
+        targetRank: goalRank,
+        ignorePromoted: ignorePromotedRank,
+        stepVes: 0.01,
+        perspective,
+        merchantTier,
+        capitalCrypto: amountUsdt,
+        maxSecondaryVisible: 2,
+      }),
+    [
+      panels,
+      resultsByPanelId,
+      merchantNick,
+      goalRank,
+      ignorePromotedRank,
+      perspective,
+      merchantTier,
+      amountUsdt,
+    ]
+  );
+
+  const cleanMerchantNick = merchantNick.trim().toLowerCase();
+
   const gridStyle = useMemo(
     () => computeAutoPanelGridStyle(panels.length, layoutRows),
     [panels.length, layoutRows]
@@ -670,12 +766,14 @@ export function P2PWatchBoard({
       panel.tradeType === "BUY" ? "Comprar" : "Vender"
     })`;
     const rawPanelResult = resultsByPanelId[panel.id];
-    const isResultSynced =
-      !rawPanelResult ||
-      (rawPanelResult.asset === panel.asset &&
-        rawPanelResult.trade_type === panel.tradeType);
-    const displayResult = isResultSynced ? rawPanelResult : undefined;
+    const hasMatchingResult = Boolean(
+      rawPanelResult &&
+        rawPanelResult.asset === panel.asset &&
+        rawPanelResult.trade_type === panel.tradeType
+    );
+    const displayResult = hasMatchingResult ? rawPanelResult : undefined;
     const ads = displayResult?.ads ?? [];
+    const panelPos = hudState.byPanelId[panel.id];
     const actionDesc = resolvePanelActionDescriptor(panel.tradeType, perspective);
     const draftValue =
       amountDrafts[panel.id] !== undefined
@@ -687,6 +785,30 @@ export function P2PWatchBoard({
     const isRoseTone = actionDesc.tone === "rose";
     const isTwoRow = layoutRows === 2;
     const minAvailableTime = displayResult?.min_available_time_min ?? null;
+
+    const myRankPillEl = cleanMerchantNick && panelPos ? (
+      panelPos.myRank !== null ? (
+        <span
+          title={panelPos.actionHint}
+          className={`px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold tabular-nums shrink-0 ${
+            panelPos.kind === "MARGIN_ALERT"
+              ? "bg-rose-600 text-white"
+              : panelPos.kind === "OUTRANKED" || panelPos.kind === "TIE_OUTRANKED"
+              ? "bg-amber-500 text-black"
+              : "bg-cyan-400 text-black"
+          }`}
+        >
+          Tú: #{panelPos.myRank}
+        </span>
+      ) : (
+        <span
+          title="Tu usuario no aparece en el Top 20 de este filtro"
+          className="px-1.5 py-0.5 rounded bg-[#111722] border border-[#2d384c] text-[9.5px] font-mono text-slate-400 shrink-0"
+        >
+          --
+        </span>
+      )
+    ) : null;
 
     const sideTabsEl = (
       <div
@@ -999,11 +1121,14 @@ export function P2PWatchBoard({
                 </span>
               )}
             </div>
-            <span className="text-[11px] font-mono font-bold text-white tabular-nums shrink-0">
-              {displayResult && displayResult.best_price > 0
-                ? `Bs. ${formatP2PRate(displayResult.best_price)}`
-                : "—"}
-            </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {myRankPillEl}
+              <span className="text-[11px] font-mono font-bold text-white tabular-nums">
+                {displayResult && displayResult.best_price > 0
+                  ? `Bs. ${formatP2PRate(displayResult.best_price)}`
+                  : "—"}
+              </span>
+            </div>
           </div>
         ) : isTwoRow ? (
           /* Cabecera compacta (2 filas de filtros + 1 línea métricas) para aprovechar altura en grid de 2 filas */
@@ -1024,9 +1149,12 @@ export function P2PWatchBoard({
             </div>
 
             <div className="pt-1 border-t border-[#283449] flex items-center justify-between gap-1.5 text-[10px] font-mono tabular-nums">
-              <span className="font-semibold text-slate-300 truncate">
-                {actionDesc.badgeLabel}
-              </span>
+              <div className="flex items-center gap-1 min-w-0">
+                <span className="font-semibold text-slate-300 truncate">
+                  {actionDesc.badgeLabel}
+                </span>
+                {myRankPillEl}
+              </div>
               <div className="flex items-center gap-1.5 shrink-0">
                 <span className="text-white font-bold">
                   {displayResult && displayResult.best_price > 0
@@ -1050,6 +1178,7 @@ export function P2PWatchBoard({
             <div className="flex items-center justify-between gap-1.5">
               <div className="flex items-center gap-1.5 min-w-0">
                 {sideTabsEl}
+                {myRankPillEl}
               </div>
               {copyCloseEl}
             </div>
@@ -1107,9 +1236,11 @@ export function P2PWatchBoard({
         )}
 
         {/* Lista de tarjetas independientes contenidas por anuncio */}
-        {(loading || !isResultSynced) && !displayResult ? (
+        {!displayResult ? (
           <div className="p-6 text-center text-xs font-mono text-slate-400">
-            Consultando {panel.asset} en Binance P2P...
+            {refreshRateMs <= 0 && !loading
+              ? `Panel en pausa (${panel.asset}). Pulsa Reanudar o Actualizar.`
+              : `Consultando ${panel.asset} en Binance P2P...`}
           </div>
         ) : ads.length === 0 ? (
           <div className="p-4 text-center text-xs font-mono text-slate-400 space-y-2">
@@ -1185,8 +1316,13 @@ export function P2PWatchBoard({
                   resolvedPair.effSellRate > 0 ? resolvedPair.effSellRate : ad.price,
                 amountUsdt,
                 role: perspective,
+                asset: ad.asset || panel.asset,
               });
 
+              const isMine = Boolean(
+                cleanMerchantNick &&
+                  ad.nick_name.trim().toLowerCase() === cleanMerchantNick
+              );
               const isPinned =
                 actionDesc.leg === "BUY"
                   ? pinnedBuy?.advNo === ad.adv_no
@@ -1210,18 +1346,27 @@ export function P2PWatchBoard({
                   className={`p2p-ad-card text-xs ${
                     isTwoRow ? "p2p-ad-card-compact space-y-1" : "space-y-1.5"
                   } ${
-                    isPromo
+                    isMine
+                      ? "!border-cyan-400 !bg-cyan-950/35 ring-1 ring-cyan-400/50"
+                      : isPromo
                       ? "!border-amber-500 !bg-[#231d12]"
                       : isPinned
                       ? "!border-amber-400 !bg-[#221c12]"
                       : ""
                   }`}
                 >
-                  {isPromo && (
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="px-1.5 py-0.2 rounded bg-amber-500 border border-amber-400 text-[9px] font-mono font-bold uppercase tracking-wider text-slate-950">
-                        Anuncio promocionado
-                      </span>
+                  {(isPromo || isMine) && (
+                    <div className="flex items-center justify-between gap-1 flex-wrap">
+                      {isMine && (
+                        <span className="px-1.5 py-0.2 rounded bg-cyan-400 text-[9px] font-mono font-bold uppercase tracking-wider text-black">
+                          {panelPos?.myRank ? `TÚ · #${panelPos.myRank}` : "TÚ"}
+                        </span>
+                      )}
+                      {isPromo && (
+                        <span className="px-1.5 py-0.2 rounded bg-amber-500 border border-amber-400 text-[9px] font-mono font-bold uppercase tracking-wider text-slate-950">
+                          Anuncio promocionado
+                        </span>
+                      )}
                     </div>
                   )}
 
@@ -1546,8 +1691,89 @@ export function P2PWatchBoard({
           )}
         </div>
 
-        {/* Controles: Cantidad + Agregar + 1/2 filas + Vista limpia + Pausa/Reanudar + Actualizar + Scroll TV + Pantalla completa + Simular */}
+        {/* Controles: Nick + Meta + Cantidad + Agregar + 1/2 filas + Vista limpia + Pausa/Reanudar + Actualizar + Scroll TV + Pantalla completa + Simular */}
         <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="inline-flex items-center rounded-lg bg-[#151c27] border border-[#313e54] p-0.5 gap-1">
+            <label htmlFor="p2p-merchant-nick-input" className="sr-only">
+              Tu usuario comerciante Binance P2P
+            </label>
+            <input
+              id="p2p-merchant-nick-input"
+              type="text"
+              value={nickDraft}
+              onChange={(e) => setNickDraft(e.target.value)}
+              onBlur={() => {
+                if (nickDraft.trim() !== merchantNick) commitMerchantNick(nickDraft);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitMerchantNick(nickDraft);
+                }
+              }}
+              placeholder="Tu nick Binance..."
+              title="Tu alias de comerciante en Binance P2P para detectar posición y alertas"
+              className="w-28 sm:w-32 px-2 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] focus:border-cyan-400 focus:outline-none text-[10.5px] font-mono text-white placeholder:text-slate-500"
+            />
+            {nickDraft.trim() !== merchantNick && (
+              <button
+                type="button"
+                onClick={() => commitMerchantNick(nickDraft)}
+                className="px-1.5 py-0.5 rounded bg-cyan-400 text-black text-[10px] font-mono font-bold cursor-pointer"
+              >
+                Fijar
+              </button>
+            )}
+            <label htmlFor="p2p-goal-rank-select" className="sr-only">
+              Posición objetivo
+            </label>
+            <select
+              id="p2p-goal-rank-select"
+              value={goalRank}
+              onChange={(e) => setGoalRank(Number(e.target.value) as PositioningGoalRank)}
+              title="Meta de posicionamiento para calcular recomendación"
+              className="px-1.5 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] text-[10.5px] font-mono font-bold text-cyan-300 cursor-pointer"
+            >
+              <option value={1}>Meta #1</option>
+              <option value={2}>Meta #2</option>
+              <option value={3}>Meta #3</option>
+              <option value={5}>Top 5</option>
+            </select>
+            <button
+              type="button"
+              aria-pressed={ignorePromotedRank}
+              onClick={() => setIgnorePromotedRank((v) => !v)}
+              title="Orgánico ignora anuncios promocionados; Global incluye todos"
+              className={`px-1.5 py-0.5 rounded text-[10px] font-mono transition-colors cursor-pointer ${
+                ignorePromotedRank
+                  ? "bg-sky-600 text-white font-bold"
+                  : "text-slate-300 hover:text-white"
+              }`}
+            >
+              {ignorePromotedRank ? "Orgánico" : "Global"}
+            </button>
+            {cleanMerchantNick && (
+              <button
+                type="button"
+                aria-pressed={hudOpen}
+                onClick={() => {
+                  setHudOpen((prev) => !prev);
+                  setHudMinimized(false);
+                }}
+                title="Mostrar u ocultar ventana flotante de posicionamiento"
+                className={`px-1.5 py-0.5 rounded text-[10px] font-mono font-bold cursor-pointer ${
+                  hudState.summary.marginAlertCount > 0
+                    ? "bg-rose-600 text-white"
+                    : hudState.summary.outrankedCount > 0
+                    ? "bg-amber-500 text-black"
+                    : "bg-cyan-400 text-black"
+                }`}
+              >
+                HUD {hudState.summary.actionableCount > 0 ? `(${hudState.summary.actionableCount})` : "OK"}
+              </button>
+            )}
+          </div>
+
           <div
             role="group"
             aria-label="Cantidad rápida de paneles P2P"
@@ -1783,6 +2009,10 @@ export function P2PWatchBoard({
                 pairedSellRate: resolvedPair.effSellRate,
                 amountUsdt,
                 role: perspective,
+                asset:
+                  resolvedPair.effBuyAsset === "USDC" && !resolvedPair.hasMixedAssets
+                    ? "USDC"
+                    : "USDT",
               })}
               className="px-3 py-1 rounded-lg bg-primary-container text-on-primary text-xs font-mono font-bold inline-flex items-center gap-1.5 hover:brightness-110 transition-[filter] duration-150"
             >
@@ -2113,6 +2343,230 @@ export function P2PWatchBoard({
           {panels.map((panel) => renderSinglePanel(panel))}
         </div>
       </div>
+
+      {/* Ventana emergente flotante no bloqueante (HUD) priorizada para USDT y USDC sin saturar */}
+      {cleanMerchantNick && hudOpen && (
+        <aside
+          aria-label="Recomendaciones de posicionamiento P2P"
+          className="fixed bottom-4 right-4 z-[110] w-[345px] max-w-[calc(100vw-1.5rem)]"
+        >
+          {hudMinimized ? (
+            <button
+              type="button"
+              onClick={() => setHudMinimized(false)}
+              className={`ml-auto px-3 py-1.5 rounded-full border shadow-xl text-[11px] font-mono font-bold flex items-center gap-2 cursor-pointer ${
+                hudState.primaryAlert?.tone === "rose"
+                  ? "bg-rose-600 border-rose-400 text-white"
+                  : hudState.primaryAlert?.tone === "amber"
+                  ? "bg-amber-500 border-amber-400 text-black"
+                  : hudState.primaryAlert?.tone === "emerald"
+                  ? "bg-emerald-500 border-emerald-400 text-black"
+                  : "bg-cyan-400 border-cyan-300 text-black"
+              }`}
+            >
+              <span className="w-2 h-2 rounded-full bg-current" aria-hidden="true" />
+              <span>
+                {hudState.primaryAlert
+                  ? `Posición: ${hudState.summary.actionableCount} ${
+                      hudState.summary.actionableCount === 1 ? "alerta" : "alertas"
+                    } · ${hudState.primaryAlert.bank} ${hudState.primaryAlert.asset}`
+                  : hudState.summary.onTargetCount > 0
+                  ? `En meta #${goalRank} (${hudState.summary.onTargetCount})`
+                  : `${merchantNick} · Monitoreando`}
+              </span>
+            </button>
+          ) : (
+            <div
+              className={`rounded-xl bg-[#0e141f] border-2 shadow-2xl overflow-hidden text-xs ${
+                hudState.primaryAlert?.tone === "rose"
+                  ? "border-rose-500"
+                  : hudState.primaryAlert?.tone === "amber"
+                  ? "border-amber-500"
+                  : hudState.primaryAlert?.tone === "emerald"
+                  ? "border-emerald-500"
+                  : "border-cyan-400"
+              }`}
+            >
+              {/* Nivel 1 HUD: Identidad + resumen compacto + controles */}
+              <div className="px-3 py-2 bg-[#161e2e] border-b border-[#29354a] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="px-1.5 py-0.2 rounded bg-cyan-400 text-black text-[9.5px] font-mono font-bold shrink-0">
+                    {merchantNick}
+                  </span>
+                  {hudState.detectedMerchantTier && (
+                    <BinanceTierBadge tier={hudState.detectedMerchantTier} size={14} />
+                  )}
+                  <span className="text-[10.5px] font-mono text-slate-300 truncate">
+                    Meta #{goalRank} · {hudState.summary.onTargetCount} OK
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setHudMinimized(true)}
+                    aria-label="Minimizar ventana de posicionamiento"
+                    title="Minimizar"
+                    className="p-0.5 rounded text-slate-300 hover:text-white hover:bg-[#232f44] cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                      remove
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHudOpen(false)}
+                    aria-label="Cerrar ventana de posicionamiento"
+                    title="Ocultar HUD"
+                    className="p-0.5 rounded text-slate-300 hover:text-white hover:bg-rose-600 cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                      close
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Contenido priorizado (1 alerta principal + máx 2 secundarias para no saturar) */}
+              {hudState.primaryAlert ? (
+                <div className="p-3 space-y-2.5">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <span className="font-mono text-[10.5px] font-bold text-slate-200 truncate">
+                        {hudState.primaryAlert.headline}
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.2 rounded text-[9px] font-mono font-bold uppercase shrink-0 ${
+                          hudState.primaryAlert.tone === "rose"
+                            ? "bg-rose-600 text-white"
+                            : hudState.primaryAlert.tone === "amber"
+                            ? "bg-amber-500 text-black"
+                            : "bg-emerald-500 text-black"
+                        }`}
+                      >
+                        {hudState.primaryAlert.kind === "MARGIN_ALERT"
+                          ? "Margen"
+                          : hudState.primaryAlert.kind === "CUSHION"
+                          ? "Colchón"
+                          : hudState.primaryAlert.kind === "TIE_OUTRANKED"
+                          ? "Empate"
+                          : "Superado"}
+                      </span>
+                    </div>
+
+                    {/* Nivel 2 HUD: Precio dominante sugerido */}
+                    <div className="flex items-baseline justify-between gap-2">
+                      <div className="text-lg font-mono font-bold text-white tabular-nums">
+                        {hudState.primaryAlert.suggestedPrice
+                          ? `Bs. ${formatP2PRate(hudState.primaryAlert.suggestedPrice)}`
+                          : "Ajustar"}
+                      </div>
+                      {hudState.primaryAlert.estimatedMarginPct !== null && (
+                        <span
+                          className={`text-[10.5px] font-mono font-bold tabular-nums ${
+                            hudState.primaryAlert.estimatedMarginPct >= 0
+                              ? "text-emerald-400"
+                              : "text-rose-400"
+                          }`}
+                        >
+                          ROI est.: {hudState.primaryAlert.estimatedMarginPct >= 0 ? "+" : ""}
+                          {hudState.primaryAlert.estimatedMarginPct.toFixed(2)}%
+                        </span>
+                      )}
+                    </div>
+
+                    <p className="text-[11px] text-slate-200 leading-snug">
+                      {hudState.primaryAlert.actionHint}
+                    </p>
+
+                    {/* Nivel 3 HUD: Filtros exactos + enlace directo a Calculadora */}
+                    <div className="pt-1 border-t border-[#222d40] flex items-center justify-between gap-2 text-[10px] font-mono">
+                      <span className="text-slate-400 truncate" title={hudState.primaryAlert.filterContext}>
+                        {hudState.primaryAlert.filterContext}
+                      </span>
+                      {hudState.primaryAlert.calcBuyRate > 0 &&
+                        hudState.primaryAlert.calcSellRate > 0 && (
+                          <Link
+                            href={buildCalculatorAdHref({
+                              leg: hudState.primaryAlert.leg,
+                              adPrice:
+                                hudState.primaryAlert.suggestedPrice ??
+                                hudState.primaryAlert.myPrice ??
+                                0,
+                              adBank: hudState.primaryAlert.bank,
+                              pairedBuyBank: hudState.primaryAlert.calcBuyBank,
+                              pairedBuyRate: hudState.primaryAlert.calcBuyRate,
+                              pairedSellBank: hudState.primaryAlert.calcSellBank,
+                              pairedSellRate: hudState.primaryAlert.calcSellRate,
+                              amountUsdt,
+                              role: perspective,
+                              asset: hudState.primaryAlert.asset,
+                            })}
+                            className="px-2 py-0.5 rounded bg-primary-container text-on-primary font-bold shrink-0 hover:brightness-110"
+                          >
+                            Simular
+                          </Link>
+                        )}
+                    </div>
+                  </div>
+
+                  {/* Lista compacta de prioridades secundarias */}
+                  {hudState.secondaryAlerts.length > 0 && (
+                    <div className="pt-2 border-t border-[#263246] space-y-1">
+                      {(hudShowAll
+                        ? hudState.allActionableAlerts.slice(1)
+                        : hudState.secondaryAlerts
+                      ).map((al) => (
+                        <div
+                          key={`hud-sec-${al.panelId}`}
+                          className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[#141b28] border border-[#253145] text-[10.5px] font-mono"
+                        >
+                          <span className="truncate text-slate-200">
+                            <span
+                              className={
+                                al.tone === "rose"
+                                  ? "text-rose-400 font-bold"
+                                  : al.tone === "amber"
+                                  ? "text-amber-400 font-bold"
+                                  : "text-emerald-400 font-bold"
+                              }
+                            >
+                              #{al.myRank}
+                            </span>{" "}
+                            {al.bank} · {al.asset}
+                          </span>
+                          <span className="text-white font-bold tabular-nums shrink-0">
+                            → Bs. {al.suggestedPrice ? formatP2PRate(al.suggestedPrice) : "—"}
+                          </span>
+                        </div>
+                      ))}
+
+                      {hudState.remainingAlertsCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setHudShowAll((v) => !v)}
+                          className="w-full text-center text-[10px] font-mono text-cyan-300 hover:underline pt-0.5 cursor-pointer"
+                        >
+                          {hudShowAll
+                            ? "Mostrar menos"
+                            : `Ver ${hudState.remainingAlertsCount} alertas más`}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="p-3 text-[11px] font-mono text-slate-200 flex items-center justify-between gap-2">
+                  <span>
+                    {hudState.summary.onTargetCount > 0
+                      ? `Todos tus anuncios activos (${hudState.summary.onTargetCount}) están en meta #${goalRank}.`
+                      : "Sin anuncios de este usuario en el Top 20 de los filtros activos."}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+        </aside>
+      )}
     </section>
   );
 
