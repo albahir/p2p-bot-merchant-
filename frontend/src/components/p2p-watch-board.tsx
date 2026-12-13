@@ -36,8 +36,10 @@ import {
   createDefaultP2PPanels,
   duplicateP2PPanel,
   formatP2PRate,
+  haveStructuralPanelFiltersChanged,
   orderPanelBanks,
   removeP2PPanel,
+  resolveBoardAutoPair,
   resolvePanelActionDescriptor,
   sanitizeStoredLayoutRows,
   sanitizeStoredP2PPanels,
@@ -68,6 +70,15 @@ interface P2PWatchBoardProps {
 }
 
 const PANEL_COUNT_PRESETS = [2, 4, 7] as const;
+
+function formatLiveClockNow(): string {
+  return new Date().toLocaleTimeString("es-VE", {
+    hour12: false,
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+  });
+}
 
 function isAbortLikeError(err: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
@@ -144,6 +155,8 @@ export function P2PWatchBoard({
   const [expandedBankCards, setExpandedBankCards] = useState<Record<string, boolean>>({});
   const [isHydrated, setIsHydrated] = useState<boolean>(false);
   const [wsConnected, setWsConnected] = useState<boolean>(false);
+  const [wsRetryNonce, setWsRetryNonce] = useState<number>(0);
+  const [lastWsSyncClock, setLastWsSyncClock] = useState<string | null>(null);
 
   const hydratedRef = useRef<boolean>(false);
   const wasLiveRef = useRef<boolean>(false);
@@ -187,13 +200,17 @@ export function P2PWatchBoard({
     setIsHydrated(true);
   }, []);
 
-  // Persistir paneles con debounce suave para evitar ráfagas mientras el operador escribe montos
+  // Persistir paneles y aplicar filtros estructurales (USDC, banco, lado, badges) sin espera; debounce solo al tipear montos
   useEffect(() => {
     if (!hydratedRef.current || typeof window === "undefined") return;
     try {
       window.localStorage.setItem(P2P_PANELS_STORAGE_KEY, JSON.stringify(panels));
     } catch {
       // Ignorar si almacenamiento local está restringido
+    }
+    if (haveStructuralPanelFiltersChanged(debouncedPanelsRef.current, panels)) {
+      setDebouncedPanels(panels);
+      return;
     }
     const timer = window.setTimeout(() => {
       setDebouncedPanels(panels);
@@ -315,6 +332,7 @@ export function P2PWatchBoard({
         const fallbackRatio = response.panels.length > 0 ? fallbackCount / response.panels.length : 0;
         setResultsByPanelId(nextMap);
         setLastLatencyMs(Math.max(1, Math.round(elapsed)));
+        setLastWsSyncClock(formatLiveClockNow());
         setBoardError(null);
         return { ok: true, fallbackRatio };
       } catch (err: unknown) {
@@ -341,7 +359,7 @@ export function P2PWatchBoard({
     []
   );
 
-  // Canal WebSocket persistente (/ws/live): no se cierra ni reconecta al cambiar filtros de paneles
+  // Canal WebSocket persistente (/ws/live) con ping de vida y reconexión automática
   useEffect(() => {
     if (!isHydrated || refreshRateMs <= 0 || typeof WebSocket === "undefined") {
       setWsConnected(false);
@@ -353,6 +371,8 @@ export function P2PWatchBoard({
     }
 
     let closedByEffect = false;
+    let pingTimer: number | null = null;
+    let reconnectTimer: number | null = null;
     const ws = new WebSocket(buildWebSocketLiveUrl());
     wsRef.current = ws;
 
@@ -372,6 +392,11 @@ export function P2PWatchBoard({
       if (closedByEffect) return;
       setWsConnected(true);
       sendSubscription();
+      pingTimer = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ action: "ping" }));
+        }
+      }, 20000);
     };
 
     ws.onmessage = (evt) => {
@@ -392,6 +417,7 @@ export function P2PWatchBoard({
             setLastLatencyMs(Math.max(1, Math.round(nowMs - pendingWsSyncAtRef.current)));
             pendingWsSyncAtRef.current = null;
           }
+          setLastWsSyncClock(formatLiveClockNow());
           setResultsByPanelId(nextMap);
           setBoardError(null);
           setLoading(false);
@@ -403,21 +429,41 @@ export function P2PWatchBoard({
     };
 
     ws.onerror = () => {
-      if (!closedByEffect) setWsConnected(false);
+      if (!closedByEffect) {
+        setWsConnected(false);
+        try {
+          ws.close();
+        } catch {
+          // Ignorar error cerrando socket fallido
+        }
+      }
     };
 
     ws.onclose = () => {
-      if (!closedByEffect) setWsConnected(false);
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (!closedByEffect) {
+        setWsConnected(false);
+        if (refreshRateMs > 0) {
+          reconnectTimer = window.setTimeout(() => {
+            setWsRetryNonce((n) => n + 1);
+          }, 2500);
+        }
+      }
       if (wsRef.current === ws) wsRef.current = null;
     };
 
     return () => {
       closedByEffect = true;
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       setWsConnected(false);
       ws.close();
       if (wsRef.current === ws) wsRef.current = null;
     };
-  }, [isHydrated, refreshRateMs]);
+  }, [isHydrated, refreshRateMs, wsRetryNonce]);
 
   // Sincronizar cambios de filtros sobre el WebSocket abierto sin disparar POST HTTP ni spinner
   useEffect(() => {
@@ -490,90 +536,35 @@ export function P2PWatchBoard({
     };
   }, [debouncedPanels, externalRefreshKey, fetchAllPanels, isHydrated, refreshRateMs, wsConnected]);
 
-  // Resolver mejores puntas activas entre los paneles abiertos (o ancladas manualmente por el operador)
-  const resolvedPair = useMemo(() => {
-    let autoBuy: PinnedLegState | null = null;
-    let autoSell: PinnedLegState | null = null;
-
-    for (const panel of panels) {
-      const res = resultsByPanelId[panel.id];
-      if (!res || !res.ads.length) continue;
-      const action = resolvePanelActionDescriptor(panel.tradeType, perspective);
-      const organicAd = res.ads.find((a) => !a.is_promoted) ?? res.ads[0];
-      if (!organicAd || organicAd.price <= 0) continue;
-      const cleanBank =
-        dedupeCanonicalBanks(organicAd.banks)[0] ||
-        (panel.bank !== "Todos" ? panel.bank : "Pago Móvil");
-
-      if (action.leg === "BUY") {
-        const isBetter =
-          !autoBuy ||
-          (isMaker ? organicAd.price > autoBuy.price : organicAd.price < autoBuy.price);
-        if (isBetter) {
-          autoBuy = {
-            advNo: organicAd.adv_no,
-            nickName: organicAd.nick_name,
-            bank: cleanBank,
-            price: organicAd.price,
-            asset: panel.asset,
-          };
-        }
-      } else {
-        const isBetter =
-          !autoSell ||
-          (isMaker ? organicAd.price < autoSell.price : organicAd.price > autoSell.price);
-        if (isBetter) {
-          autoSell = {
-            advNo: organicAd.adv_no,
-            nickName: organicAd.nick_name,
-            bank: cleanBank,
-            price: organicAd.price,
-            asset: panel.asset,
-          };
-        }
-      }
-    }
-
-    const effBuyBank = pinnedBuy?.bank || autoBuy?.bank || fallbackBuyBank || "Banesco";
-    const effBuyRate = pinnedBuy?.price || autoBuy?.price || fallbackBuyRate || 0;
-    const effBuyNick = pinnedBuy?.nickName || autoBuy?.nickName || null;
-
-    const effSellBank = pinnedSell?.bank || autoSell?.bank || fallbackSellBank || "Banesco";
-    const effSellRate = pinnedSell?.price || autoSell?.price || fallbackSellRate || 0;
-    const effSellNick = pinnedSell?.nickName || autoSell?.nickName || null;
-
-    const spreadVes =
-      effBuyRate > 0 && effSellRate > 0 ? effSellRate - effBuyRate : 0;
-    const spreadPct =
-      effBuyRate > 0 && effSellRate > 0 ? (spreadVes / effBuyRate) * 100 : 0;
-    const refOppositeVes = -spreadVes;
-    const refOppositePct =
-      effSellRate > 0 && effBuyRate > 0 ? (refOppositeVes / effSellRate) * 100 : 0;
-
-    return {
-      effBuyBank,
-      effBuyRate,
-      effBuyNick,
-      effSellBank,
-      effSellRate,
-      effSellNick,
-      spreadVes,
-      spreadPct,
-      refOppositeVes,
-      refOppositePct,
-    };
-  }, [
-    fallbackBuyBank,
-    fallbackBuyRate,
-    fallbackSellBank,
-    fallbackSellRate,
-    isMaker,
-    panels,
-    perspective,
-    pinnedBuy,
-    pinnedSell,
-    resultsByPanelId,
-  ]);
+  // Resolver mejores puntas activas dentro del mismo activo (aislando USDT vs USDC salvo cruce explícito con pin)
+  const resolvedPair = useMemo(
+    () =>
+      resolveBoardAutoPair({
+        panels,
+        resultsByPanelId,
+        perspective,
+        isMaker,
+        pinnedBuy,
+        pinnedSell,
+        fallbackBuyBank,
+        fallbackBuyRate,
+        fallbackSellBank,
+        fallbackSellRate,
+        dedupeBanksFn: dedupeCanonicalBanks,
+      }),
+    [
+      fallbackBuyBank,
+      fallbackBuyRate,
+      fallbackSellBank,
+      fallbackSellRate,
+      isMaker,
+      panels,
+      perspective,
+      pinnedBuy,
+      pinnedSell,
+      resultsByPanelId,
+    ]
+  );
 
   const gridStyle = useMemo(
     () => computeAutoPanelGridStyle(panels.length, layoutRows),
@@ -678,8 +669,13 @@ export function P2PWatchBoard({
     const panelDesc = `${panel.bank === "Todos" ? "Todos pagos" : panel.bank} (${
       panel.tradeType === "BUY" ? "Comprar" : "Vender"
     })`;
-    const panelResult = resultsByPanelId[panel.id];
-    const ads = panelResult?.ads ?? [];
+    const rawPanelResult = resultsByPanelId[panel.id];
+    const isResultSynced =
+      !rawPanelResult ||
+      (rawPanelResult.asset === panel.asset &&
+        rawPanelResult.trade_type === panel.tradeType);
+    const displayResult = isResultSynced ? rawPanelResult : undefined;
+    const ads = displayResult?.ads ?? [];
     const actionDesc = resolvePanelActionDescriptor(panel.tradeType, perspective);
     const draftValue =
       amountDrafts[panel.id] !== undefined
@@ -690,7 +686,7 @@ export function P2PWatchBoard({
 
     const isRoseTone = actionDesc.tone === "rose";
     const isTwoRow = layoutRows === 2;
-    const minAvailableTime = panelResult?.min_available_time_min ?? null;
+    const minAvailableTime = displayResult?.min_available_time_min ?? null;
 
     const sideTabsEl = (
       <div
@@ -713,7 +709,7 @@ export function P2PWatchBoard({
           }
           className={`px-2 py-0.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
             panel.tradeType === "BUY"
-              ? "bg-emerald-500 text-slate-950 font-bold"
+              ? "bg-emerald-500 text-black font-bold"
               : "text-slate-300 hover:text-white"
           }`}
         >
@@ -983,7 +979,7 @@ export function P2PWatchBoard({
               <span
                 className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 ${
                   panel.tradeType === "BUY"
-                    ? "bg-emerald-500 text-slate-950"
+                    ? "bg-emerald-500 text-black"
                     : "bg-rose-500 text-white"
                 }`}
               >
@@ -1004,8 +1000,8 @@ export function P2PWatchBoard({
               )}
             </div>
             <span className="text-[11px] font-mono font-bold text-white tabular-nums shrink-0">
-              {panelResult && panelResult.best_price > 0
-                ? `Bs. ${formatP2PRate(panelResult.best_price)}`
+              {displayResult && displayResult.best_price > 0
+                ? `Bs. ${formatP2PRate(displayResult.best_price)}`
                 : "—"}
             </span>
           </div>
@@ -1033,16 +1029,16 @@ export function P2PWatchBoard({
               </span>
               <div className="flex items-center gap-1.5 shrink-0">
                 <span className="text-white font-bold">
-                  {panelResult && panelResult.best_price > 0
-                    ? `Bs. ${formatP2PRate(panelResult.best_price)}`
+                  {displayResult && displayResult.best_price > 0
+                    ? `Bs. ${formatP2PRate(displayResult.best_price)}`
                     : "—"}
                 </span>
                 <span className="text-slate-500">·</span>
                 <span className="text-slate-300">
-                  {panelResult
-                    ? `${panelResult.visible_liquidity_crypto.toLocaleString("es-VE", {
+                  {displayResult
+                    ? `${displayResult.visible_liquidity_crypto.toLocaleString("es-VE", {
                         maximumFractionDigits: 0,
-                      })} U · ${panelResult.verified_count}V/${panelResult.unverified_count}NV`
+                      })} ${displayResult.asset || panel.asset} · ${displayResult.verified_count}V/${displayResult.unverified_count}NV`
                     : "..."}
                 </span>
               </div>
@@ -1084,8 +1080,8 @@ export function P2PWatchBoard({
                   {actionDesc.badgeLabel}
                 </span>
                 <span className="text-white font-bold shrink-0">
-                  {panelResult && panelResult.best_price > 0
-                    ? `Bs. ${formatP2PRate(panelResult.best_price)}`
+                  {displayResult && displayResult.best_price > 0
+                    ? `Bs. ${formatP2PRate(displayResult.best_price)}`
                     : "—"}
                 </span>
               </div>
@@ -1093,16 +1089,16 @@ export function P2PWatchBoard({
                 <span title="Liquidez disponible visible en este panel">
                   Liq:{" "}
                   <strong className="text-white">
-                    {panelResult
-                      ? `${panelResult.visible_liquidity_crypto.toLocaleString("es-VE", {
+                    {displayResult
+                      ? `${displayResult.visible_liquidity_crypto.toLocaleString("es-VE", {
                           maximumFractionDigits: 0,
-                        })} ${panel.asset}`
+                        })} ${displayResult.asset || panel.asset}`
                       : "—"}
                   </strong>
                 </span>
                 <span title="Comerciantes verificados (V) vs no verificados (NV) y total de anuncios">
-                  {panelResult
-                    ? `${panelResult.verified_count}V/${panelResult.unverified_count}NV · ${panelResult.total_ads.toLocaleString("es-VE")} an.`
+                  {displayResult
+                    ? `${displayResult.verified_count}V/${displayResult.unverified_count}NV · ${displayResult.total_ads.toLocaleString("es-VE")} an.`
                     : "..."}
                 </span>
               </div>
@@ -1111,14 +1107,14 @@ export function P2PWatchBoard({
         )}
 
         {/* Lista de tarjetas independientes contenidas por anuncio */}
-        {loading && !panelResult ? (
+        {(loading || !isResultSynced) && !displayResult ? (
           <div className="p-6 text-center text-xs font-mono text-slate-400">
-            Consultando Binance P2P...
+            Consultando {panel.asset} en Binance P2P...
           </div>
         ) : ads.length === 0 ? (
           <div className="p-4 text-center text-xs font-mono text-slate-400 space-y-2">
             <div>
-              {panelResult?.source === "error_fallback"
+              {displayResult?.source === "error_fallback"
                 ? "Binance P2P no respondió temporalmente para este panel."
                 : panel.maxTimeMin !== null && minAvailableTime !== null
                 ? `Ningún anuncio cumple ≤ ${panel.maxTimeMin} min (mín. reportado: ${minAvailableTime} min).`
@@ -1431,7 +1427,7 @@ export function P2PWatchBoard({
                         className={`inline-flex items-center justify-center px-2 py-1 rounded-md border text-[10px] font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
                           isRoseTone
                             ? "bg-rose-600 border-rose-500 hover:bg-rose-500 text-white"
-                            : "bg-emerald-600 border-emerald-500 hover:bg-emerald-500 text-white"
+                            : "bg-emerald-500 border-emerald-400 hover:bg-emerald-400 text-black"
                         }`}
                       >
                         {actionDesc.buttonLabel}
@@ -1478,17 +1474,23 @@ export function P2PWatchBoard({
             className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
               isPaused
                 ? "bg-amber-500 border-amber-400 text-slate-950 font-bold"
-                : "bg-emerald-600 border-emerald-500 text-white font-semibold hover:bg-emerald-500"
+                : "bg-emerald-500 border-emerald-400 text-black font-bold hover:bg-emerald-400"
             }`}
           >
             <span
               className={`w-1.5 h-1.5 rounded-full ${
                 isPaused
                   ? "bg-slate-950"
-                  : "bg-white animate-pulse motion-reduce:animate-none"
+                  : "bg-black animate-pulse motion-reduce:animate-none"
               }`}
             />
-            <span>{isPaused ? "Pausado" : "En vivo"}</span>
+            <span>
+              {isPaused
+                ? "Pausado"
+                : lastWsSyncClock
+                ? `En vivo · ${lastWsSyncClock}`
+                : "En vivo"}
+            </span>
           </button>
 
           <button
@@ -1523,12 +1525,13 @@ export function P2PWatchBoard({
           </h2>
           {!isPaused ? (
             <span
-              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-emerald-600 border border-emerald-500 text-[10px] font-mono font-semibold text-white tabular-nums"
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded bg-emerald-500 border border-emerald-400 text-[10px] font-mono font-bold text-black tabular-nums"
               title="Señal en tiempo real y última latencia medida"
             >
-              <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse motion-reduce:animate-none" />
+              <span className="w-1.5 h-1.5 rounded-full bg-black animate-pulse motion-reduce:animate-none" />
               <span>
                 En vivo
+                {lastWsSyncClock ? ` · ${lastWsSyncClock}` : ""}
                 {lastLatencyMs !== null ? ` · ${lastLatencyMs}ms` : ""}
               </span>
             </span>
@@ -1689,13 +1692,13 @@ export function P2PWatchBoard({
             }
             className={`px-2.5 py-1 rounded-lg border text-[11px] font-mono inline-flex items-center gap-1 transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/70 ${
               isPaused
-                ? "bg-emerald-600 hover:bg-emerald-500 border-emerald-500 text-white font-bold"
+                ? "bg-emerald-500 hover:bg-emerald-400 border-emerald-400 text-black font-bold"
                 : "bg-[#1c2433] hover:bg-[#273348] border-[#33415a] text-slate-100 font-semibold"
             }`}
           >
             <span
               className={`material-symbols-outlined text-[14px] ${
-                isPaused ? "text-white" : "text-amber-400"
+                isPaused ? "text-black" : "text-amber-400"
               }`}
               aria-hidden="true"
             >
@@ -1821,7 +1824,7 @@ export function P2PWatchBoard({
               : "—"}
           </div>
           <div className="text-[10px] font-mono text-slate-400 truncate">
-            {resolvedPair.effBuyBank}
+            {resolvedPair.effBuyAsset} · {resolvedPair.effBuyBank}
             {resolvedPair.effBuyNick ? ` · ${resolvedPair.effBuyNick}` : ""}
           </div>
         </div>
@@ -1848,7 +1851,7 @@ export function P2PWatchBoard({
               : "—"}
           </div>
           <div className="text-[10px] font-mono text-slate-400 truncate">
-            {resolvedPair.effSellBank}
+            {resolvedPair.effSellAsset} · {resolvedPair.effSellBank}
             {resolvedPair.effSellNick ? ` · ${resolvedPair.effSellNick}` : ""}
           </div>
         </div>
@@ -1868,7 +1871,11 @@ export function P2PWatchBoard({
             {resolvedPair.effBuyRate > 0 && resolvedPair.effSellRate > 0
               ? `${resolvedPair.spreadVes >= 0 ? "+" : ""}Bs. ${resolvedPair.spreadVes.toFixed(
                   2
-                )} · ${formatP2PRate(resolvedPair.effBuyRate)}→${formatP2PRate(resolvedPair.effSellRate)}`
+                )} · ${formatP2PRate(resolvedPair.effBuyRate)}→${formatP2PRate(resolvedPair.effSellRate)}${
+                  resolvedPair.hasMixedAssets
+                    ? ` (${resolvedPair.effBuyAsset}→${resolvedPair.effSellAsset})`
+                    : ""
+                }`
               : "Sin par"}
           </div>
         </div>

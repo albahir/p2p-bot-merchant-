@@ -1398,12 +1398,18 @@ class SpreadMonitor:
 
         user_type = str(getattr(item.advertiser, "userType", "") or "").strip().lower()
         user_identity = str(getattr(item.advertiser, "userIdentity", "") or "").strip().upper()
-        adv_classify = str(getattr(item.adv, "classify", "") or "").strip().lower()
+        raw_badges = getattr(item.advertiser, "badges", None) or []
+        badges_upper = {str(b).strip().upper() for b in raw_badges if b}
+        has_pro_meta = bool(getattr(item.advertiser, "proMerchant", None))
 
+        # Nota real Binance BAPI: adv.classify == "profession" aplica a todos los comerciantes ordinarios;
+        # Pro/Block reales se identifican por badges ('Pro'/'Block'), proMerchant o userType/userIdentity.
         is_pro_merchant = (
             user_type in ("promerchant", "pro_merchant")
             or user_identity in ("PRO_MERCHANT", "SHIELD_MERCHANT", "BLOCK_MERCHANT")
-            or adv_classify == "profession"
+            or "PRO" in badges_upper
+            or "BLOCK" in badges_upper
+            or has_pro_meta
         )
         is_verified_merchant = (
             is_pro_merchant
@@ -1454,14 +1460,22 @@ class SpreadMonitor:
         except (TypeError, ValueError):
             parsed_grade = None
         user_grade = parsed_grade if parsed_grade is not None and parsed_grade > 0 else None
-        # Regla estricta: cuentas no verificadas (No verif.) nunca heredan medalla de comerciante
+
+        # Nivel Bronce(1)/Plata(2)/Oro(3) real de comerciante en Binance proviene de vipLevel (userGrade=3 aplica a todos)
+        raw_vip = getattr(item.advertiser, "vipLevel", None)
+        try:
+            parsed_vip = int(raw_vip) if raw_vip is not None else None
+        except (TypeError, ValueError):
+            parsed_vip = None
+        vip_level = parsed_vip if parsed_vip is not None and parsed_vip > 0 else None
+
         if not is_verified_merchant:
             merchant_tier = "NONE"
-        elif user_grade is not None and user_grade >= 3:
+        elif vip_level is not None and vip_level >= 3:
             merchant_tier = "GOLD"
-        elif user_grade == 2:
+        elif vip_level == 2:
             merchant_tier = "SILVER"
-        elif user_grade == 1:
+        elif vip_level == 1:
             merchant_tier = "BRONZE"
         else:
             merchant_tier = "NONE"
@@ -1558,7 +1572,7 @@ class SpreadMonitor:
                         own_inflight = _InFlightPanelCall()
                         _PANEL_INFLIGHT[cache_key] = own_inflight
                         break
-                wait_call.event.wait(timeout=15.0)
+                wait_call.event.wait(timeout=6.0)
                 if wait_call.result is not None:
                     return wait_call.result
 

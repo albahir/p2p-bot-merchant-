@@ -4,6 +4,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
+from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -14,6 +17,19 @@ router = APIRouter(tags=["WebSockets"])
 
 PANEL_BROADCAST_INTERVAL_SECONDS = 2.0
 MAX_WS_PANELS_PER_CONNECTION = 16
+
+
+def _ws_json_default(obj: Any) -> Any:
+    """Serializa tipos no nativos de JSON (como datetime/Decimal) sin romper tramas WebSocket."""
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, Decimal):
+        return float(obj)
+    raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
+
+
+def _serialize_ws_message(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, default=_ws_json_default)
 
 
 def _panel_dedup_key(spec: dict[str, Any]) -> tuple[Any, ...]:
@@ -95,11 +111,15 @@ class ConnectionManager:
 
     async def _panel_broadcast_loop(self) -> None:
         while self.panel_subscriptions:
+            tick_t0 = time.monotonic()
             try:
                 await self.broadcast_subscribed_panels_once()
-            except (RuntimeError, OSError, ValueError, TypeError) as err:  # pragma: no cover - protección de bucle en vivo
-                logger.debug("Error en bucle de difusión WS de paneles: %s", err)
-            await asyncio.sleep(PANEL_BROADCAST_INTERVAL_SECONDS)
+            except asyncio.CancelledError:
+                raise
+            except (RuntimeError, OSError, ValueError, TypeError, KeyError, LookupError) as err:  # pragma: no cover - protección de bucle en vivo ante fallos transitorios
+                logger.warning("Error en bucle de difusión WS de paneles: %s", err)
+            elapsed = time.monotonic() - tick_t0
+            await asyncio.sleep(max(0.25, PANEL_BROADCAST_INTERVAL_SECONDS - elapsed))
 
     async def broadcast_subscribed_panels_once(self, monitor: Any = None) -> None:
         """Consulta una sola vez los libros únicos suscritos y empuja el resultado a cada cliente."""
@@ -140,10 +160,14 @@ class ConnectionManager:
                 continue
             try:
                 await connection.send_text(
-                    json.dumps({"type": "panels_update", "panels": client_panels})
+                    _serialize_ws_message({
+                        "type": "panels_update",
+                        "panels": client_panels,
+                        "server_tick_ms": int(time.time() * 1000),
+                    })
                 )
-            except (RuntimeError, OSError, ValueError) as err:
-                logger.debug("Error enviando panels_update por WebSocket: %s", err)
+            except (RuntimeError, OSError, ValueError, TypeError) as err:
+                logger.warning("Error enviando panels_update por WebSocket: %s", err)
                 dead_connections.append(connection)
 
         for dead in dead_connections:
@@ -167,10 +191,14 @@ class ConnectionManager:
         results = await asyncio.to_thread(monitor.fetch_multi_panels, client_specs)
         try:
             await websocket.send_text(
-                json.dumps({"type": "panels_update", "panels": results})
+                _serialize_ws_message({
+                    "type": "panels_update",
+                    "panels": results,
+                    "server_tick_ms": int(time.time() * 1000),
+                })
             )
-        except (RuntimeError, OSError, ValueError) as err:
-            logger.debug("Error enviando actualización inmediata WS de paneles: %s", err)
+        except (RuntimeError, OSError, ValueError, TypeError) as err:
+            logger.warning("Error enviando actualización inmediata WS de paneles: %s", err)
             self.disconnect(websocket)
 
     def schedule_client_panels_push(self, websocket: WebSocket) -> None:
@@ -191,7 +219,7 @@ class ConnectionManager:
 
     async def broadcast(self, message: dict[str, Any]) -> None:
         """Transmite un mensaje en formato JSON a todos los clientes conectados."""
-        payload_str = json.dumps(message)
+        payload_str = _serialize_ws_message(message)
         dead_connections: list[WebSocket] = []
         for connection in self.active_connections:
             try:

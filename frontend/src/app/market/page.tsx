@@ -545,7 +545,7 @@ export default function MarketPage() {
                       : "bg-[#0a0e13] border border-rose-500/30 text-slate-200 hover:border-rose-400/50"
                     : m.id === "buy"
                     ? isActive
-                      ? "bg-emerald-500 text-slate-950 border border-emerald-400/60"
+                      ? "bg-emerald-500 text-black border border-emerald-400/60"
                       : "bg-[#0a0e13] border border-emerald-500/30 text-slate-200 hover:border-emerald-400/50"
                     : isActive
                     ? "bg-amber-500 text-slate-950 border border-amber-400/60"
@@ -558,7 +558,7 @@ export default function MarketPage() {
                       : "bg-rose-400"
                     : m.id === "buy"
                     ? isActive
-                      ? "bg-slate-950"
+                      ? "bg-black"
                       : "bg-emerald-400"
                     : "";
 

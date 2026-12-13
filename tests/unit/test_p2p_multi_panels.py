@@ -542,7 +542,7 @@ def test_phase1_shared_keepalive_public_client_reused_across_calls() -> None:
 
 
 def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
-    """Los anuncios deben exponer userGrade (Bronce/Plata/Oro) y preservar decimales .005 sin truncarlos."""
+    """Los anuncios deben mapear Bronce/Plata/Oro desde vipLevel (no userGrade), evitar falsos PRO por classify y preservar .005."""
     item_bronze = BinanceSearchOrderItem(
         adv=BinanceAdDetail(
             advNo="B-1",
@@ -554,6 +554,7 @@ def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
             minSingleTransAmount="5000.00",
             maxSingleTransAmount="6556.00",
             payTimeLimit=15,
+            classify="profession",
             tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
         ),
         advertiser=BinanceAdvertiserInfo(
@@ -562,10 +563,38 @@ def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
             monthFinishRate=0.989,
             positiveRate=0.9968,
             userType="merchant",
-            userGrade=1,
+            userIdentity="MASS_MERCHANT",
+            userGrade=3,
+            vipLevel=1,
+            badges=["Ordinary"],
         ),
     )
-    item_gold = BinanceSearchOrderItem(
+    item_silver = BinanceSearchOrderItem(
+        adv=BinanceAdDetail(
+            advNo="S-1",
+            tradeType=TradeTypeEnum.BUY,
+            asset="USDT",
+            fiatUnit="VES",
+            price="1095.205",
+            surplusAmount="1500.00",
+            minSingleTransAmount="1000.00",
+            maxSingleTransAmount="100000.00",
+            payTimeLimit=15,
+            classify="profession",
+            tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
+        ),
+        advertiser=BinanceAdvertiserInfo(
+            nickName="Kembatrader",
+            monthOrderCount=2100,
+            monthFinishRate=0.99,
+            userType="merchant",
+            userIdentity="MASS_MERCHANT",
+            userGrade=3,
+            vipLevel=2,
+            badges=["Ordinary"],
+        ),
+    )
+    item_gold_pro = BinanceSearchOrderItem(
         adv=BinanceAdDetail(
             advNo="G-1",
             tradeType=TradeTypeEnum.BUY,
@@ -576,14 +605,43 @@ def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
             minSingleTransAmount="1000.00",
             maxSingleTransAmount="100000.00",
             payTimeLimit=15,
+            classify="profession",
             tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
         ),
         advertiser=BinanceAdvertiserInfo(
-            nickName="GoldDesk",
+            nickName="LopezInvestment",
             monthOrderCount=5000,
             monthFinishRate=0.995,
             userType="merchant",
+            userIdentity="MASS_MERCHANT",
             userGrade=3,
+            vipLevel=3,
+            badges=["Ordinary", "Pro"],
+        ),
+    )
+    item_merchant_no_tier = BinanceSearchOrderItem(
+        adv=BinanceAdDetail(
+            advNo="M-0",
+            tradeType=TradeTypeEnum.BUY,
+            asset="USDT",
+            fiatUnit="VES",
+            price="1094.80",
+            surplusAmount="800.00",
+            minSingleTransAmount="1000.00",
+            maxSingleTransAmount="50000.00",
+            payTimeLimit=15,
+            classify="profession",
+            tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
+        ),
+        advertiser=BinanceAdvertiserInfo(
+            nickName="NuevoComerciante",
+            monthOrderCount=120,
+            monthFinishRate=0.98,
+            userType="merchant",
+            userIdentity="MASS_MERCHANT",
+            userGrade=3,
+            vipLevel=None,
+            badges=["Ordinary"],
         ),
     )
     item_unverified_with_grade = BinanceSearchOrderItem(
@@ -606,22 +664,37 @@ def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
             userType="user",
             userIdentity=None,
             userGrade=2,
+            vipLevel=None,
         ),
     )
 
     sm = SpreadMonitor()
     ser_bronze = sm._serialize_orderbook_ad(item_bronze, "BUY", "USDT", "VES")
-    ser_gold = sm._serialize_orderbook_ad(item_gold, "BUY", "USDT", "VES")
+    ser_silver = sm._serialize_orderbook_ad(item_silver, "BUY", "USDT", "VES")
+    ser_gold = sm._serialize_orderbook_ad(item_gold_pro, "BUY", "USDT", "VES")
+    ser_no_tier = sm._serialize_orderbook_ad(item_merchant_no_tier, "BUY", "USDT", "VES")
     ser_unverified = sm._serialize_orderbook_ad(item_unverified_with_grade, "BUY", "USDT", "VES")
+
     assert ser_bronze["is_merchant"] is True
-    assert ser_bronze["user_grade"] == 1
+    assert ser_bronze["is_pro_merchant"] is False
     assert ser_bronze["merchant_tier"] == "BRONZE"
     assert ser_bronze["price"] == 1095.405
+
+    assert ser_silver["is_merchant"] is True
+    assert ser_silver["is_pro_merchant"] is False
+    assert ser_silver["merchant_tier"] == "SILVER"
+
     assert ser_gold["is_merchant"] is True
-    assert ser_gold["user_grade"] == 3
+    assert ser_gold["is_pro_merchant"] is True
     assert ser_gold["merchant_tier"] == "GOLD"
     assert ser_gold["price"] == 1095.005
+
+    assert ser_no_tier["is_merchant"] is True
+    assert ser_no_tier["is_pro_merchant"] is False
+    assert ser_no_tier["merchant_tier"] == "NONE"
+
     assert ser_unverified["is_merchant"] is False
+    assert ser_unverified["is_pro_merchant"] is False
     assert ser_unverified["merchant_tier"] == "NONE"
 
     # Tolerancia 0.005 en filtro anti-señuelo: 0.45% (<0.005) NO se filtra; 0.60% (>0.005) SÍ se filtra
@@ -714,4 +787,67 @@ def test_swr_stale_cache_serves_last_valid_ads_when_breaker_trips_or_429(
     expired = SpreadMonitor().fetch_multi_panels(panel_cfg)
     assert expired[0]["source"] == "error_fallback"
     assert expired[0]["ads"] == []
+    sm_mod.reset_panel_runtime_state()
+
+
+def test_mixed_usdt_and_usdc_panels_never_collide_in_batch_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Consultar USDT y USDC en el mismo lote debe despachar ambos activos a Binance sin colisión de caché."""
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import BinanceP2PClient
+
+    sm_mod.reset_panel_runtime_state()
+    stub = StubMultiPanelBinanceClient()
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", stub.search_p2p_ads)
+
+    panels_req = [
+        {
+            "panel_id": "p-usdt-buy",
+            "asset": "USDT",
+            "fiat": "VES",
+            "trade_type": "BUY",
+            "bank": "Mercantil",
+            "amount_ves": 100000.0,
+            "hide_promoted": True,
+        },
+        {
+            "panel_id": "p-usdc-buy",
+            "asset": "USDC",
+            "fiat": "VES",
+            "trade_type": "BUY",
+            "bank": "Mercantil",
+            "amount_ves": 100000.0,
+            "hide_promoted": True,
+        },
+        {
+            "panel_id": "p-usdc-sell",
+            "asset": "USDC",
+            "fiat": "VES",
+            "trade_type": "SELL",
+            "bank": "Mercantil",
+            "amount_ves": 100000.0,
+            "hide_promoted": True,
+        },
+    ]
+
+    results = SpreadMonitor().fetch_multi_panels(panels_req)
+    assert len(results) == 3
+
+    by_id = {r["panel_id"]: r for r in results}
+    assert by_id["p-usdt-buy"]["asset"] == "USDT"
+    assert by_id["p-usdc-buy"]["asset"] == "USDC"
+    assert by_id["p-usdc-sell"]["asset"] == "USDC"
+
+    # En StubMultiPanelBinanceClient, USDC cotiza -3.00 respecto a USDT en BUY
+    assert by_id["p-usdt-buy"]["best_price"] == 1098.00
+    assert by_id["p-usdc-buy"]["best_price"] == 1095.00
+    assert by_id["p-usdc-sell"]["best_price"] == 1092.40
+    assert all(ad["asset"] == "USDC" for ad in by_id["p-usdc-buy"]["ads"])
+    assert all(ad["asset"] == "USDT" for ad in by_id["p-usdt-buy"]["ads"])
+
+    called_pairs = {(c["asset"], c["trade_type"], tuple(c["pay_types"])) for c in stub.calls}
+    assert ("USDT", "BUY", ("Mercantil",)) in called_pairs
+    assert ("USDC", "BUY", ("Mercantil",)) in called_pairs
+    assert ("USDC", "SELL", ("Mercantil",)) in called_pairs
     sm_mod.reset_panel_runtime_state()
