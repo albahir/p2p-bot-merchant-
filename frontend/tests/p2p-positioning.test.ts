@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createDefaultP2PPanels } from "../src/lib/p2p-panels";
 import {
+  CRITICAL_ALERT_SOUND_COOLDOWN_MS,
   buildPositioningHudState,
+  evaluateCriticalAlertSound,
   evaluatePanelPositioning,
 } from "../src/lib/p2p-positioning";
 
@@ -581,4 +583,284 @@ test("buildPositioningHudState enforces strict priority sorting and caps HUD ite
   assert.equal(hud.summary.onTargetCount, 1);
   assert.equal(hud.summary.absentCount, 1);
   assert.ok(hud.byPanelId[usdcPanel.id].kind === "CUSHION");
+});
+
+test("buildPositioningHudState identifies exact panel tag (P#), stays accurate for merchants in TAKER view, supports multi-account nicks, and scopes alerts to pinned bell panels", async () => {
+  const posMod = (await import("../src/lib/p2p-positioning")) as Record<string, any>;
+  assert.equal(typeof posMod.parseMerchantNickList, "function");
+  assert.deepEqual(
+    posMod.parseMerchantNickList(" Cambios_seguros1, Cuenta_B , cambios_seguros1 "),
+    ["Cambios_seguros1", "Cuenta_B"]
+  );
+
+  const panels = createDefaultP2PPanels(4);
+  // Fijamos alertas SOLO en Panel #3 (p[2]) -> p[0], p[1], p[3] deben quedar silenciados en el HUD
+  panels[2] = { ...panels[2], alertsEnabled: true };
+
+  const mkAd = (adv_no: string, trade_type: "BUY" | "SELL", nick: string, price: number, bank: string) => ({
+    adv_no,
+    trade_type,
+    asset: "USDT",
+    price,
+    surplus_usdt: 300,
+    min_ves: 10000,
+    max_ves: 500000,
+    min_usdt: 10,
+    max_usdt: 400,
+    nick_name: nick,
+    month_orders: 400,
+    finish_rate_pct: 99,
+    is_merchant: true,
+    is_promoted: false,
+    banks: [bank],
+  });
+
+  const resultsByPanelId: Record<string, any> = {
+    [panels[0].id]: {
+      panel_id: panels[0].id,
+      asset: "USDT",
+      fiat: "VES",
+      trade_type: "SELL",
+      bank_filter: "Banesco",
+      pay_types: [],
+      trans_amount_ves: 100000,
+      merchant_only: true,
+      hide_promoted: true,
+      sort_by: "PRICE",
+      total_ads: 10,
+      best_price: 1094,
+      vwap_price: 1094,
+      visible_liquidity_crypto: 600,
+      verified_count: 2,
+      unverified_count: 0,
+      source: "binance_bapi",
+      timestamp: "",
+      ads: [
+        mkAd("p0-1", "SELL", "RivalBanesco", 1094.0, "Banesco"),
+        mkAd("p0-2", "SELL", "Cambios_seguros1", 1093.0, "Banesco"),
+      ],
+    },
+    [panels[2].id]: {
+      panel_id: panels[2].id,
+      asset: "USDT",
+      fiat: "VES",
+      trade_type: "SELL",
+      bank_filter: "Banco de Venezuela",
+      pay_types: [],
+      trans_amount_ves: 100000,
+      merchant_only: true,
+      hide_promoted: true,
+      sort_by: "PRICE",
+      total_ads: 10,
+      best_price: 1085.001,
+      vwap_price: 1085,
+      visible_liquidity_crypto: 900,
+      verified_count: 2,
+      unverified_count: 0,
+      source: "binance_bapi",
+      timestamp: "",
+      ads: [
+        mkAd("p2-1", "SELL", "Pochoclo19", 1085.001, "Banco de Venezuela"),
+        mkAd("p2-2", "SELL", "Cuenta_B", 1084.721, "Banco de Venezuela"),
+      ],
+    },
+    [panels[3].id]: {
+      panel_id: panels[3].id,
+      asset: "USDT",
+      fiat: "VES",
+      trade_type: "BUY",
+      bank_filter: "Banco de Venezuela",
+      pay_types: [],
+      trans_amount_ves: 100000,
+      merchant_only: true,
+      hide_promoted: true,
+      sort_by: "PRICE",
+      total_ads: 10,
+      best_price: 1096.0,
+      vwap_price: 1096,
+      visible_liquidity_crypto: 900,
+      verified_count: 2,
+      unverified_count: 0,
+      source: "binance_bapi",
+      timestamp: "",
+      ads: [
+        mkAd("p3-1", "BUY", "Cambios_seguros1", 1096.0, "Banco de Venezuela"),
+        mkAd("p3-2", "BUY", "RivalSell", 1096.5, "Banco de Venezuela"),
+      ],
+    },
+  };
+
+  // Incluso con vista TAKER activada en UI, la alerta evalúa la posición real de comerciante Maker (sin invertir compra/venta)
+  const hud = buildPositioningHudState({
+    panels,
+    resultsByPanelId,
+    merchantNick: "Cambios_seguros1, Cuenta_B",
+    targetRank: 1,
+    ignorePromoted: true,
+    stepVes: 0.01,
+    perspective: "TAKER",
+    merchantTier: "GOLD",
+    maxSecondaryVisible: 2,
+  });
+
+  assert.equal(hud.summary.actionableCount, 1, "Al fijar 🔔 en Panel #3, los demás paneles quedan silenciados en el HUD");
+  assert.ok(hud.primaryAlert !== null);
+  assert.equal(hud.primaryAlert.panelId, panels[2].id);
+  assert.equal(hud.primaryAlert.panelTag, "P3");
+  assert.equal(hud.primaryAlert.kind, "OUTRANKED");
+  assert.equal(hud.primaryAlert.matchedNick, "Cuenta_B");
+  assert.ok(hud.primaryAlert.headline.startsWith("P3 ·"));
+  assert.equal(hud.primaryAlert.calcBuyRate, 1085.011);
+  assert.equal(hud.primaryAlert.calcSellRate, 1096.0);
+  assert.ok(
+    hud.primaryAlert.estimatedMarginPct !== null && hud.primaryAlert.estimatedMarginPct > 0.5,
+    "Debe calcular ROI positivo real de comerciante (sin invertir compra/venta en vista Taker)"
+  );
+  // Además, todos los paneles siguen exponiendo su insignia en tabla/cabecera para destacar en cian aunque estén silenciados
+  assert.equal(hud.byPanelId[panels[0].id].myRank, 2);
+});
+
+test("evaluateCriticalAlertSound only rings for primary critical alerts with 15s anti-bot cooldown", () => {
+  const [panel] = createDefaultP2PPanels(1);
+  const baseEval = evaluatePanelPositioning({
+    panel,
+    panelIndex: 0,
+    result: {
+      panel_id: panel.id,
+      asset: "USDT",
+      fiat: "VES",
+      trade_type: "SELL",
+      bank_filter: "Banesco",
+      pay_types: ["Banesco"],
+      trans_amount_ves: 100000,
+      merchant_only: true,
+      hide_promoted: true,
+      max_time_min: null,
+      sort_by: "PRICE",
+      best_price: 1085.05,
+      vwap_price: 1085.02,
+      visible_liquidity_crypto: 1000,
+      total_ads: 2,
+      verified_count: 2,
+      unverified_count: 0,
+      source: "binance_bapi",
+      timestamp: "",
+      ads: [
+        {
+          adv_no: "1",
+          trade_type: "SELL",
+          asset: "USDT",
+          price: 1085.05,
+          surplus_usdt: 500,
+          min_ves: 1000,
+          max_ves: 100000,
+          min_usdt: 1,
+          max_usdt: 100,
+          nick_name: "BotRival",
+          month_orders: 100,
+          finish_rate_pct: 99,
+          is_merchant: true,
+          is_pro_merchant: false,
+          is_promoted: false,
+          is_tradable: true,
+          banks: ["Banesco"],
+        },
+        {
+          adv_no: "2",
+          trade_type: "SELL",
+          asset: "USDT",
+          price: 1085.0,
+          surplus_usdt: 500,
+          min_ves: 1000,
+          max_ves: 100000,
+          min_usdt: 1,
+          max_usdt: 100,
+          nick_name: "Cambios_seguros1",
+          month_orders: 100,
+          finish_rate_pct: 99,
+          is_merchant: true,
+          is_pro_merchant: false,
+          is_promoted: false,
+          is_tradable: true,
+          banks: ["Banesco"],
+        },
+      ],
+    },
+    merchantNick: "Cambios_seguros1",
+    targetRank: 1,
+    ignorePromoted: true,
+    stepVes: 0.01,
+    perspective: "MAKER",
+    merchantTier: "GOLD",
+  });
+
+  // 1. Primera alerta crítica OUTRANKED -> suena
+  const first = evaluateCriticalAlertSound({
+    primaryAlert: baseEval,
+    soundEnabled: true,
+    isPaused: false,
+    nowMs: 10_000,
+    lastPlayedAtMs: 0,
+    lastSignature: null,
+  });
+  assert.equal(first.shouldPlay, true);
+  assert.equal(first.severity, "OUTRANKED");
+
+  // 2. Pelea con bot a los 2s cambiando precio -> bloqueado por cooldown de 15s
+  const botTick = evaluateCriticalAlertSound({
+    primaryAlert: { ...baseEval, targetPrice: 1085.08 },
+    soundEnabled: true,
+    isPaused: false,
+    nowMs: 12_000,
+    lastPlayedAtMs: 10_000,
+    lastSignature: first.signature,
+  });
+  assert.equal(botTick.shouldPlay, false);
+
+  // 3. Pasados los 15s con MARGIN_ALERT -> vuelve a sonar con severidad MARGIN
+  const afterCooldown = evaluateCriticalAlertSound({
+    primaryAlert: { ...baseEval, kind: "MARGIN_ALERT", tone: "rose", targetPrice: 1085.09 },
+    soundEnabled: true,
+    isPaused: false,
+    nowMs: 10_000 + CRITICAL_ALERT_SOUND_COOLDOWN_MS + 100,
+    lastPlayedAtMs: 10_000,
+    lastSignature: first.signature,
+  });
+  assert.equal(afterCooldown.shouldPlay, true);
+  assert.equal(afterCooldown.severity, "MARGIN");
+
+  // 4. CUSHION (no crítica) o silenciado o pausado -> nunca suena
+  assert.equal(
+    evaluateCriticalAlertSound({
+      primaryAlert: { ...baseEval, kind: "CUSHION" },
+      soundEnabled: true,
+      isPaused: false,
+      nowMs: 50_000,
+      lastPlayedAtMs: 0,
+      lastSignature: null,
+    }).shouldPlay,
+    false
+  );
+  assert.equal(
+    evaluateCriticalAlertSound({
+      primaryAlert: baseEval,
+      soundEnabled: false,
+      isPaused: false,
+      nowMs: 50_000,
+      lastPlayedAtMs: 0,
+      lastSignature: null,
+    }).shouldPlay,
+    false
+  );
+  assert.equal(
+    evaluateCriticalAlertSound({
+      primaryAlert: baseEval,
+      soundEnabled: true,
+      isPaused: true,
+      nowMs: 50_000,
+      lastPlayedAtMs: 0,
+      lastSignature: null,
+    }).shouldPlay,
+    false
+  );
 });

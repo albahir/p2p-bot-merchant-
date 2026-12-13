@@ -202,13 +202,18 @@ class ConnectionManager:
             self.disconnect(websocket)
 
     def schedule_client_panels_push(self, websocket: WebSocket) -> None:
-        """Encola sin bloquear el receptor WS una actualización inmediata para el cliente."""
+        """Encola con micro-coalescencia (60ms) una actualización inmediata sin desperdiciar hilos ante clics rápidos."""
         prev_task = self._client_push_tasks.pop(websocket, None)
         if prev_task is not None and not prev_task.done():
             prev_task.cancel()
         with contextlib.suppress(RuntimeError):
             loop = asyncio.get_running_loop()
-            task = loop.create_task(self.push_client_panels_now(websocket))
+
+            async def _debounced_push() -> None:
+                await asyncio.sleep(0.06)
+                await self.push_client_panels_now(websocket)
+
+            task = loop.create_task(_debounced_push())
             self._client_push_tasks[websocket] = task
 
             def _cleanup(done_task: asyncio.Task[None]) -> None:

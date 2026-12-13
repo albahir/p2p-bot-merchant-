@@ -523,7 +523,7 @@ def test_phase1_circuit_breaker_opens_on_429_and_recovers_after_cooldown(
 
     # Al vencer el cooldown y recuperarse Binance, retoma lecturas normales
     should_fail = False
-    sm_mod._BAPI_CIRCUIT_BREAKER_UNTIL = 0.0
+    sm_mod.clear_bapi_breakers()
     third = SpreadMonitor().fetch_multi_panels(panel_cfg)
     assert third[0]["source"] == "binance_bapi"
     assert len(third[0]["ads"]) > 0
@@ -903,3 +903,98 @@ def test_panel_exposes_depth_ranks_for_positioning_and_user_binance_nickname_per
     finally:
         session.close()
     sm_mod.reset_panel_runtime_state()
+
+
+def test_contabo_shared_executor_per_book_breaker_and_adaptive_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Contabo debe usar pool compartido estable (sin explosión de hilos), breaker aislado por libro y TTL adaptativo."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import BinanceP2PClient, BinanceWeightExceededError
+
+    sm_mod.reset_panel_runtime_state()
+    stub = StubMultiPanelBinanceClient()
+    fake_now = [2000.0]
+    failing_books: set[tuple[str, str]] = {("USDC", "BUY")}
+    calls_by_book: dict[tuple[str, str], int] = {}
+
+    def book_aware_search(self, **kwargs):
+        key = (str(kwargs.get("asset")), str(kwargs.get("trade_type")))
+        calls_by_book[key] = calls_by_book.get(key, 0) + 1
+        if key in failing_books:
+            raise BinanceWeightExceededError("429 on single book")
+        return stub.search_p2p_ads(**kwargs)
+
+    monkeypatch.setattr(sm_mod.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", book_aware_search)
+
+    assert sm_mod.MAX_BAPI_UPSTREAM_CONCURRENCY >= 8
+    exec_one = sm_mod._get_shared_bapi_executor()
+    exec_two = sm_mod._get_shared_bapi_executor()
+    assert exec_one is exec_two
+
+    created_pools = 0
+    orig_tpe = sm_mod.ThreadPoolExecutor
+
+    class CountingExecutor(orig_tpe):  # type: ignore[misc, valid-type]
+        def __init__(self, *args, **kwargs):
+            nonlocal created_pools
+            created_pools += 1
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(sm_mod, "ThreadPoolExecutor", CountingExecutor)
+
+    with ThreadPoolExecutor(max_workers=12) as caller_pool:
+        futures = [
+            caller_pool.submit(
+                lambda: SpreadMonitor().fetch_multi_panels([
+                    {"panel_id": "p-usdt", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Banesco", "amount_ves": 100000.0},
+                    {"panel_id": "p-usdc", "asset": "USDC", "fiat": "VES", "trade_type": "BUY", "bank": "Mercantil", "amount_ves": 100000.0},
+                ])
+            )
+            for _ in range(12)
+        ]
+        all_batches = [f.result() for f in futures]
+
+    # Ningún hilo adicional por petición: todo corre sobre el ejecutor compartido
+    assert created_pools == 0
+    first_by_id = {p["panel_id"]: p for p in all_batches[0]}
+    assert first_by_id["p-usdt"]["source"] == "binance_bapi"
+    assert len(first_by_id["p-usdt"]["ads"]) > 0
+    assert first_by_id["p-usdc"]["source"] == "error_fallback"
+
+    # El breaker del libro USDC/BUY quedó abierto y NO congeló USDT/SELL ni volvió a golpear Binance durante el cooldown
+    usdc_calls_before = calls_by_book[("USDC", "BUY")]
+    fake_now[0] += 2.2  # Expiró caché fresca de USDT (2.0s), sigue vivo el cooldown de USDC (4.0s)
+    follow_up = SpreadMonitor().fetch_multi_panels([
+        {"panel_id": "p-usdt", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Banesco", "amount_ves": 100000.0},
+        {"panel_id": "p-usdc", "asset": "USDC", "fiat": "VES", "trade_type": "BUY", "bank": "Mercantil", "amount_ves": 100000.0},
+    ])
+    follow_by_id = {p["panel_id"]: p for p in follow_up}
+    assert follow_by_id["p-usdt"]["source"] == "binance_bapi"
+    assert follow_by_id["p-usdc"]["source"] == "error_fallback"
+    assert calls_by_book[("USDC", "BUY")] == usdc_calls_before
+
+    # Respuestas vacías válidas deben cachearse para no martillar Binance cada tick
+    sm_mod.reset_panel_runtime_state()
+    failing_books.clear()
+    empty_calls = 0
+
+    def empty_search(self, **kwargs):
+        nonlocal empty_calls
+        empty_calls += 1
+        return BinanceSearchResponse(code="000000", message=None, data=[], total=0, success=True)
+
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", empty_search)
+    req_empty = [{"panel_id": "p-empty", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Banesco", "amount_ves": 99999999.0}]
+    SpreadMonitor().fetch_multi_panels(req_empty)
+    SpreadMonitor().fetch_multi_panels(req_empty)
+    assert empty_calls == 1
+
+    # TTL adaptativo crece suavemente si hay >16 libros activos concurrentes
+    assert sm_mod.compute_effective_panel_cache_ttl(8) == sm_mod.PANEL_CACHE_TTL_SECONDS
+    assert sm_mod.compute_effective_panel_cache_ttl(32) > sm_mod.PANEL_CACHE_TTL_SECONDS
+    sm_mod.reset_panel_runtime_state()
+

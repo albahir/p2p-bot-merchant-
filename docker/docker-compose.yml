@@ -52,7 +52,7 @@ services:
     cap_drop:
       - ALL
     mem_limit: 4096m
-    pids_limit: 256
+    pids_limit: 512
     tmpfs:
       - /tmp:size=512m,noexec,nosuid,nodev
     expose:
