@@ -993,8 +993,13 @@ def test_contabo_shared_executor_per_book_breaker_and_adaptive_ttl(
     SpreadMonitor().fetch_multi_panels(req_empty)
     assert empty_calls == 1
 
-    # TTL adaptativo crece suavemente si hay >16 libros activos concurrentes
+    # TTL adaptativo crece suavemente si hay >12 libros activos concurrentes
     assert sm_mod.compute_effective_panel_cache_ttl(8) == sm_mod.PANEL_CACHE_TTL_SECONDS
     assert sm_mod.compute_effective_panel_cache_ttl(32) > sm_mod.PANEL_CACHE_TTL_SECONDS
+    assert sm_mod.quantize_panel_amount_ves(0.0) == 0.0
+    assert sm_mod.quantize_panel_amount_ves(51_000.0) == 50_000.0
+    assert sm_mod.quantize_panel_amount_ves(118_000.0) == 120_000.0
+    monkeypatch.setenv("P2P_BAPI_PROXY_URLS", "direct, socks5://127.0.0.1:40000")
+    assert sm_mod.resolve_bapi_proxy_pool() == ["direct", "socks5://127.0.0.1:40000"]
     sm_mod.reset_panel_runtime_state()
 

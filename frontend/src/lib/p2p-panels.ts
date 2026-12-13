@@ -622,7 +622,15 @@ export function orderPanelBanks(
   return { primaryBank, extraBanks };
 }
 
-export function mergePanelResults<T extends { panel_id: string }>(
+export function mergePanelResults<
+  T extends {
+    panel_id: string;
+    source?: string;
+    asset?: string;
+    trade_type?: string;
+    ads?: readonly unknown[];
+  }
+>(
   prev: Record<string, T | undefined>,
   incoming: readonly T[],
   activePanels: readonly Pick<P2PWatchPanelConfig, "id">[]
@@ -635,9 +643,25 @@ export function mergePanelResults<T extends { panel_id: string }>(
     }
   }
   for (const item of incoming) {
-    if (activeIds.has(item.panel_id)) {
-      merged[item.panel_id] = item;
+    if (!activeIds.has(item.panel_id)) continue;
+    const prevItem = merged[item.panel_id];
+    const isEmptyFallback =
+      item.source === "error_fallback" && (!item.ads || item.ads.length === 0);
+    if (
+      isEmptyFallback &&
+      prevItem &&
+      prevItem.ads &&
+      prevItem.ads.length > 0 &&
+      prevItem.asset === item.asset &&
+      prevItem.trade_type === item.trade_type
+    ) {
+      merged[item.panel_id] = {
+        ...prevItem,
+        source: "stale_cache",
+      };
+      continue;
     }
+    merged[item.panel_id] = item;
   }
   return merged;
 }

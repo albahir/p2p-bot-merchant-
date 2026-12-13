@@ -55,12 +55,14 @@ class BinanceP2PClient:
         api_key: str = "",
         private_key_pem: str = "",
         base_url: str = "https://api.binance.com",
-        recv_window: int = 5000
+        recv_window: int = 5000,
+        proxy_url: str | None = None,
     ):
         self.api_key = api_key
         self.private_key_pem = private_key_pem
         self.base_url = base_url.rstrip("/")
         self.recv_window = recv_window
+        self.proxy_url = proxy_url.strip() if proxy_url and proxy_url.strip() else None
         self.last_used_weight = 0
         self.time_offset_ms = 0  # serverTime - localTime
         self._http_client: httpx.Client | None = None
@@ -71,10 +73,13 @@ class BinanceP2PClient:
         if self._http_client is None or self._http_client.is_closed:
             with self._http_lock:
                 if self._http_client is None or self._http_client.is_closed:
-                    self._http_client = httpx.Client(
-                        timeout=httpx.Timeout(connect=2.5, read=timeout, write=2.5, pool=1.5),
-                        limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
-                    )
+                    client_kwargs: dict[str, Any] = {
+                        "timeout": httpx.Timeout(connect=2.5, read=timeout, write=2.5, pool=1.5),
+                        "limits": httpx.Limits(max_connections=32, max_keepalive_connections=16),
+                    }
+                    if self.proxy_url:
+                        client_kwargs["proxy"] = self.proxy_url
+                    self._http_client = httpx.Client(**client_kwargs)
         return self._http_client
 
     def close(self) -> None:
