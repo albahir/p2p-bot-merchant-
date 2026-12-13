@@ -99,6 +99,19 @@ class OrderbookAdItem(BaseModel):
     banks: list[str]
 
 
+class PanelDepthRankItem(BaseModel):
+    """Entrada ligera Top 20 del libro para detectar posicionamiento propio sin elevar carga."""
+    nick_name: str
+    price: float
+    is_promoted: bool = False
+    is_merchant: bool = False
+    merchant_tier: str = "NONE"
+    month_orders: int = 0
+    finish_rate_pct: float = 0.0
+    rank_overall: int
+    rank_organic: int | None = None
+
+
 class PanelQueryItem(BaseModel):
     """Configuración independiente de un panel individual estilo pestaña Binance P2P."""
     panel_id: str = Field(..., min_length=1, max_length=64)
@@ -153,6 +166,7 @@ class PanelOrderbookResponse(BaseModel):
     verified_count: int = 0
     unverified_count: int = 0
     ads: list[OrderbookAdItem]
+    depth_ranks: list[PanelDepthRankItem] = Field(default_factory=list)
     source: str
     timestamp: datetime
 

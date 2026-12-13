@@ -22,6 +22,7 @@ class RegisterRequest(BaseModel):
     email_verification_token: str | None = Field(default=None, description="Token firmado tras verificar correo por OTP")
     telegram_id: str | None = Field(default=None, description="ID numérico de Telegram para vincular cuenta")
     google_sheet_id: str | None = Field(default=None, description="ID o URL de Google Sheets opcional")
+    binance_nickname: str | None = Field(default=None, max_length=80, description="Alias público del comerciante en Binance P2P")
     preferred_banks: list[str] = Field(default_factory=list, description="Bancos venezolanos con los que opera el usuario")
     security_question: str | None = Field(default=None, max_length=200, description="Pregunta secreta de recuperación")
     security_answer: str | None = Field(default=None, max_length=120, description="Respuesta secreta de recuperación")
@@ -77,6 +78,7 @@ class RecoveryProfileUpdateRequest(BaseModel):
     telegram_id: str | None = Field(default=None, max_length=30)
     email: str | None = Field(default=None, max_length=150)
     email_verification_token: str | None = Field(default=None)
+    binance_nickname: str | None = Field(default=None, max_length=80)
     preferred_banks: list[str] | None = Field(default=None)
     current_password: str | None = Field(default=None)
     password: str | None = Field(default=None, min_length=8)
@@ -131,6 +133,7 @@ class UserPublicResponse(BaseModel):
     needs_profile_completion: bool = False
     binance_api_configured: bool = False
     binance_key_type: str | None = None
+    binance_nickname: str | None = None
     google_sheet_configured: bool = False
     preferred_banks: list[str] = Field(default_factory=list)
     bank_initial_balances: dict[str, float] = Field(default_factory=dict)
@@ -185,6 +188,7 @@ class UserPublicResponse(BaseModel):
             "needs_profile_completion": needs_profile,
             "binance_api_configured": bool(getattr(data, "binance_api_configured", False)),
             "binance_key_type": getattr(data, "binance_key_type", None),
+            "binance_nickname": getattr(data, "binance_nickname", None),
             "google_sheet_configured": bool(sheet_id or oauth_connected),
             "preferred_banks": pref_banks,
             "bank_initial_balances": bank_bals,

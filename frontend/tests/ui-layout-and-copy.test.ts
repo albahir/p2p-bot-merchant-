@@ -797,8 +797,26 @@ test("P2PWatchBoard gates merchant tier badges strictly on is_merchant and keeps
     boardSrc.includes("haveStructuralPanelFiltersChanged") &&
       boardSrc.includes("resolveBoardAutoPair") &&
       boardSrc.includes("displayResult") &&
+      boardSrc.includes("mergePanelResults") &&
+      boardSrc.includes("hasMatchingResult") &&
       !boardSrc.includes("} U · ${"),
-    "P2PWatchBoard must guard stale asset switches (USDT<->USDC), avoid hardcoded U labels, and dispatch structural filter updates immediately"
+    "P2PWatchBoard must guard stale/missing panel payloads (never falsely rendering empty filter), merge results safely, and support USDT<->USDC parity"
+  );
+  assert.ok(
+    boardSrc.includes("border-cyan-400") &&
+      boardSrc.includes("bg-cyan-400 text-black") &&
+      boardSrc.includes("buildPositioningHudState") &&
+      boardSrc.includes("z-[110]"),
+    "P2PWatchBoard must highlight merchant cards in cyan and render prioritized non-blocking floating HUD"
+  );
+
+  const calcSrc = readSource("src/app/calculator/page.tsx");
+  assert.ok(
+    calcSrc.includes("Promo 0% USDC") &&
+      calcSrc.includes('handleSelectAsset("USDC")') &&
+      calcSrc.includes("setCalcAsset(") &&
+      calcSrc.includes("getBatchOrderbookPanels"),
+    "/calculator must support interactive USDT/USDC switching with live USDC bank rates and optional 0% promo override"
   );
 
   const layoutSrc = readSource("src/app/layout.tsx");

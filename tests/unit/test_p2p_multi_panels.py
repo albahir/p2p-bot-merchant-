@@ -851,3 +851,55 @@ def test_mixed_usdt_and_usdc_panels_never_collide_in_batch_cache(
     assert ("USDC", "BUY", ("Mercantil",)) in called_pairs
     assert ("USDC", "SELL", ("Mercantil",)) in called_pairs
     sm_mod.reset_panel_runtime_state()
+
+
+def test_panel_exposes_depth_ranks_for_positioning_and_user_binance_nickname_persists(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_build_panel_response expone depth_ranks (Top 20) y User guarda binance_nickname sin exponer secretos."""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from src.api.schemas.auth import UserPublicResponse
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import BinanceP2PClient
+    from src.data.database import Base
+    from src.data.models import User
+
+    sm_mod.reset_panel_runtime_state()
+    stub = StubMultiPanelBinanceClient()
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", stub.search_p2p_ads)
+
+    panel = SpreadMonitor().fetch_single_panel_ads(
+        panel_id="p-depth",
+        asset="USDC",
+        fiat="VES",
+        trade_type="BUY",
+        bank="Mercantil",
+        amount_ves=100000.0,
+        rows=2,  # Solo 2 tarjetas visibles en UI, pero depth_ranks conserva todos hasta 20
+    )
+    assert len(panel["ads"]) == 2
+    assert len(panel["depth_ranks"]) == 4
+    assert panel["depth_ranks"][0]["nick_name"] == "Primeramente_Dios"
+    assert panel["depth_ranks"][1]["rank_organic"] == 1
+    assert panel["depth_ranks"][1]["nick_name"] == "Jat-Import"
+
+    engine = create_engine("sqlite:///:memory:")
+    Base.metadata.create_all(bind=engine)
+    session = sessionmaker(bind=engine)()
+    try:
+        user = User(
+            username="comerciante1",
+            password_hash="pbkdf2_sha256$test",
+            role="TRADER",
+            binance_nickname="MiComercioP2P",
+        )
+        session.add(user)
+        session.commit()
+        session.refresh(user)
+        pub = UserPublicResponse.model_validate(user)
+        assert pub.binance_nickname == "MiComercioP2P"
+    finally:
+        session.close()
+    sm_mod.reset_panel_runtime_state()

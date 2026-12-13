@@ -98,6 +98,7 @@ export default function SettingsSecurityPage() {
 
   // Recuperación segura y respaldo de perfil propio
   const [recFullName, setRecFullName] = useState<string>("");
+  const [recBinanceNickname, setRecBinanceNickname] = useState<string>("");
   const [recTaxPrefix, setRecTaxPrefix] = useState<TaxDocPrefix>("V");
   const [recTaxNumber, setRecTaxNumber] = useState<string>("");
   const [recEmailLocal, setRecEmailLocal] = useState<string>("");
@@ -162,6 +163,7 @@ export default function SettingsSecurityPage() {
       if (myProfile) {
         setCurrentUser(myProfile);
         setRecFullName(myProfile.full_name || "");
+        setRecBinanceNickname(myProfile.binance_nickname || "");
         if (myProfile.tax_id) {
           const match = myProfile.tax_id.match(/^([VEJGP])-(.+)$/i);
           if (match) {
@@ -528,7 +530,9 @@ export default function SettingsSecurityPage() {
     setSavingRecovery(true);
     try {
       const trimmedName = recFullName.trim();
+      const trimmedBinanceNick = recBinanceNickname.trim();
       const prevName = (currentUser?.full_name || "").trim();
+      const prevBinanceNick = (currentUser?.binance_nickname || "").trim();
       const prevTax = (currentUser?.tax_id || "").trim();
       const prevEmail = (currentUser?.email || "").trim().toLowerCase();
       const prevTg = (currentUser?.telegram_id || "").trim();
@@ -537,6 +541,7 @@ export default function SettingsSecurityPage() {
 
       const payload: {
         full_name?: string;
+        binance_nickname?: string;
         tax_id?: string;
         telegram_id?: string;
         email?: string;
@@ -550,6 +555,9 @@ export default function SettingsSecurityPage() {
 
       if (trimmedName && trimmedName !== prevName) {
         payload.full_name = trimmedName;
+      }
+      if (trimmedBinanceNick !== prevBinanceNick) {
+        payload.binance_nickname = trimmedBinanceNick;
       }
       if (editingRecTax && formattedRecTaxId && formattedRecTaxId !== prevTax) {
         payload.tax_id = formattedRecTaxId;
@@ -1191,6 +1199,25 @@ export default function SettingsSecurityPage() {
                 onChange={(e) => setRecFullName(e.target.value)}
                 placeholder="Tu nombre u operador"
                 className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="rec-binance-nick"
+                className="block text-[10px] font-mono uppercase text-slate-400 mb-1"
+              >
+                Usuario Binance P2P (Nick)
+              </label>
+              <input
+                id="rec-binance-nick"
+                type="text"
+                autoComplete="off"
+                enterKeyHint="next"
+                value={recBinanceNickname}
+                onChange={(e) => setRecBinanceNickname(e.target.value)}
+                placeholder="Tu alias público Binance P2P"
+                className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-cyan-400 focus:outline-hidden text-xs font-mono text-white"
               />
             </div>
 

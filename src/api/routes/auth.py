@@ -714,6 +714,12 @@ def register(
         db.commit()
         db.refresh(new_user)
 
+    if req.binance_nickname is not None and req.binance_nickname.strip():
+        clean_bnick = re.sub(r"\s+", " ", req.binance_nickname.strip())[:80]
+        new_user.binance_nickname = clean_bnick or None  # type: ignore[assignment]
+        db.commit()
+        db.refresh(new_user)
+
     if req.preferred_banks:
         import json
 
@@ -1374,6 +1380,10 @@ def update_recovery_profile(
 
     if req.tax_id is not None and req.tax_id.strip():
         current_user.tax_id = _validate_and_normalize_tax_id(req.tax_id)  # type: ignore[assignment]
+
+    if req.binance_nickname is not None:
+        clean_bnick = re.sub(r"\s+", " ", req.binance_nickname.strip())[:80]
+        current_user.binance_nickname = clean_bnick or None  # type: ignore[assignment]
 
     if req.email is not None and req.email.strip():
         clean_email = _validate_and_normalize_email(req.email)

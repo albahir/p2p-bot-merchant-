@@ -165,3 +165,37 @@ test("USDT -> Bs -> USDT direction and target rate solver preserve real USDT mat
   );
   assert.ok(targetBuy > 0 && targetBuy < res.breakEvenRate);
 });
+
+test("USDC cycles support VES 0.25% base with Bronze/Silver/Gold discounts plus 0% campaign override", () => {
+  const usdcGold = calculateP2PCycle({
+    capitalUsdt: 500,
+    buyRate: 1088,
+    sellRate: 1105,
+    buyRole: "MAKER",
+    sellRole: "MAKER",
+    cycleDirection: "USDT_VES_USDT",
+    bankTransferType: "SAME_BANK",
+    merchantTier: "GOLD",
+    baseMakerFeePct: DEFAULT_VES_BASE_MAKER_FEE_PCT,
+    cyclesPerDay: 2,
+  });
+  assert.equal(usdcGold.effectiveMakerFeePct, 0.125);
+  assert.ok(usdcGold.sellFeeUsdt > 0 && usdcGold.buyFeeUsdt > 0);
+  assert.ok(usdcGold.netProfitUsdt > 0);
+
+  const usdcPromoZero = calculateP2PCycle({
+    capitalUsdt: 500,
+    buyRate: 1088,
+    sellRate: 1105,
+    buyRole: "MAKER",
+    sellRole: "MAKER",
+    cycleDirection: "USDT_VES_USDT",
+    bankTransferType: "SAME_BANK",
+    merchantTier: "GOLD",
+    baseMakerFeePct: 0,
+    cyclesPerDay: 2,
+  });
+  assert.equal(usdcPromoZero.effectiveMakerFeePct, 0);
+  assert.equal(usdcPromoZero.totalBinanceFeeUsdt, 0);
+  assert.ok(usdcPromoZero.netProfitUsdt > usdcGold.netProfitUsdt);
+});

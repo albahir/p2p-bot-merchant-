@@ -113,6 +113,7 @@ def init_db() -> None:
             ("google_auth_type", "VARCHAR(30) DEFAULT 'SERVICE_ACCOUNT'"),
             ("preferred_banks_json", "TEXT"),
             ("bank_balances_json", "TEXT"),
+            ("binance_nickname", "VARCHAR(80)"),
             ("security_question", "VARCHAR(200)"),
             ("security_answer_hash", "VARCHAR(255)"),
             ("recovery_key_hash", "VARCHAR(255)"),

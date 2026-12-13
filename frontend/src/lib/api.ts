@@ -38,6 +38,7 @@ export interface User {
   needs_profile_completion?: boolean;
   binance_api_configured?: boolean;
   binance_key_type?: "HMAC" | "Ed25519" | string | null;
+  binance_nickname?: string | null;
   google_sheet_configured?: boolean;
   preferred_banks?: string[];
   bank_initial_balances?: Record<string, number>;
@@ -149,6 +150,18 @@ export interface PanelQueryRequestItem {
   rows?: number;
 }
 
+export interface PanelDepthRankItem {
+  nick_name: string;
+  price: number;
+  is_promoted: boolean;
+  is_merchant: boolean;
+  merchant_tier?: "BRONZE" | "SILVER" | "GOLD" | "NONE" | string;
+  month_orders: number;
+  finish_rate_pct: number;
+  rank_overall: number;
+  rank_organic?: number | null;
+}
+
 export interface PanelOrderbookResult {
   panel_id: string;
   asset: string;
@@ -169,6 +182,7 @@ export interface PanelOrderbookResult {
   verified_count: number;
   unverified_count: number;
   ads: OrderbookAd[];
+  depth_ranks?: PanelDepthRankItem[];
   source: string;
   timestamp: string;
 }
@@ -910,6 +924,7 @@ export interface RecoveryProfileUpdateData {
   telegram_id?: string;
   email?: string;
   email_verification_token?: string;
+  binance_nickname?: string;
   preferred_banks?: string[];
   password?: string;
   security_question?: string;

@@ -19,6 +19,7 @@ from src.api.schemas.spreads import (
     BestArbitrageItem,
     FilteredOrderbookResponse,
     OrderbookAdItem,
+    PanelDepthRankItem,
     PanelOrderbookResponse,
     RateQuoteItem,
 )
@@ -348,6 +349,7 @@ def get_batch_orderbook_panels(
                 verified_count=res["verified_count"],
                 unverified_count=res["unverified_count"],
                 ads=[OrderbookAdItem(**ad) for ad in res["ads"]],
+                depth_ranks=[PanelDepthRankItem(**dr) for dr in res.get("depth_ranks", [])],
                 source=res["source"],
                 timestamp=res["timestamp"],
             )

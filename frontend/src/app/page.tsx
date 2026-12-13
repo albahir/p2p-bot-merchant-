@@ -760,6 +760,7 @@ export default function SpreadMatrixPage() {
           perspective={perspective === "MAKER" ? "MAKER" : "TAKER"}
           isMaker={isMaker}
           amountUsdt={amountUsdt}
+          merchantTier={merchantTier}
           selectedBankChip="Todos"
           orderbookFlow={orderbookFlow}
           externalRefreshKey={boardRefreshKey}

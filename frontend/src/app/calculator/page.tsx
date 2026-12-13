@@ -16,6 +16,7 @@ import {
   VENEZUELAN_BANK_CATALOG,
   getArbitrageMatrix,
   getBCVRates,
+  getBatchOrderbookPanels,
   getCachedApiResponse,
 } from "@/lib/api";
 import {
@@ -35,6 +36,9 @@ import {
 const STORAGE_TIER_KEY = "p2p_calc_merchant_tier";
 const STORAGE_CUSTOM_FEE_KEY = "p2p_calc_custom_maker_pct";
 const STORAGE_DIRECTION_KEY = "p2p_calc_direction";
+const STORAGE_ASSET_KEY = "p2p_calc_asset";
+
+type CalcAssetSymbol = "USDT" | "USDC";
 
 function getTierBadgeClasses(tier: MerchantTier, active: boolean): string {
   if (!active) {
@@ -66,11 +70,20 @@ function CalculatorContent() {
   const { perspective, setPerspective } = usePerspective();
 
   const urlRoleParam = searchParams.get("role");
+  const urlAssetParam = searchParams.get("asset");
+  const hasUrlRates =
+    Number(searchParams.get("buyRate")) > 0 ||
+    Number(searchParams.get("sellRate")) > 0;
   const initialRole: OrderRole =
     urlRoleParam === "TAKER" || urlRoleParam === "MAKER"
       ? urlRoleParam
       : perspective;
+  const initialAsset: CalcAssetSymbol =
+    urlAssetParam?.trim().toUpperCase() === "USDC" ? "USDC" : "USDT";
 
+  const [calcAsset, setCalcAsset] = useState<CalcAssetSymbol>(initialAsset);
+  const [promoZeroMaker, setPromoZeroMaker] = useState<boolean>(false);
+  const [usdcLoading, setUsdcLoading] = useState<boolean>(false);
   const [cycleDirection, setCycleDirection] =
     useState<CycleDirection>("USDT_VES_USDT");
   const [capitalUsdt, setCapitalUsdt] = useState<number>(
@@ -125,7 +138,81 @@ function CalculatorContent() {
     if (savedDir === "USDT_VES_USDT" || savedDir === "VES_USDT_VES") {
       setCycleDirection(savedDir);
     }
-  }, []);
+    if (!urlAssetParam) {
+      const savedAsset = localStorage.getItem(STORAGE_ASSET_KEY);
+      if (savedAsset === "USDC" || savedAsset === "USDT") {
+        setCalcAsset(savedAsset);
+      }
+    }
+  }, [urlAssetParam]);
+
+  function handleSelectAsset(nextAsset: CalcAssetSymbol) {
+    setCalcAsset(nextAsset);
+    if (nextAsset !== "USDC") {
+      setPromoZeroMaker(false);
+    }
+    if (typeof window !== "undefined") {
+      localStorage.setItem(STORAGE_ASSET_KEY, nextAsset);
+    }
+    if (nextAsset === "USDC") {
+      void fetchLiveUsdcRatesForBanks(buyBank, sellBank, buyRole, sellRole, capitalUsdt);
+    } else {
+      const qBuy = quotes.find((q) => q.bank_name === buyBank);
+      const qSell = quotes.find((q) => q.bank_name === sellBank);
+      if (qBuy) {
+        const rB = buyRole === "MAKER" ? qBuy.buy_rate : qBuy.sell_rate;
+        if (rB > 0) setBuyRate(rB);
+      }
+      if (qSell) {
+        const rS = sellRole === "MAKER" ? qSell.sell_rate : qSell.buy_rate;
+        if (rS > 0) setSellRate(rS);
+      }
+    }
+  }
+
+  async function fetchLiveUsdcRatesForBanks(
+    bBank: string,
+    sBank: string,
+    bRole: OrderRole,
+    sRole: OrderRole,
+    capCrypto: number
+  ) {
+    setUsdcLoading(true);
+    try {
+      const refMult = buyRate > 0 ? buyRate : 1100;
+      const approxVes = Math.max(5000, Math.round(Math.max(50, capCrypto) * refMult));
+      const res = await getBatchOrderbookPanels([
+        {
+          panel_id: "calc-usdc-buy",
+          asset: "USDC",
+          fiat: "VES",
+          trade_type: bRole === "MAKER" ? "SELL" : "BUY",
+          bank: bBank || "Banesco",
+          amount_ves: approxVes,
+          hide_promoted: true,
+          rows: 5,
+        },
+        {
+          panel_id: "calc-usdc-sell",
+          asset: "USDC",
+          fiat: "VES",
+          trade_type: sRole === "MAKER" ? "BUY" : "SELL",
+          bank: sBank || "Banco de Venezuela",
+          amount_ves: approxVes,
+          hide_promoted: true,
+          rows: 5,
+        },
+      ]);
+      const pBuy = res.panels.find((p) => p.panel_id === "calc-usdc-buy");
+      const pSell = res.panels.find((p) => p.panel_id === "calc-usdc-sell");
+      if (pBuy && pBuy.best_price > 0) setBuyRate(pBuy.best_price);
+      if (pSell && pSell.best_price > 0) setSellRate(pSell.best_price);
+    } catch {
+      // Conservar tasas actuales ante error de red transitorio
+    } finally {
+      setUsdcLoading(false);
+    }
+  }
 
   function handleSelectDirection(dir: CycleDirection) {
     setCycleDirection(dir);
@@ -222,9 +309,20 @@ function CalculatorContent() {
     setSellRole(perspective);
   }, [perspective, urlRoleParam, setPerspective]);
 
+  useEffect(() => {
+    if (initialAsset !== "USDC" || hasUrlRates) return;
+    void fetchLiveUsdcRatesForBanks(buyBank, sellBank, buyRole, sellRole, capitalUsdt);
+    // Hidratación inicial única para USDC cuando no llegan tasas por URL
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   function handleSwitchGlobalPerspective(nextMode: PerspectiveMode) {
     setBuyRole(nextMode);
     setSellRole(nextMode);
+    if (calcAsset === "USDC") {
+      void fetchLiveUsdcRatesForBanks(buyBank, sellBank, nextMode, nextMode, capitalUsdt);
+      return;
+    }
     const foundBuy = quotes.find((q) => q.bank_name === buyBank);
     if (foundBuy) {
       const nextBuyR = nextMode === "MAKER" ? foundBuy.buy_rate : foundBuy.sell_rate;
@@ -239,6 +337,10 @@ function CalculatorContent() {
 
   function handleChangeBuyLegRole(nextRole: OrderRole) {
     setBuyRole(nextRole);
+    if (calcAsset === "USDC") {
+      void fetchLiveUsdcRatesForBanks(buyBank, sellBank, nextRole, sellRole, capitalUsdt);
+      return;
+    }
     const found = quotes.find((q) => q.bank_name === buyBank);
     if (found) {
       const rate = nextRole === "MAKER" ? found.buy_rate : found.sell_rate;
@@ -248,6 +350,10 @@ function CalculatorContent() {
 
   function handleChangeSellLegRole(nextRole: OrderRole) {
     setSellRole(nextRole);
+    if (calcAsset === "USDC") {
+      void fetchLiveUsdcRatesForBanks(buyBank, sellBank, buyRole, nextRole, capitalUsdt);
+      return;
+    }
     const found = quotes.find((q) => q.bank_name === sellBank);
     if (found) {
       const rate = nextRole === "MAKER" ? found.sell_rate : found.buy_rate;
@@ -257,22 +363,30 @@ function CalculatorContent() {
 
   function handleSelectBuyBank(name: string) {
     setBuyBank(name);
+    setBankTransferType(name === sellBank ? "SAME_BANK" : "INTERBANK_PM");
+    if (calcAsset === "USDC") {
+      void fetchLiveUsdcRatesForBanks(name, sellBank, buyRole, sellRole, capitalUsdt);
+      return;
+    }
     const found = quotes.find((q) => q.bank_name === name);
     if (found) {
       const rate = buyRole === "MAKER" ? found.buy_rate : found.sell_rate;
       if (rate > 0) setBuyRate(rate);
     }
-    setBankTransferType(name === sellBank ? "SAME_BANK" : "INTERBANK_PM");
   }
 
   function handleSelectSellBank(name: string) {
     setSellBank(name);
+    setBankTransferType(buyBank === name ? "SAME_BANK" : "INTERBANK_PM");
+    if (calcAsset === "USDC") {
+      void fetchLiveUsdcRatesForBanks(buyBank, name, buyRole, sellRole, capitalUsdt);
+      return;
+    }
     const found = quotes.find((q) => q.bank_name === name);
     if (found) {
       const rate = sellRole === "MAKER" ? found.sell_rate : found.buy_rate;
       if (rate > 0) setSellRate(rate);
     }
-    setBankTransferType(buyBank === name ? "SAME_BANK" : "INTERBANK_PM");
   }
 
   const bankSelectList = useMemo(() => {
@@ -288,6 +402,10 @@ function CalculatorContent() {
 
   const refP2pRate = bcv?.p2p_usdt_ref && bcv.p2p_usdt_ref > 0 ? bcv.p2p_usdt_ref : 0;
 
+  const effectiveBaseMakerPct =
+    calcAsset === "USDC" && promoZeroMaker ? 0 : DEFAULT_VES_BASE_MAKER_FEE_PCT;
+  const unitShort = calcAsset === "USDC" ? "USDC" : "U";
+
   const simulationInput = useMemo(
     () => ({
       capitalUsdt,
@@ -301,7 +419,7 @@ function CalculatorContent() {
       splitOrdersCount,
       minBankFeePerOrderVes,
       merchantTier,
-      baseMakerFeePct: DEFAULT_VES_BASE_MAKER_FEE_PCT,
+      baseMakerFeePct: effectiveBaseMakerPct,
       customMakerFeePct,
       cyclesPerDay,
       operatingDaysPerMonth,
@@ -319,6 +437,7 @@ function CalculatorContent() {
       splitOrdersCount,
       minBankFeePerOrderVes,
       merchantTier,
+      effectiveBaseMakerPct,
       customMakerFeePct,
       cyclesPerDay,
       operatingDaysPerMonth,
@@ -359,14 +478,56 @@ function CalculatorContent() {
   return (
     <AppShell
       title="Calculadora de ciclos"
-      badge={buyRole !== sellRole ? "MODO HÍBRIDO" : undefined}
+      badge={
+        calcAsset === "USDC"
+          ? buyRole !== sellRole
+            ? "USDC · MODO HÍBRIDO"
+            : "USDC / VES"
+          : buyRole !== sellRole
+          ? "MODO HÍBRIDO"
+          : undefined
+      }
       subtitle={
-        isUsdCycle
+        calcAsset === "USDC"
+          ? isUsdCycle
+            ? "Vendes USDC, recibes Bs (0% banco) y recompras USDC."
+            : "Inviertes Bs en USDC y liquidas de vuelta a bolívares."
+          : isUsdCycle
           ? "Vendes USDT, recibes Bs (0% banco) y recompras USDT."
           : "Inviertes Bs en USDT y liquidas de vuelta a bolívares."
       }
       actions={
         <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Activo cripto a simular"
+            className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] inline-flex items-center text-[11px] font-mono"
+          >
+            <button
+              type="button"
+              aria-pressed={calcAsset === "USDT"}
+              onClick={() => handleSelectAsset("USDT")}
+              className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                calcAsset === "USDT"
+                  ? "bg-primary-container text-on-primary font-bold"
+                  : "text-slate-300 hover:text-white"
+              }`}
+            >
+              USDT
+            </button>
+            <button
+              type="button"
+              aria-pressed={calcAsset === "USDC"}
+              onClick={() => handleSelectAsset("USDC")}
+              className={`px-2.5 py-1 rounded-md transition-colors cursor-pointer ${
+                calcAsset === "USDC"
+                  ? "bg-sky-500 text-black font-bold"
+                  : "text-slate-300 hover:text-white"
+              }`}
+            >
+              USDC
+            </button>
+          </div>
           <PerspectiveToggle onSelectMode={handleSwitchGlobalPerspective} />
           <Link
             href="/"
@@ -381,6 +542,18 @@ function CalculatorContent() {
       }
     >
       <div className="space-y-5">
+        {usdcLoading && (
+          <div
+            role="status"
+            className="px-3.5 py-2 rounded-xl bg-sky-500/10 border border-sky-500/35 flex items-center gap-2 text-xs font-mono text-sky-300"
+          >
+            <span className="material-symbols-outlined text-[16px] animate-spin">
+              sync
+            </span>
+            <span>Consultando tasas en vivo de Binance P2P para USDC/VES...</span>
+          </div>
+        )}
+
         {/* Aviso si falta tasa real (nunca sustituye por 0,01) */}
         {!simulation.hasValidRates && (
           <div
@@ -428,7 +601,7 @@ function CalculatorContent() {
                 <div className="text-slate-300 mt-0.5">
                   {isUsdCycle ? (
                     <>
-                      Tu recompra (<span className="font-mono text-error font-semibold">Bs. {buyRate.toFixed(2)}</span>) supera tu límite máximo de equilibrio (<span className="font-mono text-primary font-semibold">Bs. {simulation.breakEvenRate.toFixed(2)}</span>), perdiendo <span className="font-mono text-error font-semibold">{Math.abs(simulation.netProfitUsdt).toFixed(2)} USDT</span>.
+                      Tu recompra (<span className="font-mono text-error font-semibold">Bs. {buyRate.toFixed(2)}</span>) supera tu límite máximo de equilibrio (<span className="font-mono text-primary font-semibold">Bs. {simulation.breakEvenRate.toFixed(2)}</span>), perdiendo <span className="font-mono text-error font-semibold">{Math.abs(simulation.netProfitUsdt).toFixed(2)} {calcAsset}</span>.
                     </>
                   ) : (
                     <>
@@ -471,8 +644,8 @@ function CalculatorContent() {
             </div>
             <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums leading-tight truncate">
               {simulation.hasValidRates
-                ? `Base: ${capitalUsdt} USDT • Com. envío: Bs. ${fmtBs(simulation.bankFeeVes)}`
-                : `Lote base: ${capitalUsdt} USDT`}
+                ? `Base: ${capitalUsdt} ${calcAsset} • Com. envío: Bs. ${fmtBs(simulation.bankFeeVes)}`
+                : `Lote base: ${capitalUsdt} ${calcAsset}`}
             </div>
           </div>
 
@@ -532,14 +705,14 @@ function CalculatorContent() {
               }`}
             >
               {simulation.hasValidRates
-                ? `${simulation.netProfitUsdt >= 0 ? "+" : ""}${simulation.netProfitUsdt.toFixed(2)} USDT`
+                ? `${simulation.netProfitUsdt >= 0 ? "+" : ""}${simulation.netProfitUsdt.toFixed(2)} ${calcAsset}`
                 : "—"}
             </div>
             <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-300 tabular-nums truncate">
               {simulation.hasValidRates
                 ? `${simulation.netProfitVes >= 0 ? "+" : ""}Bs. ${fmtBs(simulation.netProfitVes)}`
                 : isUsdCycle
-                ? "Cierra en USDT reales"
+                ? `Cierra en ${calcAsset} reales`
                 : "Cierra en Bs"}
             </div>
           </div>
@@ -587,7 +760,7 @@ function CalculatorContent() {
                 Parámetros
               </h2>
 
-              {/* Dirección del ciclo: USDT -> Bs -> USDT vs Bs -> USDT -> Bs */}
+              {/* Dirección del ciclo: USDT/USDC -> Bs -> USDT/USDC vs Bs -> USDT/USDC -> Bs */}
               <div
                 role="group"
                 aria-label="Dirección del ciclo comercial"
@@ -603,7 +776,7 @@ function CalculatorContent() {
                       : "text-slate-400 hover:text-white"
                   }`}
                 >
-                  USDT → Bs → USDT
+                  {calcAsset} → Bs → {calcAsset}
                 </button>
                 <button
                   type="button"
@@ -615,7 +788,7 @@ function CalculatorContent() {
                       : "text-slate-400 hover:text-white"
                   }`}
                 >
-                  Bs → USDT → Bs
+                  Bs → {calcAsset} → Bs
                 </button>
               </div>
             </div>
@@ -626,14 +799,14 @@ function CalculatorContent() {
                 htmlFor="calc-capital-usdt"
                 className="block text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1.5"
               >
-                {isUsdCycle ? "Capital Inicial (USDT)" : "Lote a Operar (USDT)"}
+                {isUsdCycle ? `Capital Inicial (${calcAsset})` : `Lote a Operar (${calcAsset})`}
               </label>
               <div className="flex flex-col sm:flex-row sm:items-center gap-2">
                 <BankAmountInput
                   id="calc-capital-usdt"
                   value={capitalUsdt}
                   onChange={setCapitalUsdt}
-                  ariaLabel="Monto Operativo por Ciclo (USDT)"
+                  ariaLabel={`Monto Operativo por Ciclo (${calcAsset})`}
                   className="w-full sm:flex-1 min-w-0 px-3.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-sm font-mono font-bold text-white tabular-nums"
                 />
                 <div className="grid grid-cols-4 sm:flex items-center gap-1.5 shrink-0">
@@ -662,11 +835,28 @@ function CalculatorContent() {
                   <span className="material-symbols-outlined text-[15px] text-primary">
                     workspace_premium
                   </span>
-                  Nivel Comerciante Binance (VES)
+                  Nivel Comerciante Binance ({calcAsset}/VES)
                 </label>
-                <span className="text-[10px] font-mono text-primary font-semibold">
-                  Maker: {formattedMakerFee} • Taker: 0%
-                </span>
+                <div className="flex items-center gap-2">
+                  {calcAsset === "USDC" && (
+                    <button
+                      type="button"
+                      aria-pressed={promoZeroMaker}
+                      onClick={() => setPromoZeroMaker((prev) => !prev)}
+                      title="Activar solo si Binance tiene campaña vigente de 0% comisión Maker para USDC/VES"
+                      className={`px-2 py-0.5 rounded border text-[10px] font-mono transition-colors cursor-pointer ${
+                        promoZeroMaker
+                          ? "bg-sky-500 text-black border-sky-400 font-bold"
+                          : "bg-surface-container-lowest text-sky-300 border-sky-500/40 hover:border-sky-400"
+                      }`}
+                    >
+                      Promo 0% USDC
+                    </button>
+                  )}
+                  <span className="text-[10px] font-mono text-primary font-semibold">
+                    Maker: {formattedMakerFee} • Taker: 0%
+                  </span>
+                </div>
               </div>
 
               <div className="grid grid-cols-5 gap-1.5">
@@ -726,7 +916,11 @@ function CalculatorContent() {
               ) : (
                 <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-400 pt-0.5">
                   <span>{activeTierConfig.requirementHint}</span>
-                  <span>Comisión estándar: 0,25%</span>
+                  <span>
+                    {calcAsset === "USDC" && promoZeroMaker
+                      ? "Promo 0% USDC activa (campaña)"
+                      : "Comisión estándar: 0,25%"}
+                  </span>
                 </div>
               )}
             </div>
@@ -739,7 +933,9 @@ function CalculatorContent() {
                     south_west
                   </span>
                   <span>
-                    {isUsdCycle ? "Recompra USDT (Paso 3 · Envías Bs)" : "Compra USDT (Paso 1 · Envías Bs)"}
+                    {isUsdCycle
+                      ? `Recompra ${calcAsset} (Paso 3 · Envías Bs)`
+                      : `Compra ${calcAsset} (Paso 1 · Envías Bs)`}
                   </span>
                 </span>
                 <div className="flex rounded-md bg-surface-container-lowest p-0.5 border border-[#1e2430] text-[10px] font-mono shrink-0">
@@ -797,13 +993,23 @@ function CalculatorContent() {
                     htmlFor="calc-buy-rate"
                     className="block text-[10px] font-mono text-slate-400 mb-1"
                   >
-                    {isUsdCycle ? "Tasa Recompra (Bs/USDT)" : "Tasa Compra (Bs/USDT)"}
+                    {isUsdCycle
+                      ? calcAsset === "USDC"
+                        ? "Tasa Recompra (Bs/USDC)"
+                        : "Tasa Recompra (Bs/USDT)"
+                      : `Tasa Compra (Bs/${calcAsset})`}
                   </label>
                   <BankAmountInput
                     id="calc-buy-rate"
                     value={buyRate}
                     onChange={setBuyRate}
-                    ariaLabel={isUsdCycle ? "Tasa Recompra (Bs/USDT)" : "Tasa Compra (Bs/USDT)"}
+                    ariaLabel={
+                      isUsdCycle
+                        ? calcAsset === "USDC"
+                          ? "Tasa Recompra (Bs/USDC)"
+                          : "Tasa Recompra (Bs/USDT)"
+                        : `Tasa Compra (Bs/${calcAsset})`
+                    }
                     className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono font-bold text-emerald-400 tabular-nums focus:border-emerald-400 focus:outline-hidden"
                   />
                 </div>
@@ -901,7 +1107,9 @@ function CalculatorContent() {
                     north_east
                   </span>
                   <span>
-                    {isUsdCycle ? "Venta USDT (Paso 1 · Recibes Bs)" : "Venta USDT (Paso 3 · Recibes Bs)"}
+                    {isUsdCycle
+                      ? `Venta ${calcAsset} (Paso 1 · Recibes Bs)`
+                      : `Venta ${calcAsset} (Paso 3 · Recibes Bs)`}
                   </span>
                 </span>
                 <div className="flex rounded-md bg-surface-container-lowest p-0.5 border border-[#1e2430] text-[10px] font-mono shrink-0">
@@ -959,13 +1167,13 @@ function CalculatorContent() {
                     htmlFor="calc-sell-rate"
                     className="block text-[10px] font-mono text-slate-400 mb-1"
                   >
-                    Tasa Venta (Bs/USDT)
+                    Tasa Venta (Bs/{calcAsset})
                   </label>
                   <BankAmountInput
                     id="calc-sell-rate"
                     value={sellRate}
                     onChange={setSellRate}
-                    ariaLabel="Tasa Venta (Bs/USDT)"
+                    ariaLabel={`Tasa Venta (Bs/${calcAsset})`}
                     className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono font-bold text-rose-400 tabular-nums focus:border-rose-400 focus:outline-hidden"
                   />
                 </div>
@@ -989,7 +1197,7 @@ function CalculatorContent() {
                   <span className="material-symbols-outlined text-[18px] text-secondary">
                     schema
                   </span>
-                  Resumen del ciclo ({isUsdCycle ? "USDT → Bs → USDT" : "Bs → USDT → Bs"})
+                  Resumen del ciclo ({isUsdCycle ? `${calcAsset} → Bs → ${calcAsset}` : `Bs → ${calcAsset} → Bs`})
                 </h2>
                 <span
                   className={`px-2.5 py-0.5 rounded border text-[10px] font-mono font-bold ${statusBadge.cls}`}
@@ -1001,7 +1209,7 @@ function CalculatorContent() {
               <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
                 {isUsdCycle ? (
                   <>
-                    {/* Paso 1: Venta USDT -> Bs */}
+                    {/* Paso 1: Venta USDT/USDC -> Bs */}
                     <div className="p-3.5 rounded-xl bg-surface-container border border-rose-500/40">
                       <div className="text-[10px] font-mono uppercase text-rose-400 font-bold inline-flex items-center gap-1">
                         <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
@@ -1011,7 +1219,7 @@ function CalculatorContent() {
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={sellBank} size={18} />
-                        <span className="truncate">USDT → {sellBank}</span>
+                        <span className="truncate">{calcAsset} → {sellBank}</span>
                       </div>
                       <div className="mt-2 pt-2 border-t border-[#1e2430] space-y-1 text-[11px] font-mono tabular-nums">
                         <div className="flex justify-between text-slate-400">
@@ -1027,7 +1235,7 @@ function CalculatorContent() {
                         <div className="flex justify-between text-slate-400">
                           <span>Com. Binance:</span>
                           <span>
-                            {simulation.hasValidRates ? `-${simulation.sellFeeUsdt.toFixed(3)} U` : "—"}
+                            {simulation.hasValidRates ? `-${simulation.sellFeeUsdt.toFixed(3)} ${unitShort}` : "—"}
                           </span>
                         </div>
                       </div>
@@ -1057,7 +1265,7 @@ function CalculatorContent() {
                       </div>
                     </div>
 
-                    {/* Paso 3: Recompra USDT */}
+                    {/* Paso 3: Recompra USDT/USDC */}
                     <div className="p-3.5 rounded-xl bg-surface-container border border-emerald-500/40">
                       <div className="text-[10px] font-mono uppercase text-emerald-400 font-bold inline-flex items-center gap-1">
                         <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
@@ -1067,7 +1275,7 @@ function CalculatorContent() {
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={buyBank} size={18} />
-                        <span className="truncate">{buyBank} → USDT</span>
+                        <span className="truncate">{buyBank} → {calcAsset}</span>
                       </div>
                       <div className="mt-2 pt-2 border-t border-[#1e2430] space-y-1 text-[11px] font-mono tabular-nums">
                         <div className="flex justify-between text-slate-400">
@@ -1077,9 +1285,9 @@ function CalculatorContent() {
                           </span>
                         </div>
                         <div className="flex justify-between text-slate-400">
-                          <span>USDT finales:</span>
+                          <span>{calcAsset} finales:</span>
                           <span className="text-white">
-                            {simulation.hasValidRates ? `${simulation.finalUsdtOut.toFixed(2)} U` : "—"}
+                            {simulation.hasValidRates ? `${simulation.finalUsdtOut.toFixed(2)} ${unitShort}` : "—"}
                           </span>
                         </div>
                         <div className="flex justify-between text-slate-400">
@@ -1094,7 +1302,7 @@ function CalculatorContent() {
                             }`}
                           >
                             {simulation.hasValidRates
-                              ? `${simulation.netProfitUsdt >= 0 ? "+" : ""}${simulation.netProfitUsdt.toFixed(2)} U`
+                              ? `${simulation.netProfitUsdt >= 0 ? "+" : ""}${simulation.netProfitUsdt.toFixed(2)} ${unitShort}`
                               : "—"}
                           </span>
                         </div>
@@ -1113,7 +1321,7 @@ function CalculatorContent() {
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={buyBank} size={18} />
-                        <span className="truncate">{buyBank} → USDT</span>
+                        <span className="truncate">{buyBank} → {calcAsset}</span>
                       </div>
                       <div className="mt-2 pt-2 border-t border-[#1e2430] space-y-1 text-[11px] font-mono tabular-nums">
                         <div className="flex justify-between text-slate-400">
@@ -1131,7 +1339,7 @@ function CalculatorContent() {
                         <div className="flex justify-between text-slate-400">
                           <span>Com. Binance:</span>
                           <span>
-                            {simulation.hasValidRates ? `-${simulation.buyFeeUsdt.toFixed(3)} U` : "—"}
+                            {simulation.hasValidRates ? `-${simulation.buyFeeUsdt.toFixed(3)} ${unitShort}` : "—"}
                           </span>
                         </div>
                       </div>
@@ -1147,9 +1355,9 @@ function CalculatorContent() {
                       </div>
                       <div className="mt-2 pt-2 border-t border-[#1e2430] space-y-1 text-[11px] font-mono tabular-nums">
                         <div className="flex justify-between text-slate-400">
-                          <span>USDT netos:</span>
+                          <span>{calcAsset} netos:</span>
                           <span className="text-primary font-bold">
-                            {simulation.hasValidRates ? `${simulation.usdtAfterBuyFee.toFixed(3)} U` : "—"}
+                            {simulation.hasValidRates ? `${simulation.usdtAfterBuyFee.toFixed(3)} ${unitShort}` : "—"}
                           </span>
                         </div>
                         <div className="flex justify-between text-slate-400">
@@ -1171,7 +1379,7 @@ function CalculatorContent() {
                       </div>
                       <div className="text-xs font-semibold text-white mt-1 flex items-center gap-1.5">
                         <BankLogo bankName={sellBank} size={18} />
-                        <span className="truncate">USDT → {sellBank}</span>
+                        <span className="truncate">{calcAsset} → {sellBank}</span>
                       </div>
                       <div className="mt-2 pt-2 border-t border-[#1e2430] space-y-1 text-[11px] font-mono tabular-nums">
                         <div className="flex justify-between text-slate-400">
@@ -1196,7 +1404,7 @@ function CalculatorContent() {
                             }`}
                           >
                             {simulation.hasValidRates
-                              ? `${simulation.netProfitUsdt >= 0 ? "+" : ""}${simulation.netProfitUsdt.toFixed(2)} U`
+                              ? `${simulation.netProfitUsdt >= 0 ? "+" : ""}${simulation.netProfitUsdt.toFixed(2)} ${unitShort}`
                               : "—"}
                           </span>
                         </div>
@@ -1217,7 +1425,7 @@ function CalculatorContent() {
                     Comisión Binance:{" "}
                     <strong className="text-primary">
                       {simulation.hasValidRates
-                        ? `${simulation.totalBinanceFeeUsdt.toFixed(3)} USDT`
+                        ? `${simulation.totalBinanceFeeUsdt.toFixed(3)} ${calcAsset}`
                         : "—"}
                     </strong>{" "}
                     {simulation.hasValidRates && (
@@ -1229,7 +1437,7 @@ function CalculatorContent() {
                 </div>
                 {simulation.hasValidRates && simulation.vipSavingsUsdt > 0.0005 && (
                   <span className="text-tertiary font-semibold">
-                    Ahorro VIP: +{simulation.vipSavingsUsdt.toFixed(3)} USDT/ciclo
+                    Ahorro VIP: +{simulation.vipSavingsUsdt.toFixed(3)} {calcAsset}/ciclo
                   </span>
                 )}
               </div>
@@ -1303,7 +1511,9 @@ function CalculatorContent() {
                 <span className="material-symbols-outlined text-[18px] text-primary">
                   military_tech
                 </span>
-                Niveles VIP Binance (0,25% base)
+                {calcAsset === "USDC" && promoZeroMaker
+                  ? "Niveles VIP Binance (Promo 0% USDC)"
+                  : "Niveles VIP Binance (0,25% base)"}
               </h2>
 
               <div className="overflow-x-auto">
@@ -1367,7 +1577,7 @@ function CalculatorContent() {
                             }`}
                           >
                             {result.hasValidRates
-                              ? `${result.netProfitUsdt >= 0 ? "+" : ""}${result.netProfitUsdt.toFixed(2)} U`
+                              ? `${result.netProfitUsdt >= 0 ? "+" : ""}${result.netProfitUsdt.toFixed(2)} ${unitShort}`
                               : "—"}
                           </td>
                           <td
@@ -1380,7 +1590,7 @@ function CalculatorContent() {
                             }`}
                           >
                             {result.hasValidRates
-                              ? `${result.monthlyProfitUsdt >= 0 ? "+" : ""}${result.monthlyProfitUsdt.toFixed(2)} U`
+                              ? `${result.monthlyProfitUsdt >= 0 ? "+" : ""}${result.monthlyProfitUsdt.toFixed(2)} ${unitShort}`
                               : "—"}
                           </td>
                         </tr>
@@ -1399,7 +1609,7 @@ function CalculatorContent() {
                     Proyección lineal
                   </h2>
                   <p className="text-[11px] text-slate-400">
-                    Rotando {capitalUsdt} USDT a spread constante.
+                    Rotando {capitalUsdt} {calcAsset} a spread constante.
                   </p>
                 </div>
 
@@ -1466,7 +1676,7 @@ function CalculatorContent() {
                     }`}
                   >
                     {simulation.hasValidRates
-                      ? `${simulation.dailyProfitUsdt >= 0 ? "+" : ""}${simulation.dailyProfitUsdt.toFixed(2)} U`
+                      ? `${simulation.dailyProfitUsdt >= 0 ? "+" : ""}${simulation.dailyProfitUsdt.toFixed(2)} ${unitShort}`
                       : "—"}
                   </div>
                 </div>
@@ -1485,7 +1695,7 @@ function CalculatorContent() {
                     }`}
                   >
                     {simulation.hasValidRates
-                      ? `${simulation.weeklyProfitUsdt >= 0 ? "+" : ""}${simulation.weeklyProfitUsdt.toFixed(2)} U`
+                      ? `${simulation.weeklyProfitUsdt >= 0 ? "+" : ""}${simulation.weeklyProfitUsdt.toFixed(2)} ${unitShort}`
                       : "—"}
                   </div>
                 </div>
@@ -1504,7 +1714,7 @@ function CalculatorContent() {
                     }`}
                   >
                     {simulation.hasValidRates
-                      ? `${simulation.monthlyProfitUsdt >= 0 ? "+" : ""}${simulation.monthlyProfitUsdt.toFixed(2)} U`
+                      ? `${simulation.monthlyProfitUsdt >= 0 ? "+" : ""}${simulation.monthlyProfitUsdt.toFixed(2)} ${unitShort}`
                       : "—"}
                   </div>
                 </div>
