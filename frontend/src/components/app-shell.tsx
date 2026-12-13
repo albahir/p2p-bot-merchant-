@@ -172,7 +172,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
 
   return (
     <div
-      className={`min-h-dvh bg-background text-on-surface flex flex-col lg:flex-row ${
+      className={`min-h-screen min-h-dvh bg-background text-on-surface flex flex-col lg:flex-row ${
         isPaused ? "border-t-4 border-error" : ""
       }`}
     >
@@ -424,7 +424,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
           <div
             role="alert"
             aria-live="assertive"
-            className="sticky top-0 z-40 w-full bg-error/20 border-b border-error/50 backdrop-blur-md px-4 lg:px-6 py-2 flex items-center justify-between gap-3 text-xs text-error"
+            className="sticky top-0 z-40 w-full bg-[#3a161b] border-b border-error px-4 lg:px-6 py-2 flex items-center justify-between gap-3 text-xs text-rose-200"
           >
             <div className="flex items-center gap-2 font-mono font-bold">
               <span className="material-symbols-outlined text-[18px] animate-pulse">
@@ -451,7 +451,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
         <header
           className={`sticky ${
             isPaused ? "top-9" : "top-0"
-          } z-30 h-16 bg-surface/95 backdrop-blur-md border-b border-[#1e2430] px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2 sm:gap-3`}
+          } z-30 h-16 bg-surface border-b border-[#2b3648] px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2 sm:gap-3 landscape-compact-header`}
         >
           <div className="flex-1 flex items-center gap-2 sm:gap-3 min-w-0">
             <button
@@ -612,7 +612,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
         )}
 
         {/* Área de Contenido Denso */}
-        <main className="flex-1 min-w-0 px-4 lg:px-6 py-4 pb-24 lg:pb-8">{children}</main>
+        <main className="flex-1 min-w-0 px-4 lg:px-6 py-4 pb-24 lg:pb-8 landscape-compact-main">{children}</main>
 
         <footer className="hidden lg:flex items-center justify-between px-6 py-3 border-t border-[#1e2430]/70 text-[11px] text-slate-500">
           <span>Comerciante P2P</span>
@@ -629,7 +629,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
         {/* Barra Táctica Móvil Simplificada (Calculadora + Confirmación de Fondos + Matriz + Menú) */}
         <nav
           aria-label="Navegación rápida móvil"
-          className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-surface/95 backdrop-blur-md border-t border-[#1e2430] grid grid-cols-4 px-2"
+          className="lg:hidden fixed bottom-0 inset-x-0 z-30 h-16 bg-surface border-t border-[#2b3648] grid grid-cols-4 px-2 landscape-hide-nav"
         >
           <Link
             href="/calculator"

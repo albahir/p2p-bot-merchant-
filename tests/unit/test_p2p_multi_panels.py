@@ -328,7 +328,9 @@ def test_batch_multi_panels_supports_7_plus_panels_and_deduplicates_calls() -> N
 
     assert len(results) == 8
     assert [r["panel_id"] for r in results] == ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8"]
-    # Con p8 usando max_time_min=15, p1 (rows=10) y p8 (rows=20 por filtro) pueden optimizarse o deduplicarse:
+    # p1..p7 son 7 libros distintos y p8 comparte exactamente la misma llamada upstream que p1 (7 en lugar de 8)
+    assert len(client.calls) == 7
+    assert all(call["rows"] == 20 for call in client.calls)
     assert len(results[0]["ads"]) == 4
     assert len(results[7]["ads"]) == 2
 
@@ -584,16 +586,43 @@ def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
             userGrade=3,
         ),
     )
+    item_unverified_with_grade = BinanceSearchOrderItem(
+        adv=BinanceAdDetail(
+            advNo="U-1",
+            tradeType=TradeTypeEnum.BUY,
+            asset="USDT",
+            fiatUnit="VES",
+            price="1086.002",
+            surplusAmount="495.50",
+            minSingleTransAmount="300.00",
+            maxSingleTransAmount="4000000.00",
+            payTimeLimit=15,
+            tradeMethods=[BinanceTradeMethod(payType="PagoMovil", tradeMethodName="Pago Movil")],
+        ),
+        advertiser=BinanceAdvertiserInfo(
+            nickName="lysarcia2106",
+            monthOrderCount=82,
+            monthFinishRate=0.943,
+            userType="user",
+            userIdentity=None,
+            userGrade=2,
+        ),
+    )
 
     sm = SpreadMonitor()
     ser_bronze = sm._serialize_orderbook_ad(item_bronze, "BUY", "USDT", "VES")
     ser_gold = sm._serialize_orderbook_ad(item_gold, "BUY", "USDT", "VES")
+    ser_unverified = sm._serialize_orderbook_ad(item_unverified_with_grade, "BUY", "USDT", "VES")
+    assert ser_bronze["is_merchant"] is True
     assert ser_bronze["user_grade"] == 1
     assert ser_bronze["merchant_tier"] == "BRONZE"
     assert ser_bronze["price"] == 1095.405
+    assert ser_gold["is_merchant"] is True
     assert ser_gold["user_grade"] == 3
     assert ser_gold["merchant_tier"] == "GOLD"
     assert ser_gold["price"] == 1095.005
+    assert ser_unverified["is_merchant"] is False
+    assert ser_unverified["merchant_tier"] == "NONE"
 
     # Tolerancia 0.005 en filtro anti-señuelo: 0.45% (<0.005) NO se filtra; 0.60% (>0.005) SÍ se filtra
     ads_within_tol = [
@@ -609,3 +638,80 @@ def test_panel_ads_expose_merchant_tiers_and_preserve_005_tolerance() -> None:
         {"price": 100.70, "finish_rate_pct": 99.0, "is_promoted": False},
     ]
     assert SpreadMonitor.select_organic_orderbook_ads(ads_over_tol, is_sell_tab=False)[0]["price"] == 100.60
+
+
+def test_swr_stale_cache_serves_last_valid_ads_when_breaker_trips_or_429(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ante 429 o Circuit Breaker abierto tras una lectura válida previa, debe servir stale_cache sin vaciar paneles."""
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import BinanceP2PClient, BinanceWeightExceededError
+
+    sm_mod.reset_panel_runtime_state()
+    stub = StubMultiPanelBinanceClient()
+    fake_now = [1000.0]
+    should_fail = False
+    call_count = 0
+
+    def mocked_search(self, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if should_fail:
+            raise BinanceWeightExceededError("429 Too Many Requests")
+        return stub.search_p2p_ads(**kwargs)
+
+    monkeypatch.setattr(sm_mod.time, "monotonic", lambda: fake_now[0])
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", mocked_search)
+
+    panel_cfg = [
+        {"panel_id": "p1", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Banesco", "amount_ves": 100000.0}
+    ]
+    panel_filtered_local = [
+        {
+            "panel_id": "p1",
+            "asset": "USDT",
+            "fiat": "VES",
+            "trade_type": "SELL",
+            "bank": "Banesco",
+            "amount_ves": 100000.0,
+            "hide_promoted": True,
+            "max_time_min": 15,
+        }
+    ]
+
+    # 1) Primera carga exitosa alimenta caché fresca y caché stale SWR
+    first = SpreadMonitor().fetch_multi_panels(panel_cfg)
+    assert first[0]["source"] == "binance_bapi"
+    assert len(first[0]["ads"]) == 4
+    assert first[0]["best_price"] > 0
+    assert call_count == 1
+
+    # 2) Toggle local (hide_promoted + max_time_min) dentro del TTL fresco NO debe golpear a Binance
+    local_hit = SpreadMonitor().fetch_multi_panels(panel_filtered_local)
+    assert local_hit[0]["source"] == "binance_bapi"
+    assert len(local_hit[0]["ads"]) == 2
+    assert call_count == 1
+
+    # 3) Expira caché fresca (>2s), Binance responde 429 -> devuelve stale_cache con anuncios intactos
+    fake_now[0] += 3.0
+    should_fail = True
+    third = SpreadMonitor().fetch_multi_panels(panel_cfg)
+    assert third[0]["source"] == "stale_cache"
+    assert len(third[0]["ads"]) == 4
+    assert third[0]["best_price"] > 0
+    assert call_count == 2
+
+    # 4) Con breaker abierto e inmediato (t+4s), sigue sirviendo stale_cache sin tocar Binance
+    fake_now[0] += 1.0
+    fourth = SpreadMonitor().fetch_multi_panels(panel_cfg)
+    assert fourth[0]["source"] == "stale_cache"
+    assert len(fourth[0]["ads"]) == 4
+    assert call_count == 2
+
+    # 5) Si supera PANEL_STALE_TTL_SECONDS y el breaker sigue abierto, degrada a error_fallback
+    fake_now[0] += sm_mod.PANEL_STALE_TTL_SECONDS + 1.0
+    sm_mod._BAPI_CIRCUIT_BREAKER_UNTIL = fake_now[0] + 5.0
+    expired = SpreadMonitor().fetch_multi_panels(panel_cfg)
+    assert expired[0]["source"] == "error_fallback"
+    assert expired[0]["ads"] == []
+    sm_mod.reset_panel_runtime_state()

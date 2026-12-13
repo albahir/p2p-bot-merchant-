@@ -189,9 +189,14 @@ test("/ Matriz simplifies labels, fixes 3-routes mobile grid, integrates 4 KPIs,
   assert.ok(
     !watchBoardSrc.includes("p2p-refresh-rate") &&
       !watchBoardSrc.includes("P2P_REFRESH_RATE_OPTIONS") &&
-      watchBoardSrc.includes("Pausar (2s)") &&
-      watchBoardSrc.includes("Reanudar (2s)"),
-    "P2PWatchBoard must replace adjustable refresh dropdown with fixed 2s live/pause toggle"
+      !watchBoardSrc.includes("Pausar (2s)") &&
+      !watchBoardSrc.includes("Reanudar (2s)") &&
+      !watchBoardSrc.includes("En vivo · 2s") &&
+      !watchBoardSrc.includes("2 segundos") &&
+      watchBoardSrc.includes('"Pausar"') &&
+      watchBoardSrc.includes('"Reanudar"') &&
+      watchBoardSrc.includes('"En vivo"'),
+    "P2PWatchBoard must avoid exposing 2s/2 segundos strings while keeping En vivo and Pausar/Reanudar toggle"
   );
   assert.ok(
     !watchBoardSrc.includes("handleResetDefaultSeven") &&
@@ -757,4 +762,44 @@ test("P2PWatchBoard avoids mount-time double fetch abort and gracefully handles 
   assert.ok(boardSrc.includes("isHydrated"), "P2PWatchBoard must wait for localStorage hydration before first poll");
   assert.ok(boardSrc.includes("isAbortLikeError("), "P2PWatchBoard must normalize AbortError detection beyond DOMException");
   assert.ok(boardSrc.includes("error_fallback"), "P2PWatchBoard must surface non-fatal partial Binance fallback count cleanly");
+});
+
+test("P2PWatchBoard gates merchant tier badges strictly on is_merchant and keeps filtered bank primary with +N más", () => {
+  const boardSrc = readSource("src/components/p2p-watch-board.tsx");
+  assert.ok(
+    boardSrc.includes("ad.is_merchant &&") && boardSrc.includes("<BinanceTierBadge"),
+    "P2PWatchBoard must gate BinanceTierBadge on ad.is_merchant"
+  );
+  assert.ok(
+    boardSrc.includes("orderPanelBanks(") && boardSrc.includes("expandedBankCards"),
+    "P2PWatchBoard must order filtered bank first and toggle extra banks via +N más"
+  );
+  assert.ok(
+    boardSrc.includes("}, [isHydrated, refreshRateMs]);") && boardSrc.includes("stale_cache"),
+    "P2PWatchBoard must keep WS connection open across panel filter edits and support stale_cache SWR fallback"
+  );
+  assert.ok(
+    boardSrc.includes("bg-amber-500 border-amber-400 text-slate-950") &&
+      boardSrc.includes("bg-sky-600 border-sky-500 text-white") &&
+      boardSrc.includes("bg-emerald-600 border border-emerald-500") &&
+      boardSrc.includes("scrollPanelsBy(") &&
+      boardSrc.includes("gap-3.5"),
+    "P2PWatchBoard must use solid pill colors, clear panel spacing, and horizontal remote/TV scroll buttons"
+  );
+
+  const layoutSrc = readSource("src/app/layout.tsx");
+  const appShellSrc = readSource("src/components/app-shell.tsx");
+  const cssSrc = readSource("src/app/globals.css");
+  assert.ok(
+    layoutSrc.includes("viewportFit") && layoutSrc.includes('"cover"'),
+    "RootLayout must export viewport with viewportFit cover for landscape phones"
+  );
+  assert.ok(
+    appShellSrc.includes("min-h-screen min-h-dvh") &&
+      appShellSrc.includes("landscape-hide-nav") &&
+      cssSrc.includes("overflow-x: hidden;\n  overflow-x: clip;") &&
+      cssSrc.includes("max-height: 520px") &&
+      cssSrc.includes("orientation: landscape"),
+    "AppShell and globals.css must include 100vh/overflow-x fallbacks for Smart TV browsers and compact mobile landscape handling"
+  );
 });

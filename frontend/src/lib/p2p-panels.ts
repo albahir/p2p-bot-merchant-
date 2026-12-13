@@ -492,12 +492,69 @@ export function computeAutoPanelGridStyle(
   const safeCount = Math.max(1, Math.min(MAX_P2P_PANELS, Math.trunc(panelCount || 1)));
   const columnsPerRow =
     layoutRows === 2 && safeCount > 1 ? Math.ceil(safeCount / 2) : safeCount;
-  // En modo normal o en 2 filas, escala el ancho mínimo automáticamente según columnas por fila
+  // En modo normal o en 2 filas, escala el ancho mínimo para encajar 4 columnas en TV/laptops 1280px
   const minColumnPx =
-    columnsPerRow <= 2 ? 320 : columnsPerRow <= 4 ? 276 : columnsPerRow <= 7 ? 240 : 234;
+    columnsPerRow <= 2 ? 300 : columnsPerRow <= 4 ? 228 : columnsPerRow <= 7 ? 234 : 228;
   return {
     gridTemplateColumns: `repeat(${columnsPerRow}, minmax(${minColumnPx}px, 1fr))`,
     minColumnPx,
     columnsPerRow,
   };
+}
+
+export interface OrderedPanelBanks {
+  primaryBank: string | null;
+  extraBanks: string[];
+}
+
+function normalizeBankCompareKey(bank: string): string {
+  const low = (bank || "").trim().toLowerCase();
+  if (
+    low === "bank transfer" ||
+    low === "transferencia bancaria" ||
+    low === "banktransfer"
+  ) {
+    return "transferencia bancaria";
+  }
+  return low;
+}
+
+/**
+ * Ordena los métodos de pago de un anuncio poniendo primero el banco filtrado
+ * en el panel (o el primero canónico si el filtro es "Todos") para alinear
+ * visualmente todas las tarjetas a 1 línea y agrupar el resto bajo "+N más".
+ */
+export function orderPanelBanks(
+  canonicalBanks: readonly string[],
+  filterBank: string
+): OrderedPanelBanks {
+  const cleanBanks = canonicalBanks.filter((b) => Boolean(b && b.trim()));
+  if (cleanBanks.length === 0) {
+    return { primaryBank: null, extraBanks: [] };
+  }
+
+  const cleanFilter = (filterBank || "").trim();
+  if (!cleanFilter || cleanFilter.toLowerCase() === "todos") {
+    return {
+      primaryBank: cleanBanks[0],
+      extraBanks: cleanBanks.slice(1),
+    };
+  }
+
+  const targetKey = normalizeBankCompareKey(cleanFilter);
+  const matchIdx = cleanBanks.findIndex((b) => {
+    const key = normalizeBankCompareKey(b);
+    return key === targetKey || key.includes(targetKey) || targetKey.includes(key);
+  });
+
+  if (matchIdx <= 0) {
+    return {
+      primaryBank: cleanBanks[0],
+      extraBanks: cleanBanks.slice(1),
+    };
+  }
+
+  const primaryBank = cleanBanks[matchIdx];
+  const extraBanks = cleanBanks.filter((_, idx) => idx !== matchIdx);
+  return { primaryBank, extraBanks };
 }

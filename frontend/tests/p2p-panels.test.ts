@@ -14,6 +14,7 @@ import {
   createDefaultP2PPanels,
   duplicateP2PPanel,
   formatP2PRate,
+  orderPanelBanks,
   removeP2PPanel,
   resolvePanelActionDescriptor,
   sanitizeStoredLayoutRows,
@@ -226,6 +227,7 @@ test("computeAutoPanelGridStyle splits into 2 rows only when layoutRows === 2", 
 
   const twoRows8 = computeAutoPanelGridStyle(8, 2);
   assert.match(twoRows8.gridTemplateColumns, /^repeat\(4, minmax\(\d+px, 1fr\)\)$/);
+  assert.ok(twoRows8.minColumnPx <= 232, "4 columns in 2-row mode must fit 1280px screens comfortably");
 
   const twoRows7 = computeAutoPanelGridStyle(7, 2);
   assert.match(twoRows7.gridTemplateColumns, /^repeat\(4, minmax\(\d+px, 1fr\)\)$/);
@@ -233,4 +235,24 @@ test("computeAutoPanelGridStyle splits into 2 rows only when layoutRows === 2", 
   assert.equal(sanitizeStoredLayoutRows("2"), 2);
   assert.equal(sanitizeStoredLayoutRows("1"), 1);
   assert.equal(sanitizeStoredLayoutRows("invalid"), 1);
+});
+
+test("orderPanelBanks puts filtered panel bank first and isolates extra banks cleanly", () => {
+  const ordered = orderPanelBanks(
+    ["Mercantil", "Pago Móvil", "Banco de Venezuela", "Bank Transfer"],
+    "Pago Móvil"
+  );
+  assert.equal(ordered.primaryBank, "Pago Móvil");
+  assert.deepEqual(ordered.extraBanks, ["Mercantil", "Banco de Venezuela", "Bank Transfer"]);
+
+  const orderedAll = orderPanelBanks(["Banesco", "Mercantil"], "Todos");
+  assert.equal(orderedAll.primaryBank, "Banesco");
+  assert.deepEqual(orderedAll.extraBanks, ["Mercantil"]);
+
+  const orderedTransfer = orderPanelBanks(
+    ["Mercantil", "Bank Transfer"],
+    "Transferencia Bancaria"
+  );
+  assert.equal(orderedTransfer.primaryBank, "Bank Transfer");
+  assert.deepEqual(orderedTransfer.extraBanks, ["Mercantil"]);
 });
