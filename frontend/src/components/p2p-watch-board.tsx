@@ -774,6 +774,10 @@ export function P2PWatchBoard({
     [followedNicks]
   );
   const cleanMerchantNick = ownNicks.length > 0 ? ownNicks[0].toLowerCase() : "";
+  const sessionUser = getCurrentUser();
+  const canUsePositioningAlerts = Boolean(
+    sessionUser?.role === "ADMIN" || sessionUser?.can_use_positioning_alerts
+  );
 
   useEffect(() => {
     if (!hydratedRef.current || typeof window === "undefined") return;
@@ -785,7 +789,7 @@ export function P2PWatchBoard({
   }, [soundEnabled]);
 
   useEffect(() => {
-    if (!isHydrated || ownNickSet.size === 0) return;
+    if (!isHydrated || !canUsePositioningAlerts || ownNickSet.size === 0) return;
     const decision = evaluateCriticalAlertSound({
       primaryAlert: hudState.primaryAlert,
       soundEnabled,
@@ -799,7 +803,7 @@ export function P2PWatchBoard({
       lastSoundSigRef.current = decision.signature;
       playCriticalAlertTone(decision.severity);
     }
-  }, [isHydrated, ownNickSet.size, hudState.primaryAlert, soundEnabled, refreshRateMs]);
+  }, [isHydrated, canUsePositioningAlerts, ownNickSet.size, hudState.primaryAlert, soundEnabled, refreshRateMs]);
   const hasExplicitWatchFilter = useMemo(
     () => panels.some((p) => Boolean(p.alertsEnabled)),
     [panels]
@@ -1051,30 +1055,32 @@ export function P2PWatchBoard({
 
     const copyCloseEl = (
       <div className="flex items-center gap-0.5 shrink-0">
-        <button
-          type="button"
-          aria-pressed={isPanelWatched}
-          onClick={() => setPanels((prev) => togglePanelAlerts(prev, panel.id))}
-          aria-label={`Alertas HUD para ${panelDesc}`}
-          title={
-            isPanelWatched
-              ? "Alertas activas solo en este/estos panel(es) fijados (clic para soltar)"
-              : isPanelMutedByWatch
-              ? "Silenciado (tienes otros paneles fijados). Clic para incluir este panel"
-              : "Fijar alertas HUD en este panel (silencia los demás automáticamente)"
-          }
-          className={`p-0.5 rounded bg-[#111722] border transition-colors cursor-pointer ${
-            isPanelWatched
-              ? "!bg-amber-500 border-amber-400 text-slate-950 font-bold"
-              : isPanelMutedByWatch
-              ? "border-[#263042] text-slate-500 opacity-65 hover:opacity-100 hover:text-white"
-              : "border-[#2c3648] text-slate-300 hover:text-amber-300 hover:bg-[#1e2738]"
-          }`}
-        >
-          <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
-            {isPanelMutedByWatch ? "notifications_off" : "notifications_active"}
-          </span>
-        </button>
+        {canUsePositioningAlerts && (
+          <button
+            type="button"
+            aria-pressed={isPanelWatched}
+            onClick={() => setPanels((prev) => togglePanelAlerts(prev, panel.id))}
+            aria-label={`Alertas HUD para ${panelDesc}`}
+            title={
+              isPanelWatched
+                ? "Alertas activas solo en este/estos panel(es) fijados (clic para soltar)"
+                : isPanelMutedByWatch
+                ? "Silenciado (tienes otros paneles fijados). Clic para incluir este panel"
+                : "Fijar alertas HUD en este panel (silencia los demás automáticamente)"
+            }
+            className={`p-0.5 rounded bg-[#111722] border transition-colors cursor-pointer ${
+              isPanelWatched
+                ? "!bg-amber-500 border-amber-400 text-slate-950 font-bold"
+                : isPanelMutedByWatch
+                ? "border-[#263042] text-slate-500 opacity-65 hover:opacity-100 hover:text-white"
+                : "border-[#2c3648] text-slate-300 hover:text-amber-300 hover:bg-[#1e2738]"
+            }`}
+          >
+            <span className="material-symbols-outlined text-[12px]" aria-hidden="true">
+              {isPanelMutedByWatch ? "notifications_off" : "notifications_active"}
+            </span>
+          </button>
+        )}
         <button
           type="button"
           onClick={() => setPanels((prev) => duplicateP2PPanel(prev, panel.id))}
@@ -2006,6 +2012,7 @@ export function P2PWatchBoard({
 
         {/* Controles compactos con iconos + tooltips accesibles */}
         <div className="flex items-center gap-1 flex-wrap">
+          {canUsePositioningAlerts && (
           <div className="inline-flex items-center rounded-lg bg-[#151c27] border border-[#313e54] p-0.5 gap-1">
             <label htmlFor="p2p-merchant-nick-input" className="sr-only">
               Tu usuario comerciante Binance P2P
@@ -2120,6 +2127,7 @@ export function P2PWatchBoard({
               </button>
             )}
           </div>
+          )}
 
           <div
             role="group"
@@ -2719,7 +2727,7 @@ export function P2PWatchBoard({
       </div>
 
       {/* Ventana emergente flotante no bloqueante (HUD) priorizada para USDT y USDC sin saturar */}
-      {ownNickSet.size > 0 && hudOpen && (
+      {canUsePositioningAlerts && ownNickSet.size > 0 && hudOpen && (
         <aside
           aria-label="Recomendaciones de posicionamiento P2P"
           className="fixed bottom-16 md:bottom-4 right-2 md:right-4 z-[110] w-[calc(100vw-1rem)] sm:w-[360px]"

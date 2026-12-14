@@ -23,6 +23,7 @@ import {
   sendProfileEmailOtp,
   sendTelegramTestAlert,
   updateRecoveryProfile,
+  updateUserPositioningAlerts,
   updateUserRole,
   updateUserSheet,
   updateUserStatus,
@@ -704,6 +705,26 @@ export default function SettingsSecurityPage() {
       setFeedback({
         type: "error",
         text: err.message || "No se pudo cambiar el estado del operador.",
+      });
+    }
+  }
+
+  async function handleTogglePositioningAlerts(targetUser: User) {
+    setFeedback(null);
+    const nextVal = !Boolean(targetUser.can_use_positioning_alerts);
+    try {
+      await updateUserPositioningAlerts(targetUser.id, nextVal);
+      setFeedback({
+        type: "success",
+        text: `Alertas personalizadas P2P para ${targetUser.username}: ${
+          nextVal ? "Habilitadas" : "Restringidas"
+        }.`,
+      });
+      await loadAllSettings();
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo cambiar el permiso de alertas P2P.",
       });
     }
   }
@@ -1831,6 +1852,19 @@ export default function SettingsSecurityPage() {
                       </div>
 
                       <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                        {op.role !== "ADMIN" && (
+                          <button
+                            type="button"
+                            onClick={() => handleTogglePositioningAlerts(op)}
+                            className={`px-2.5 py-1 rounded border text-[10px] font-mono font-bold ${
+                              op.can_use_positioning_alerts
+                                ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-300"
+                                : "bg-surface-container-highest border-[#2c3648] text-slate-400"
+                            }`}
+                          >
+                            {op.can_use_positioning_alerts ? "🔔 Alertas: Sí" : "🔕 Alertas: No"}
+                          </button>
+                        )}
                         {op.role === "INVITADO" && (
                           <button
                             type="button"
@@ -2020,6 +2054,20 @@ export default function SettingsSecurityPage() {
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                              {op.role !== "ADMIN" && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleTogglePositioningAlerts(op)}
+                                  title="Habilitar o restringir HUD, campana y sonido de alertas P2P"
+                                  className={`px-2.5 py-1 rounded border text-[10px] font-mono font-bold whitespace-nowrap cursor-pointer ${
+                                    op.can_use_positioning_alerts
+                                      ? "bg-cyan-500/15 border-cyan-400/40 text-cyan-300 hover:bg-cyan-500/25"
+                                      : "bg-surface-container-highest border-[#2c3648] text-slate-400 hover:text-white"
+                                  }`}
+                                >
+                                  {op.can_use_positioning_alerts ? "🔔 Alertas: Sí" : "🔕 Alertas: No"}
+                                </button>
+                              )}
                               {op.role === "INVITADO" && (
                                 <button
                                   type="button"

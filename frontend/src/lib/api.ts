@@ -39,6 +39,7 @@ export interface User {
   binance_api_configured?: boolean;
   binance_key_type?: "HMAC" | "Ed25519" | string | null;
   binance_nickname?: string | null;
+  can_use_positioning_alerts?: boolean;
   google_sheet_configured?: boolean;
   preferred_banks?: string[];
   bank_initial_balances?: Record<string, number>;
@@ -1149,6 +1150,16 @@ export async function updateUserSheet(userId: number, googleSheetId: string | nu
   return apiRequest<User>(`/api/users/${userId}/sheet`, {
     method: "PATCH",
     body: JSON.stringify({ google_sheet_id: googleSheetId }),
+  });
+}
+
+export async function updateUserPositioningAlerts(
+  userId: number,
+  enabled: boolean
+): Promise<User> {
+  return apiRequest<User>(`/api/users/${userId}/positioning-alerts`, {
+    method: "PATCH",
+    body: JSON.stringify({ can_use_positioning_alerts: enabled }),
   });
 }
 

@@ -114,6 +114,7 @@ def init_db() -> None:
             ("preferred_banks_json", "TEXT"),
             ("bank_balances_json", "TEXT"),
             ("binance_nickname", "VARCHAR(80)"),
+            ("can_use_positioning_alerts", "BOOLEAN DEFAULT FALSE"),
             ("security_question", "VARCHAR(200)"),
             ("security_answer_hash", "VARCHAR(255)"),
             ("recovery_key_hash", "VARCHAR(255)"),
