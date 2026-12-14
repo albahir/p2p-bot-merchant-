@@ -2562,8 +2562,8 @@ export function P2PWatchBoard({
       </div>
       )}
 
-      {/* Barra de Flujo en Todos / Banco seleccionado (oculta en Pantalla completa y Vista limpia) */}
-      {!isExpanded && !isCleanView && orderbookFlow && (() => {
+      {/* Barra de Flujo en Todos / Banco seleccionado (visible también en Pantalla completa / Monitor; oculta en Vista limpia) */}
+      {!isCleanView && orderbookFlow && (() => {
         const totalBuy = orderbookFlow.total_buy_ads ?? orderbookFlow.buy_ads.length;
         const totalSell = orderbookFlow.total_sell_ads ?? orderbookFlow.sell_ads.length;
         const flow = computeBookFlowSummary({
@@ -2579,8 +2579,13 @@ export function P2PWatchBoard({
             : "bg-surface-container text-slate-300 border-[#263042]";
 
         return (
-          <div className="p-3 rounded-lg bg-surface-container-lowest border border-[#1e2430] space-y-2 shrink-0">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <div
+            data-testid="p2p-flow-bar"
+            className={`rounded-lg bg-surface-container-lowest border border-[#1e2430] shrink-0 ${
+              isExpanded ? "px-2.5 py-1.5 space-y-1" : "p-3 space-y-2"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
               <div className="flex items-center gap-2 text-xs">
                 <span className="material-symbols-outlined text-[16px] text-secondary" aria-hidden="true">
                   stacked_bar_chart
@@ -2615,7 +2620,9 @@ export function P2PWatchBoard({
             </div>
             {flow.totalAds > 0 && (
               <div
-                className="w-full h-2 rounded-full bg-surface-container overflow-hidden flex"
+                className={`w-full rounded-full bg-surface-container overflow-hidden flex ${
+                  isExpanded ? "h-1.5" : "h-2"
+                }`}
                 aria-label="Proporción de anuncios en el libro"
               >
                 <div

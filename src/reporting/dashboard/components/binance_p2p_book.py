@@ -10,7 +10,11 @@ from typing import Any
 
 import httpx
 
-from src.core.binance_schemas import BinanceSearchOrderItem
+from src.core.binance_schemas import (
+    BinanceSearchOrderItem,
+    resolve_effective_ad_max_fiat,
+    resolve_effective_ad_surplus_usdt,
+)
 from src.core.spread_monitor import SpreadMonitor
 
 
@@ -183,8 +187,8 @@ def render_binance_p2p_book(
         advertiser = ad_item.advertiser
         price_val = float(adv.price)
         min_limit = float(adv.minSingleTransAmount or "0")
-        max_limit = float(adv.maxSingleTransAmount or "0")
-        surplus = float(adv.surplusAmount)
+        max_limit = resolve_effective_ad_max_fiat(adv, price_val)
+        surplus = resolve_effective_ad_surplus_usdt(adv)
 
         with st.container(border=True):
             col_adv, col_price, col_limits, col_action = st.columns([1.5, 1.2, 1.8, 1], vertical_alignment="center")
