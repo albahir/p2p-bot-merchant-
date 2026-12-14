@@ -2,6 +2,7 @@
 Garantiza validación estricta en tiempo de ejecución de todas las respuestas de la red.
 """
 
+import math
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -181,14 +182,62 @@ class BinanceAdDetail(BaseModel):
     fiatUnit: str
     price: str
     surplusAmount: str
+    tradableQuantity: str | None = None
     minSingleTransAmount: str | None = "0"
     maxSingleTransAmount: str | None = "0"
+    dynamicMaxSingleTransAmount: str | None = None
     payTimeLimit: int | None = None
     classify: str | None = None
     privilegeDesc: str | None = None
     privilegeType: int | str | None = None
     isTradable: bool | None = None
     tradeMethods: list[BinanceTradeMethod] = Field(default_factory=list)
+
+
+def resolve_effective_ad_surplus_usdt(adv: Any) -> float:
+    """Retorna la liquidez cripto realmente operable del anuncio (tradableQuantity o surplusAmount)."""
+    raw_tradable = getattr(adv, "tradableQuantity", None)
+    if raw_tradable not in (None, ""):
+        try:
+            tradable_val = float(str(raw_tradable))
+            if tradable_val >= 0:
+                return tradable_val
+        except (TypeError, ValueError):
+            pass
+    try:
+        return max(0.0, float(getattr(adv, "surplusAmount", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def resolve_effective_ad_max_fiat(adv: Any, price: float | None = None) -> float:
+    """Retorna el límite máximo dinámico actual en fiat (dynamicMaxSingleTransAmount o tope por liquidez disponible)."""
+    try:
+        static_max = max(0.0, float(getattr(adv, "maxSingleTransAmount", 0.0) or 0.0))
+    except (TypeError, ValueError):
+        static_max = 0.0
+
+    raw_dyn_max = getattr(adv, "dynamicMaxSingleTransAmount", None)
+    if raw_dyn_max not in (None, ""):
+        try:
+            dyn_max = float(str(raw_dyn_max))
+            if dyn_max > 0:
+                return min(static_max, dyn_max) if static_max > 0 else dyn_max
+        except (TypeError, ValueError):
+            pass
+
+    if price is None:
+        try:
+            price = float(getattr(adv, "price", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            price = 0.0
+
+    surplus = resolve_effective_ad_surplus_usdt(adv)
+    if price > 0 and surplus > 0 and static_max > 0:
+        cap_fiat = surplus * price
+        bounded_cap = float(math.floor(cap_fiat)) if cap_fiat >= 10.0 else round(cap_fiat, 2)
+        return min(static_max, bounded_cap)
+    return static_max
 
 
 class BinanceSearchOrderItem(BaseModel):

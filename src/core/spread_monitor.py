@@ -20,6 +20,10 @@ from src.core.binance_client import (
     BinanceTransientError,
     BinanceWeightExceededError,
 )
+from src.core.binance_schemas import (
+    resolve_effective_ad_max_fiat,
+    resolve_effective_ad_surplus_usdt,
+)
 
 logger = logging.getLogger("spread_monitor")
 
@@ -1550,8 +1554,8 @@ class SpreadMonitor:
         if price_f <= 0:
             return None
         min_ves = float(item.adv.minSingleTransAmount or 0.0)
-        max_ves = float(item.adv.maxSingleTransAmount or 0.0)
-        surplus = float(item.adv.surplusAmount or 0.0)
+        max_ves = resolve_effective_ad_max_fiat(item.adv, price_f)
+        surplus = resolve_effective_ad_surplus_usdt(item.adv)
         norm_banks = [self._normalize_bank_name(b) for b in item.bank_names]
 
         user_type = str(getattr(item.advertiser, "userType", "") or "").strip().lower()

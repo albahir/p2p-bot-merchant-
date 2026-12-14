@@ -1084,3 +1084,68 @@ def test_fetch_multi_panels_rotates_round_robin_per_book_and_handles_over_16_boo
     sm_mod.reset_panel_runtime_state()
 
 
+def test_panel_ads_use_dynamic_max_single_trans_amount_and_tradable_quantity() -> None:
+    """Cuando disminuye la liquidez del anunciante, max_ves debe reflejar dynamicMaxSingleTransAmount (no maxSingleTransAmount estático)."""
+    sm = SpreadMonitor()
+
+    # Caso 1: Binance BAPI envía dynamicMaxSingleTransAmount y tradableQuantity reales
+    item_with_dyn = BinanceSearchOrderItem(
+        adv=BinanceAdDetail(
+            advNo="DYN-1",
+            tradeType=TradeTypeEnum.BUY,
+            asset="USDT",
+            fiatUnit="VES",
+            price="1091.197",
+            surplusAmount="1908.42",
+            tradableQuantity="1906.03",
+            minSingleTransAmount="1000000.00",
+            maxSingleTransAmount="36450000.00",
+            dynamicMaxSingleTransAmount="2079862",
+            payTimeLimit=15,
+            tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
+        ),
+        advertiser=BinanceAdvertiserInfo(
+            nickName="crashko_p2p",
+            monthOrderCount=900,
+            monthFinishRate=0.995,
+            userType="merchant",
+            userIdentity="MASS_MERCHANT",
+        ),
+    )
+    ser_dyn = sm._serialize_orderbook_ad(item_with_dyn, "BUY", "USDT", "VES")
+    assert ser_dyn is not None
+    assert ser_dyn["min_ves"] == 1000000.0
+    assert ser_dyn["max_ves"] == 2079862.0
+    assert ser_dyn["surplus_usdt"] == 1906.03
+    assert ser_dyn["max_usdt"] == round(2079862.0 / 1091.197, 2)
+
+    # Caso 2: Endpoint o mock sin dynamicMaxSingleTransAmount -> topado dinámicamente por saldo disponible * precio
+    item_fallback_cap = BinanceSearchOrderItem(
+        adv=BinanceAdDetail(
+            advNo="CAP-2",
+            tradeType=TradeTypeEnum.SELL,
+            asset="USDT",
+            fiatUnit="VES",
+            price="1090.00",
+            surplusAmount="100.00",
+            minSingleTransAmount="50000.00",
+            maxSingleTransAmount="4000000.00",
+            dynamicMaxSingleTransAmount=None,
+            payTimeLimit=15,
+            tradeMethods=[BinanceTradeMethod(payType="Banesco", tradeMethodName="Banesco")],
+        ),
+        advertiser=BinanceAdvertiserInfo(
+            nickName="CapFallback",
+            monthOrderCount=300,
+            monthFinishRate=0.98,
+            userType="merchant",
+        ),
+    )
+    ser_cap = sm._serialize_orderbook_ad(item_fallback_cap, "SELL", "USDT", "VES")
+    assert ser_cap is not None
+    assert ser_cap["min_ves"] == 50000.0
+    assert ser_cap["max_ves"] == 109000.0
+    assert ser_cap["surplus_usdt"] == 100.0
+
+
+
