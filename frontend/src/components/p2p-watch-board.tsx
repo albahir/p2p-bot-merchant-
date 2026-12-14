@@ -67,8 +67,31 @@ const P2P_MERCHANT_NICK_KEY = "p2p_merchant_nick_v1";
 const P2P_POSITIONING_GOAL_KEY = "p2p_positioning_goal_v1";
 const P2P_POSITIONING_HUD_OPEN_KEY = "p2p_positioning_hud_open_v1";
 const P2P_POSITIONING_SOUND_KEY = "p2p_positioning_sound_v1";
-const WS_STALE_FALLBACK_MS = 5500;
-const WS_HARD_RECONNECT_MS = 11000;
+const WS_STALE_FALLBACK_MS = 4500;
+const WS_HARD_RECONNECT_MS = 9500;
+
+function sendWsPanelSubscription(
+  ws: WebSocket | null,
+  targetPanels: readonly P2PWatchPanelConfig[],
+  pendingSyncRef?: { current: number | null }
+): boolean {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    if (pendingSyncRef) {
+      pendingSyncRef.current =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
+    }
+    ws.send(
+      JSON.stringify({
+        action: "subscribe_panels",
+        panels: toPanelQueryItems(targetPanels),
+      })
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function playCriticalAlertTone(severity: "MARGIN" | "OUTRANKED"): void {
   if (typeof window === "undefined") return;
@@ -245,6 +268,7 @@ export function P2PWatchBoard({
   const pendingWsSyncAtRef = useRef<number | null>(null);
   const lastWsSignalAtRef = useRef<number>(0);
   const lastWatchdogFetchRef = useRef<number>(0);
+  const lastResumeSyncAtRef = useRef<number>(0);
   const latestReqRef = useRef<number>(0);
   const inFlightControllerRef = useRef<AbortController | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
@@ -546,12 +570,17 @@ export function P2PWatchBoard({
           type?: string;
           panels?: PanelOrderbookResult[];
         };
-        if (msg?.type === "pong" || msg?.type === "connected") {
+        if (msg?.type === "connected") {
           lastWsSignalAtRef.current = Date.now();
           return;
         }
+        if (msg?.type === "pong") {
+          return;
+        }
         if (msg?.type === "panels_update" && Array.isArray(msg.panels)) {
-          lastWsSignalAtRef.current = Date.now();
+          if (msg.panels.length > 0 || debouncedPanelsRef.current.length === 0) {
+            lastWsSignalAtRef.current = Date.now();
+          }
           const incomingPanels = msg.panels;
           if (pendingWsSyncAtRef.current !== null) {
             const nowMs =
@@ -618,17 +647,47 @@ export function P2PWatchBoard({
       }
       const now = Date.now();
       const silenceMs = now - lastWsSignalAtRef.current;
-      if (silenceMs >= WS_STALE_FALLBACK_MS && now - lastWatchdogFetchRef.current >= 2200) {
+      if (silenceMs >= WS_STALE_FALLBACK_MS && now - lastWatchdogFetchRef.current >= 2000) {
         lastWatchdogFetchRef.current = now;
+        sendWsPanelSubscription(wsRef.current, debouncedPanelsRef.current, pendingWsSyncAtRef);
         void fetchAllPanels(debouncedPanelsRef.current, { isBackground: true });
       }
       if (silenceMs >= WS_HARD_RECONNECT_MS) {
         lastWsSignalAtRef.current = now;
         setWsRetryNonce((n) => n + 1);
       }
-    }, 2500);
+    }, 1500);
     return () => window.clearInterval(timer);
   }, [fetchAllPanels, isHydrated, refreshRateMs, wsConnected]);
+
+  // Al volver de verificar precios en Binance (visibilitychange/focus/online), resincronizar de inmediato
+  useEffect(() => {
+    if (!isHydrated || refreshRateMs <= 0 || typeof window === "undefined") return;
+    const syncImmediatelyOnReturn = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastResumeSyncAtRef.current < 900) return;
+      lastResumeSyncAtRef.current = now;
+      lastWatchdogFetchRef.current = now;
+      sendWsPanelSubscription(wsRef.current, debouncedPanelsRef.current, pendingWsSyncAtRef);
+      void fetchAllPanels(debouncedPanelsRef.current, { isBackground: true });
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        syncImmediatelyOnReturn();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", syncImmediatelyOnReturn);
+    window.addEventListener("online", syncImmediatelyOnReturn);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", syncImmediatelyOnReturn);
+      window.removeEventListener("online", syncImmediatelyOnReturn);
+    };
+  }, [fetchAllPanels, isHydrated, refreshRateMs]);
 
   // Sincronizar cambios de filtros sobre el WebSocket abierto sin disparar POST HTTP ni spinner
   useEffect(() => {
