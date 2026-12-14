@@ -713,7 +713,10 @@ export default function SettingsSecurityPage() {
     setFeedback(null);
     const nextVal = !Boolean(targetUser.can_use_positioning_alerts);
     try {
-      await updateUserPositioningAlerts(targetUser.id, nextVal);
+      const updated = await updateUserPositioningAlerts(targetUser.id, nextVal);
+      setOperators((prev) =>
+        prev.map((u) => (u.id === updated.id ? updated : u))
+      );
       setFeedback({
         type: "success",
         text: `Alertas personalizadas P2P para ${targetUser.username}: ${
@@ -1717,11 +1720,20 @@ export default function SettingsSecurityPage() {
           <section className="rounded-xl bg-surface-container-low border border-[#1e2430] overflow-hidden defer-render">
             <div className="p-4 border-b border-[#1e2430] flex flex-col lg:flex-row lg:items-center justify-between gap-4">
               <div>
-                <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <h2 className="text-sm font-bold text-white flex items-center gap-2 flex-wrap">
                   <span className="material-symbols-outlined text-[18px] text-primary">
                     admin_panel_settings
                   </span>
-                  Operadores
+                  <span>Operadores</span>
+                  <span className="px-2 py-0.5 rounded bg-cyan-500/15 border border-cyan-400/35 text-cyan-300 text-[10px] font-mono font-bold">
+                    🔔 Alertas P2P:{" "}
+                    {
+                      operators.filter(
+                        (op) => op.role !== "ADMIN" && Boolean(op.can_use_positioning_alerts)
+                      ).length
+                    }
+                    /{operators.filter((op) => op.role !== "ADMIN").length} habilitados
+                  </span>
                 </h2>
               </div>
 
