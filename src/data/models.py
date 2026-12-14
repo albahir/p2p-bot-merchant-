@@ -233,6 +233,7 @@ class User(Base):
     email_verified = Column(Boolean, default=False, nullable=False)  # Correo verificado mediante OTP SMTP
     telegram_id = Column(String(50), unique=True, index=True, nullable=True)
     binance_nickname = Column(String(80), nullable=True)  # Alias público Binance P2P para detectar posición propia en paneles
+    can_use_positioning_alerts = Column(Boolean, nullable=False, default=False)  # Permiso admin para usar HUD/alertas personalizadas P2P
     role = Column(String(20), default="INVITADO", nullable=False)  # ADMIN, TRADER, INVITADO
     google_sheet_id = Column(String(100), nullable=True)  # ID de la hoja personal en Google Sheets
     google_refresh_token_enc = Column(Text, nullable=True)  # Refresh Token OAuth2 cifrado con AES-256-GCM

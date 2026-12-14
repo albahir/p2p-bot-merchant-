@@ -134,6 +134,7 @@ class UserPublicResponse(BaseModel):
     binance_api_configured: bool = False
     binance_key_type: str | None = None
     binance_nickname: str | None = None
+    can_use_positioning_alerts: bool = False
     google_sheet_configured: bool = False
     preferred_banks: list[str] = Field(default_factory=list)
     bank_initial_balances: dict[str, float] = Field(default_factory=dict)
@@ -189,6 +190,10 @@ class UserPublicResponse(BaseModel):
             "binance_api_configured": bool(getattr(data, "binance_api_configured", False)),
             "binance_key_type": getattr(data, "binance_key_type", None),
             "binance_nickname": getattr(data, "binance_nickname", None),
+            "can_use_positioning_alerts": bool(
+                getattr(data, "role", None) == "ADMIN"
+                or getattr(data, "can_use_positioning_alerts", False)
+            ),
             "google_sheet_configured": bool(sheet_id or oauth_connected),
             "preferred_banks": pref_banks,
             "bank_initial_balances": bank_bals,
@@ -217,6 +222,11 @@ class RoleUpdateRequest(BaseModel):
 class StatusUpdateRequest(BaseModel):
     """Solicitud para activar o desactivar un usuario."""
     is_active: bool
+
+
+class PositioningAlertsUpdateRequest(BaseModel):
+    """Solicitud para habilitar o restringir alertas personalizadas P2P de un usuario."""
+    can_use_positioning_alerts: bool
 
 
 class AuthorizeTelegramRequest(BaseModel):

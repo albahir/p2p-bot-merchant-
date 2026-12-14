@@ -12,6 +12,7 @@ from config.settings import Settings
 from src.api.deps import get_db, get_settings, invalidate_user_auth_cache, require_admin
 from src.api.schemas.auth import (
     AuthorizeTelegramRequest,
+    PositioningAlertsUpdateRequest,
     RoleUpdateRequest,
     StatusUpdateRequest,
     UpdateUserSheetRequest,
@@ -253,4 +254,27 @@ def update_user_status(
         except (RuntimeError, ValueError, OSError, TypeError) as err:
             logger.warning("No se pudo enviar notificación de suspensión: %s", err)
 
+    return _to_public_response(user, settings, db=db)
+
+
+@router.patch("/{user_id}/positioning-alerts", response_model=UserPublicResponse)
+def update_user_positioning_alerts(
+    user_id: int,
+    req: PositioningAlertsUpdateRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_admin)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> UserPublicResponse:
+    """Habilita o restringe el acceso a alertas personalizadas P2P (HUD, sonido, campana) de un usuario."""
+    _ = current_user
+    user = db.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Usuario con ID {user_id} no encontrado.",
+        )
+    user.can_use_positioning_alerts = bool(req.can_use_positioning_alerts)
+    db.commit()
+    db.refresh(user)
+    invalidate_user_auth_cache(user_id)
     return _to_public_response(user, settings, db=db)
