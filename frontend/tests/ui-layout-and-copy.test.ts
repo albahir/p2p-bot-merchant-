@@ -877,3 +877,24 @@ test("RBAC positioning alerts sync live via /api/auth/me and restrict HUD/bell/s
     "/settings admin panel must expose per-user Alertas P2P toggle and enabled count"
   );
 });
+
+test("P2PWatchBoard separates WS pong heartbeat from panels_update liveness and resyncs immediately on tab return", () => {
+  const boardSrc = readSource("src/components/p2p-watch-board.tsx");
+
+  const pongBranchStart = boardSrc.indexOf('if (msg?.type === "pong")');
+  const panelsBranchStart = boardSrc.indexOf('if (msg?.type === "panels_update"');
+  assert.ok(
+    pongBranchStart > 0 &&
+      panelsBranchStart > pongBranchStart &&
+      !boardSrc
+        .slice(pongBranchStart, panelsBranchStart)
+        .includes("lastWsSignalAtRef.current"),
+    "WS pong must not reset lastWsSignalAtRef so a stalled broadcast loop still triggers HTTP watchdog recovery"
+  );
+  assert.ok(
+    boardSrc.includes("visibilitychange") &&
+      boardSrc.includes("syncImmediatelyOnReturn") &&
+      boardSrc.includes("sendWsPanelSubscription"),
+    "P2PWatchBoard must resync both WS subscription and HTTP panels immediately when returning to the tab from Binance"
+  );
+});

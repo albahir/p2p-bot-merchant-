@@ -69,7 +69,7 @@ _VOLUME_QUOTES_CACHE: dict[tuple[Any, ...], tuple[float, list["BankRateQuote"]]]
 _REF_RATE_CACHE: dict[str, tuple[float, float]] = {}
 CACHE_TTL_SECONDS: float = 12.0
 PANEL_CACHE_TTL_SECONDS: float = 2.0
-PANEL_MAX_ADAPTIVE_CACHE_TTL_SECONDS: float = 4.0
+PANEL_MAX_ADAPTIVE_CACHE_TTL_SECONDS: float = 2.35
 PANEL_STALE_TTL_SECONDS: float = 60.0
 MAX_PANEL_CACHE_ENTRIES: int = 256
 BAPI_RATE_LIMIT_COOLDOWN_SECONDS: float = 4.0
@@ -2016,15 +2016,19 @@ class SpreadMonitor:
         self,
         panels: list[dict[str, Any]],
         client: Any | None = None,
+        *,
+        cache_ttl_seconds: float | None = None,
+        max_panels: int = 128,
     ) -> list[dict[str, Any]]:
-        """Hidrata múltiples paneles independientes (7 por defecto o más) deduplicando y reutilizando Keep-Alive."""
+        """Hidrata múltiples paneles independientes (7 por defecto o más) deduplicando y distribuyendo salidas Round-Robin."""
         if not panels:
             return []
 
         prepared: list[dict[str, Any]] = []
         unique_keys: dict[tuple[Any, ...], dict[str, Any]] = {}
+        panel_cap = max(1, min(int(max_panels), 256))
 
-        for idx, cfg in enumerate(panels[:16]):
+        for idx, cfg in enumerate(panels[:panel_cap]):
             norm_asset = str(cfg.get("asset") or "USDT").strip().upper()
             if norm_asset not in ALLOWED_P2P_ASSETS:
                 norm_asset = "USDT"
@@ -2057,7 +2061,7 @@ class SpreadMonitor:
                 norm_fiat,
                 norm_side,
                 tuple(sorted(pay_types)),
-                round(trans_ves, -1),
+                round(trans_ves, 2),
                 merch_only,
                 upstream_rows,
             )
@@ -2092,9 +2096,12 @@ class SpreadMonitor:
             )
 
         owns_client = client is None
-        shared_client = _get_shared_public_binance_client() if owns_client else client
         upstream_results: dict[tuple[Any, ...], tuple[int, list[dict[str, Any]], str]] = {}
-        adaptive_ttl = compute_effective_panel_cache_ttl(len(unique_keys))
+        adaptive_ttl = (
+            max(0.25, float(cache_ttl_seconds))
+            if cache_ttl_seconds is not None
+            else compute_effective_panel_cache_ttl(len(unique_keys))
+        )
 
         if owns_client and len(unique_keys) > 1:
             shared_pool = _get_shared_bapi_executor()
@@ -2108,7 +2115,7 @@ class SpreadMonitor:
                     trans_amount_ves=u_params["trans_amount_ves"],
                     merchant_only=u_params["merchant_only"],
                     rows=u_params["rows"],
-                    client=shared_client,
+                    client=None,
                     use_cache=True,
                     cache_ttl_seconds=adaptive_ttl,
                 )
@@ -2126,7 +2133,7 @@ class SpreadMonitor:
                     trans_amount_ves=u_params["trans_amount_ves"],
                     merchant_only=u_params["merchant_only"],
                     rows=u_params["rows"],
-                    client=shared_client,
+                    client=client,
                     use_cache=owns_client,
                     cache_ttl_seconds=adaptive_ttl,
                 )

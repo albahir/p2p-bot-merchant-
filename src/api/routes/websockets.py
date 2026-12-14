@@ -121,15 +121,25 @@ class ConnectionManager:
             elapsed = time.monotonic() - tick_t0
             await asyncio.sleep(max(0.25, PANEL_BROADCAST_INTERVAL_SECONDS - elapsed))
 
+    async def _send_ws_payload(
+        self,
+        connection: WebSocket,
+        payload_str: str,
+        *,
+        timeout_seconds: float = 1.5,
+    ) -> WebSocket | None:
+        """Envía payload JSON a un socket individual con timeout acotado para no bloquear a otros clientes."""
+        try:
+            await asyncio.wait_for(connection.send_text(payload_str), timeout=timeout_seconds)
+        except (TimeoutError, RuntimeError, OSError, ValueError, TypeError) as err:
+            logger.warning("Error enviando mensaje por WebSocket: %s", err)
+            return connection
+        return None
+
     async def broadcast_subscribed_panels_once(self, monitor: Any = None) -> None:
         """Consulta una sola vez los libros únicos suscritos y empuja el resultado a cada cliente."""
         if not self.panel_subscriptions:
             return
-
-        if monitor is None:
-            from src.core.spread_monitor import SpreadMonitor
-
-            monitor = SpreadMonitor()
 
         unique_specs_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
         for specs in self.panel_subscriptions.values():
@@ -142,12 +152,35 @@ class ConnectionManager:
             return
 
         unique_list = list(unique_specs_by_key.values())
-        results = await asyncio.to_thread(monitor.fetch_multi_panels, unique_list)
+        try:
+            if monitor is None:
+                from src.core.spread_monitor import SpreadMonitor
+
+                real_monitor = SpreadMonitor()
+                results = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        real_monitor.fetch_multi_panels,
+                        unique_list,
+                        cache_ttl_seconds=1.35,
+                        max_panels=128,
+                    ),
+                    timeout=12.0,
+                )
+            else:
+                results = await asyncio.wait_for(
+                    asyncio.to_thread(monitor.fetch_multi_panels, unique_list),
+                    timeout=12.0,
+                )
+        except TimeoutError:
+            logger.warning("Timeout en consulta global WS de %d libros únicos (12s).", len(unique_list))
+            return
+
         result_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
         for spec, res in zip(unique_list, results, strict=False):
             result_by_key[_panel_dedup_key(spec)] = res
 
-        dead_connections: list[WebSocket] = []
+        server_tick_ms = int(time.time() * 1000)
+        send_coros: list[Any] = []
         for connection, specs in list(self.panel_subscriptions.items()):
             client_panels: list[dict[str, Any]] = []
             for spec in specs:
@@ -158,20 +191,22 @@ class ConnectionManager:
                     client_panels.append(panel_payload)
             if not client_panels:
                 continue
-            try:
-                await connection.send_text(
+            send_coros.append(
+                self._send_ws_payload(
+                    connection,
                     _serialize_ws_message({
                         "type": "panels_update",
                         "panels": client_panels,
-                        "server_tick_ms": int(time.time() * 1000),
-                    })
+                        "server_tick_ms": server_tick_ms,
+                    }),
                 )
-            except (RuntimeError, OSError, ValueError, TypeError) as err:
-                logger.warning("Error enviando panels_update por WebSocket: %s", err)
-                dead_connections.append(connection)
+            )
 
-        for dead in dead_connections:
-            self.disconnect(dead)
+        if send_coros:
+            failed = await asyncio.gather(*send_coros)
+            for dead in failed:
+                if dead is not None:
+                    self.disconnect(dead)
 
     async def push_client_panels_now(
         self,
@@ -182,24 +217,39 @@ class ConnectionManager:
         specs = self.panel_subscriptions.get(websocket)
         if not specs:
             return
-        if monitor is None:
-            from src.core.spread_monitor import SpreadMonitor
-
-            monitor = SpreadMonitor()
-
         client_specs = [dict(spec) for spec in specs]
-        results = await asyncio.to_thread(monitor.fetch_multi_panels, client_specs)
         try:
-            await websocket.send_text(
-                _serialize_ws_message({
-                    "type": "panels_update",
-                    "panels": results,
-                    "server_tick_ms": int(time.time() * 1000),
-                })
-            )
-        except (RuntimeError, OSError, ValueError, TypeError) as err:
-            logger.warning("Error enviando actualización inmediata WS de paneles: %s", err)
-            self.disconnect(websocket)
+            if monitor is None:
+                from src.core.spread_monitor import SpreadMonitor
+
+                real_monitor = SpreadMonitor()
+                results = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        real_monitor.fetch_multi_panels,
+                        client_specs,
+                        max_panels=128,
+                    ),
+                    timeout=12.0,
+                )
+            else:
+                results = await asyncio.wait_for(
+                    asyncio.to_thread(monitor.fetch_multi_panels, client_specs),
+                    timeout=12.0,
+                )
+        except TimeoutError:
+            logger.warning("Timeout en push inmediato WS de paneles (12s).")
+            return
+
+        dead = await self._send_ws_payload(
+            websocket,
+            _serialize_ws_message({
+                "type": "panels_update",
+                "panels": results,
+                "server_tick_ms": int(time.time() * 1000),
+            }),
+        )
+        if dead is not None:
+            self.disconnect(dead)
 
     def schedule_client_panels_push(self, websocket: WebSocket) -> None:
         """Encola con micro-coalescencia (60ms) una actualización inmediata sin desperdiciar hilos ante clics rápidos."""

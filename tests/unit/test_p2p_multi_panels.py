@@ -530,10 +530,13 @@ def test_phase1_circuit_breaker_opens_on_429_and_recovers_after_cooldown(
     assert call_count == 2
 
 
-def test_phase1_shared_keepalive_public_client_reused_across_calls() -> None:
+def test_phase1_shared_keepalive_public_client_reused_across_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """El cliente público Keep-Alive debe reutilizarse entre peticiones sin cerrarse tras cada llamada."""
     from src.core import spread_monitor as sm_mod
 
+    monkeypatch.delenv("P2P_BAPI_PROXY_URLS", raising=False)
     sm_mod.reset_panel_runtime_state()
     c1 = sm_mod._get_shared_public_binance_client()
     c2 = sm_mod._get_shared_public_binance_client()
@@ -1032,4 +1035,52 @@ def test_proxy_pool_round_robin_and_cooldown(monkeypatch: pytest.MonkeyPatch) ->
     assert "socks5://warp2:1080" not in seq_healthy
     assert set(seq_healthy) == {None, "socks5://warp3:1080"}
     sm_mod.reset_panel_runtime_state()
+
+
+def test_fetch_multi_panels_rotates_round_robin_per_book_and_handles_over_16_books(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_multi_panels debe rotar salidas Round-Robin por libro (no fijar todo el lote a 1 IP) y soportar >16 libros WS."""
+    import threading
+
+    from src.core import spread_monitor as sm_mod
+    from src.core.binance_client import BinanceP2PClient
+
+    sm_mod.reset_panel_runtime_state()
+    monkeypatch.setenv(
+        "P2P_BAPI_PROXY_URLS",
+        "direct,socks5://warp2:1080,socks5://warp3:1080",
+    )
+
+    stub = StubMultiPanelBinanceClient()
+    used_proxies: list[str | None] = []
+    proxy_lock = threading.Lock()
+
+    def tracking_search(self, **kwargs):
+        with proxy_lock:
+            used_proxies.append(self.proxy_url)
+        return stub.search_p2p_ads(**kwargs)
+
+    monkeypatch.setattr(BinanceP2PClient, "search_p2p_ads", tracking_search)
+
+    # 18 libros únicos (simulando múltiples usuarios combinados vía WS global)
+    many_panels = [
+        {
+            "panel_id": f"p{i}",
+            "asset": "USDT",
+            "fiat": "VES",
+            "trade_type": "BUY" if i % 2 == 0 else "SELL",
+            "bank": "Banesco",
+            "amount_ves": float(50_000 + i),
+        }
+        for i in range(1, 19)
+    ]
+
+    results = SpreadMonitor().fetch_multi_panels(many_panels)
+    assert len(results) == 18
+    assert [r["panel_id"] for r in results] == [f"p{i}" for i in range(1, 19)]
+    # Todos los libros del lote no quedaron pegados a una sola IP: rotaron entre las 3 salidas
+    assert set(used_proxies) == {None, "socks5://warp2:1080", "socks5://warp3:1080"}
+    sm_mod.reset_panel_runtime_state()
+
 

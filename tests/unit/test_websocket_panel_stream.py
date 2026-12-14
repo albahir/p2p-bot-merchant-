@@ -147,3 +147,68 @@ def test_connection_manager_push_client_panels_now_updates_single_client_without
     assert payload["type"] == "panels_update"
     assert payload["panels"][0]["panel_id"] == "p1"
     assert payload["panels"][0]["best_price"] == 1096.25
+
+
+def test_broadcast_isolates_slow_socket_and_supports_over_16_global_panels(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Un cliente lento/colgado debe desconectarse por timeout sin congelar a los demás, y >16 libros globales deben entregarse completos."""
+    from src.api.routes.websockets import ConnectionManager
+    from src.core import spread_monitor as sm_mod
+
+    class _HangingWebSocket(_FakeWebSocket):
+        async def send_text(self, data: str) -> None:
+            raise TimeoutError("Simulated mobile half-open socket stall")
+
+    mgr = ConnectionManager()
+    ws_hung = _HangingWebSocket()
+    ws_healthy = _FakeWebSocket()
+
+    panels_user_1 = [
+        {"panel_id": f"u1-{i}", "asset": "USDT", "fiat": "VES", "trade_type": "BUY", "bank": "Banesco", "amount_ves": 10000 + i}
+        for i in range(10)
+    ]
+    panels_user_2 = [
+        {"panel_id": f"u2-{i}", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Mercantil", "amount_ves": 20000 + i}
+        for i in range(10)
+    ]
+
+    recorded_kwargs: list[dict[str, Any]] = []
+
+    def fake_fetch_multi(self, panels, client=None, *, cache_ttl_seconds=None, max_panels=128):
+        recorded_kwargs.append({
+            "count": len(panels),
+            "cache_ttl_seconds": cache_ttl_seconds,
+            "max_panels": max_panels,
+        })
+        return [
+            {
+                "panel_id": p["panel_id"],
+                "best_price": 1090.0,
+                "ads": [],
+                "source": "binance_bapi",
+                "timestamp": datetime.now(UTC),
+            }
+            for p in panels[:max_panels]
+        ]
+
+    monkeypatch.setattr(sm_mod.SpreadMonitor, "fetch_multi_panels", fake_fetch_multi)
+
+    async def _run() -> None:
+        await mgr.connect(ws_hung)  # type: ignore[arg-type]
+        await mgr.connect(ws_healthy)  # type: ignore[arg-type]
+        mgr.set_panel_subscription(ws_hung, panels_user_1)  # type: ignore[arg-type]
+        mgr.set_panel_subscription(ws_healthy, panels_user_2)  # type: ignore[arg-type]
+        await mgr.broadcast_subscribed_panels_once()
+
+    asyncio.run(_run())
+
+    # 20 libros únicos globales NO truncados a 16 y usando TTL de 1.35s para evitar aliasing cada 2s
+    assert recorded_kwargs == [{"count": 20, "cache_ttl_seconds": 1.35, "max_panels": 128}]
+    # El socket saludable recibió sus 10 paneles completos y el colgado fue expulsado
+    assert len(ws_healthy.sent_texts) == 1
+    msg = json.loads(ws_healthy.sent_texts[0])
+    assert len(msg["panels"]) == 10
+    assert ws_hung not in mgr.active_connections
+    assert ws_hung not in mgr.panel_subscriptions
+
