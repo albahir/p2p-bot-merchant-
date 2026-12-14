@@ -1030,8 +1030,20 @@ export async function resetPassword(
   });
 }
 
-export async function getMyProfile(): Promise<User> {
-  return apiRequest<User>("/api/auth/me");
+export async function getMyProfile(fresh = false): Promise<User> {
+  const user = await apiRequest<User>("/api/auth/me", {
+    fresh,
+    cacheTtlMs: 15_000,
+    priority: fresh ? "high" : "low",
+  });
+  if (typeof window !== "undefined" && user) {
+    try {
+      localStorage.setItem("p2p_user", JSON.stringify(user));
+    } catch {
+      // Ignorar fallo de almacenamiento local
+    }
+  }
+  return user;
 }
 
 export async function updateRecoveryProfile(data: RecoveryProfileUpdateData): Promise<{

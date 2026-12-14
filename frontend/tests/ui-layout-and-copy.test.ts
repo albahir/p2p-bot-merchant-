@@ -844,3 +844,36 @@ test("P2PWatchBoard gates merchant tier badges strictly on is_merchant and keeps
     "AppShell and globals.css must include 100vh/overflow-x fallbacks for Smart TV browsers and compact mobile landscape handling"
   );
 });
+
+test("RBAC positioning alerts sync live via /api/auth/me and restrict HUD/bell/sound while keeping nick tracking and competitor following open", () => {
+  const boardSrc = readSource("src/components/p2p-watch-board.tsx");
+  const telemetrySrc = readSource("src/lib/telemetry-context.tsx");
+  const settingsSrc = readSource("src/app/settings/page.tsx");
+
+  assert.ok(
+    telemetrySrc.includes("getMyProfile(fresh)") &&
+      telemetrySrc.includes('addEventListener("focus"'),
+    "TelemetryProvider must sync /api/auth/me on refresh and window focus so admin permission toggles activate without relogin"
+  );
+  assert.ok(
+    boardSrc.includes("useTelemetry()") &&
+      boardSrc.includes("canUsePositioningAlerts") &&
+      boardSrc.includes('data-own-card={isMine ? "true" : undefined}') &&
+      boardSrc.includes('{canUsePositioningAlerts && (\n              <>\n                <label htmlFor="p2p-goal-rank-select"') &&
+      boardSrc.includes('{canUsePositioningAlerts && cleanMerchantNick && (') &&
+      boardSrc.includes('{canUsePositioningAlerts && ownNickSet.size > 0 && hudOpen && (') &&
+      !boardSrc.includes("ignorePromotedRank"),
+    "P2PWatchBoard must keep Nick input and competitor follow open for everyone without toolbar Orgánico toggle clashing with Sin promo, while gating Meta/HUD/bell/sound behind canUsePositioningAlerts"
+  );
+  // Nick input must appear BEFORE the gated Meta selector block
+  assert.ok(
+    boardSrc.indexOf('id="p2p-merchant-nick-input"') < boardSrc.indexOf('id="p2p-goal-rank-select"') &&
+      !boardSrc.includes('{canUsePositioningAlerts && (\n          <div className="inline-flex items-center rounded-lg bg-[#151c27]'),
+    "Nick(s) input container must not be wrapped inside canUsePositioningAlerts"
+  );
+  assert.ok(
+    settingsSrc.includes("updateUserPositioningAlerts") &&
+      settingsSrc.includes("Alertas P2P:"),
+    "/settings admin panel must expose per-user Alertas P2P toggle and enabled count"
+  );
+});

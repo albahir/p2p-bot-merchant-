@@ -61,10 +61,10 @@ import {
   evaluateCriticalAlertSound,
   parseMerchantNickList,
 } from "@/lib/p2p-positioning";
+import { useTelemetry } from "@/lib/telemetry-context";
 
 const P2P_MERCHANT_NICK_KEY = "p2p_merchant_nick_v1";
 const P2P_POSITIONING_GOAL_KEY = "p2p_positioning_goal_v1";
-const P2P_POSITIONING_ORG_KEY = "p2p_positioning_org_v1";
 const P2P_POSITIONING_HUD_OPEN_KEY = "p2p_positioning_hud_open_v1";
 const P2P_POSITIONING_SOUND_KEY = "p2p_positioning_sound_v1";
 const WS_STALE_FALLBACK_MS = 5500;
@@ -226,7 +226,6 @@ export function P2PWatchBoard({
   const [merchantNick, setMerchantNick] = useState<string>("");
   const [nickDraft, setNickDraft] = useState<string>("");
   const [goalRank, setGoalRank] = useState<PositioningGoalRank>(1);
-  const [ignorePromotedRank, setIgnorePromotedRank] = useState<boolean>(true);
   const [hudOpen, setHudOpen] = useState<boolean>(true);
   const [hudMinimized, setHudMinimized] = useState<boolean>(false);
   const [hudShowAll, setHudShowAll] = useState<boolean>(false);
@@ -281,7 +280,6 @@ export function P2PWatchBoard({
     const rawGoal = Number(window.localStorage.getItem(P2P_POSITIONING_GOAL_KEY));
     const initialGoal: PositioningGoalRank =
       rawGoal === 2 || rawGoal === 3 || rawGoal === 5 ? rawGoal : 1;
-    const initialOrg = window.localStorage.getItem(P2P_POSITIONING_ORG_KEY) !== "0";
     const initialHudOpen = window.localStorage.getItem(P2P_POSITIONING_HUD_OPEN_KEY) !== "0";
     const initialSoundEnabled = window.localStorage.getItem(P2P_POSITIONING_SOUND_KEY) !== "0";
     let initialFollowed: string[] = [];
@@ -301,7 +299,6 @@ export function P2PWatchBoard({
     setMerchantNick(initialNick);
     setNickDraft(initialNick);
     setGoalRank(initialGoal);
-    setIgnorePromotedRank(initialOrg);
     setHudOpen(initialHudOpen);
     setSoundEnabled(initialSoundEnabled);
     setFollowedNicks(initialFollowed);
@@ -337,7 +334,6 @@ export function P2PWatchBoard({
     try {
       window.localStorage.setItem(P2P_MERCHANT_NICK_KEY, merchantNick);
       window.localStorage.setItem(P2P_POSITIONING_GOAL_KEY, String(goalRank));
-      window.localStorage.setItem(P2P_POSITIONING_ORG_KEY, ignorePromotedRank ? "1" : "0");
       window.localStorage.setItem(P2P_POSITIONING_HUD_OPEN_KEY, hudOpen ? "1" : "0");
       window.localStorage.setItem(
         P2P_FOLLOWED_MERCHANTS_KEY,
@@ -346,7 +342,7 @@ export function P2PWatchBoard({
     } catch {
       // Ignorar errores de almacenamiento
     }
-  }, [merchantNick, goalRank, ignorePromotedRank, hudOpen, followedNicks]);
+  }, [merchantNick, goalRank, hudOpen, followedNicks]);
 
   function commitMerchantNick(raw: string) {
     const clean = raw.replace(/\s+/g, " ").trim().slice(0, 80);
@@ -742,7 +738,7 @@ export function P2PWatchBoard({
         resultsByPanelId,
         merchantNick,
         targetRank: goalRank,
-        ignorePromoted: ignorePromotedRank,
+        ignorePromoted: false,
         stepVes: 0.01,
         perspective,
         merchantTier,
@@ -754,7 +750,6 @@ export function P2PWatchBoard({
       resultsByPanelId,
       merchantNick,
       goalRank,
-      ignorePromotedRank,
       perspective,
       merchantTier,
       amountUsdt,
@@ -774,7 +769,8 @@ export function P2PWatchBoard({
     [followedNicks]
   );
   const cleanMerchantNick = ownNicks.length > 0 ? ownNicks[0].toLowerCase() : "";
-  const sessionUser = getCurrentUser();
+  const { user: telemetryUser } = useTelemetry();
+  const sessionUser = telemetryUser ?? getCurrentUser();
   const canUsePositioningAlerts = Boolean(
     sessionUser?.role === "ADMIN" || sessionUser?.can_use_positioning_alerts
   );
@@ -980,10 +976,24 @@ export function P2PWatchBoard({
 
     const myRankPillEl = ownNickSet.size > 0 && panelPos ? (
       panelPos.myRank !== null ? (
-        <span
-          title={panelPos.actionHint}
-          className={`px-1 py-0.5 rounded text-[9px] font-mono font-bold tabular-nums shrink-0 ${
-            panelPos.kind === "MARGIN_ALERT"
+        <button
+          type="button"
+          onClick={() => {
+            const panelEl = panelElementRefs.current[panel.id];
+            const ownCard = panelEl?.querySelector('[data-own-card="true"]');
+            if (ownCard && typeof ownCard.scrollIntoView === "function") {
+              ownCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+            }
+          }}
+          title={
+            canUsePositioningAlerts
+              ? `${panelPos.actionHint} (clic para ir a tu anuncio)`
+              : `Tu anuncio está en posición #${panelPos.myRank} (clic para desplazarte hacia él)`
+          }
+          className={`px-1 py-0.5 rounded text-[9px] font-mono font-bold tabular-nums shrink-0 cursor-pointer hover:brightness-110 ${
+            !canUsePositioningAlerts
+              ? "bg-cyan-400 text-black"
+              : panelPos.kind === "MARGIN_ALERT"
               ? "bg-rose-600 text-white"
               : panelPos.kind === "OUTRANKED" || panelPos.kind === "TIE_OUTRANKED"
               ? "bg-amber-500 text-black"
@@ -991,7 +1001,7 @@ export function P2PWatchBoard({
           }`}
         >
           Tú:#{panelPos.myRank}
-        </span>
+        </button>
       ) : (
         <span
           title="Ninguno de tus nicks aparece en el Top 20 de este filtro"
@@ -1621,6 +1631,7 @@ export function P2PWatchBoard({
               return (
                 <li
                   key={`${panel.id}-${ad.adv_no}-${adIdx}`}
+                  data-own-card={isMine ? "true" : undefined}
                   className={`p2p-ad-card text-xs ${
                     isTwoRow ? "p2p-ad-card-compact space-y-1" : "space-y-1.5"
                   } ${
@@ -2010,9 +2021,8 @@ export function P2PWatchBoard({
           )}
         </div>
 
-        {/* Controles compactos con iconos + tooltips accesibles */}
+        {/* Controles compactos: identidad/marcado para todos; meta/HUD/sonido solo si tiene permiso */}
         <div className="flex items-center gap-1 flex-wrap">
-          {canUsePositioningAlerts && (
           <div className="inline-flex items-center rounded-lg bg-[#151c27] border border-[#313e54] p-0.5 gap-1">
             <label htmlFor="p2p-merchant-nick-input" className="sr-only">
               Tu usuario comerciante Binance P2P
@@ -2044,44 +2054,26 @@ export function P2PWatchBoard({
                 Fijar
               </button>
             )}
-            <label htmlFor="p2p-goal-rank-select" className="sr-only">
-              Posición objetivo
-            </label>
-            <select
-              id="p2p-goal-rank-select"
-              value={goalRank}
-              onChange={(e) => setGoalRank(Number(e.target.value) as PositioningGoalRank)}
-              title="Meta de posicionamiento para calcular recomendación"
-              className="px-1 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] text-[10.5px] font-mono font-bold text-cyan-300 cursor-pointer"
-            >
-              <option value={1}>#1</option>
-              <option value={2}>#2</option>
-              <option value={3}>#3</option>
-              <option value={5}>Top 5</option>
-            </select>
-            <button
-              type="button"
-              aria-pressed={ignorePromotedRank}
-              aria-label={ignorePromotedRank ? "Modo Orgánico (ignora promocionados)" : "Modo Global (incluye promocionados)"}
-              onClick={() => setIgnorePromotedRank((v) => !v)}
-              title={
-                ignorePromotedRank
-                  ? "Orgánico: ignora anuncios promocionados al calcular tu posición (clic para Global)"
-                  : "Global: incluye anuncios promocionados al calcular tu posición (clic para Orgánico)"
-              }
-              className={`px-1.5 py-0.5 rounded text-[10px] font-mono inline-flex items-center gap-0.5 transition-colors cursor-pointer ${
-                ignorePromotedRank
-                  ? "bg-sky-600 text-white font-bold"
-                  : "text-slate-300 hover:text-white"
-              }`}
-            >
-              <span className="material-symbols-outlined text-[13px]" aria-hidden="true">
-                {ignorePromotedRank ? "verified_user" : "public"}
-              </span>
-              <span>{ignorePromotedRank ? "Org." : "All"}</span>
-              <span className="sr-only">{ignorePromotedRank ? "Orgánico" : "Global"}</span>
-            </button>
-            {cleanMerchantNick && (
+            {canUsePositioningAlerts && (
+              <>
+                <label htmlFor="p2p-goal-rank-select" className="sr-only">
+                  Posición objetivo
+                </label>
+                <select
+                  id="p2p-goal-rank-select"
+                  value={goalRank}
+                  onChange={(e) => setGoalRank(Number(e.target.value) as PositioningGoalRank)}
+                  title="Meta de posicionamiento para calcular recomendación"
+                  className="px-1 py-0.5 rounded bg-[#0d121a] border border-[#2d384c] text-[10.5px] font-mono font-bold text-cyan-300 cursor-pointer"
+                >
+                  <option value={1}>#1</option>
+                  <option value={2}>#2</option>
+                  <option value={3}>#3</option>
+                  <option value={5}>Top 5</option>
+                </select>
+              </>
+            )}
+            {canUsePositioningAlerts && cleanMerchantNick && (
               <button
                 type="button"
                 aria-pressed={hudOpen}
@@ -2127,7 +2119,6 @@ export function P2PWatchBoard({
               </button>
             )}
           </div>
-          )}
 
           <div
             role="group"

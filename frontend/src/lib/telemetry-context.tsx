@@ -8,6 +8,7 @@ import {
   User,
   apiRequest,
   getCurrentUser,
+  getMyProfile,
   getSheetsSettings,
   loginTelegramWebApp,
   warmAuthenticatedSession,
@@ -53,6 +54,9 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
 
     if (currentUser) {
       jobs.push(
+        getMyProfile(fresh)
+          .then((freshUser) => setUser(freshUser))
+          .catch(() => {}),
         apiRequest<BotStatus>("/api/bot/status", { fresh, cacheTtlMs: 30_000, priority })
           .then((status) => setBotStatus(status))
           .catch(() => setUser(getCurrentUser()))
@@ -101,13 +105,25 @@ export function TelemetryProvider({ children }: { children: React.ReactNode }) {
     refreshTelemetry(false);
     warmAuthenticatedSession();
 
+    const onFocus = () => {
+      refreshTelemetry(false);
+    };
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocus);
+    }
+
     const interval = setInterval(() => {
       if (typeof document !== "undefined" && document.visibilityState === "visible") {
         refreshTelemetry(false);
       }
-    }, 45_000);
+    }, 30_000);
 
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onFocus);
+      }
+    };
   }, [refreshTelemetry]);
 
   const { isConnected: wsConnected } = useWebSocket((msg) => {

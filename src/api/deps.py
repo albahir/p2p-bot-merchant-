@@ -41,6 +41,8 @@ _USER_SNAPSHOT_FIELDS: tuple[str, ...] = (
     "google_auth_type",
     "preferred_banks_json",
     "bank_balances_json",
+    "binance_nickname",
+    "can_use_positioning_alerts",
     "is_active",
     "created_at",
 )
