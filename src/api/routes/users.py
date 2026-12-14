@@ -273,7 +273,7 @@ def update_user_positioning_alerts(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Usuario con ID {user_id} no encontrado.",
         )
-    user.can_use_positioning_alerts = bool(req.can_use_positioning_alerts)
+    user.can_use_positioning_alerts = bool(req.can_use_positioning_alerts)  # type: ignore[assignment]
     db.commit()
     db.refresh(user)
     invalidate_user_auth_cache(user_id)
