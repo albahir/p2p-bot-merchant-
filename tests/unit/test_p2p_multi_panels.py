@@ -1014,7 +1014,7 @@ def test_proxy_pool_round_robin_and_cooldown(monkeypatch: pytest.MonkeyPatch) ->
         "direct,socks5://warp2:1080,socks5://warp3:1080",
     )
 
-    assert sm_mod.MAX_BAPI_UPSTREAM_CONCURRENCY >= 12
+    assert sm_mod.MAX_BAPI_UPSTREAM_CONCURRENCY >= 24
 
     seq = [sm_mod._get_shared_public_binance_client().proxy_url for _ in range(6)]
     assert seq == [
