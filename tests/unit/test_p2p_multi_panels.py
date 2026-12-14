@@ -1003,3 +1003,33 @@ def test_contabo_shared_executor_per_book_breaker_and_adaptive_ttl(
     assert sm_mod.resolve_bapi_proxy_pool() == ["direct", "socks5://127.0.0.1:40000"]
     sm_mod.reset_panel_runtime_state()
 
+
+def test_proxy_pool_round_robin_and_cooldown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Round-Robin distribuye salidas equitativamente y salta cualquier salida marcada en cooldown."""
+    from src.core import spread_monitor as sm_mod
+
+    sm_mod.reset_panel_runtime_state()
+    monkeypatch.setenv(
+        "P2P_BAPI_PROXY_URLS",
+        "direct,socks5://warp2:1080,socks5://warp3:1080",
+    )
+
+    assert sm_mod.MAX_BAPI_UPSTREAM_CONCURRENCY >= 24
+
+    seq = [sm_mod._get_shared_public_binance_client().proxy_url for _ in range(6)]
+    assert seq == [
+        None,
+        "socks5://warp2:1080",
+        "socks5://warp3:1080",
+        None,
+        "socks5://warp2:1080",
+        "socks5://warp3:1080",
+    ]
+
+    # Penalizamos warp2 -> las siguientes rondas deben saltarlo y usar solo direct y warp3
+    sm_mod._mark_proxy_rate_limited("socks5://warp2:1080", cooldown_seconds=10.0)
+    seq_healthy = [sm_mod._get_shared_public_binance_client().proxy_url for _ in range(4)]
+    assert "socks5://warp2:1080" not in seq_healthy
+    assert set(seq_healthy) == {None, "socks5://warp3:1080"}
+    sm_mod.reset_panel_runtime_state()
+
