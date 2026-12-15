@@ -57,6 +57,10 @@ def list_orders(
         Query(pattern="^(date_desc|date_asc|amount_desc|amount_asc|price_desc|price_asc)$"),
     ] = "date_desc",
     search: Annotated[str | None, Query(description="Búsqueda por número de orden, contraparte o banco")] = None,
+    bank_reconciliation: Annotated[
+        str | None,
+        Query(pattern="^(ALL|RECONCILED|UNRECONCILED)$", description="Estado de conciliación bancaria"),
+    ] = None,
 ) -> OrderListResponse:
     """Retorna el listado paginado y filtrado de órdenes registradas por el operador autenticado."""
     try:
@@ -83,6 +87,7 @@ def list_orders(
         min_amount=min_amount,
         max_amount=max_amount,
         sort_by=sort_by,
+        bank_reconciliation=bank_reconciliation,
     )
     comp_count, vol_usdt, vol_ves, avg_px = repo.get_completed_aggregates(
         trade_type=trade_type,
@@ -94,6 +99,7 @@ def list_orders(
         payment_method=payment_method,
         min_amount=min_amount,
         max_amount=max_amount,
+        bank_reconciliation=bank_reconciliation,
     )
 
     page_order_nums = [str(o.order_number) for o in items if getattr(o, "order_number", None)]

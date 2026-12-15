@@ -622,8 +622,9 @@ class PDFReporter:
         draw_table_header(mayor_headers)
 
         fallback_names = {
-            "1.1.01": "Banco Nacional VES",
+            "1.1.01": "Bancos Nacionales (VES)",
             "1.1.05": "Activos Criptograficos - USDT",
+            "1.1.09": "Egresos Bancarios por Conciliar",
             "5.2.01": "Gastos Financieros - Comisiones Bancarias",
             "5.1.02": "Gastos Operativos - Comisiones Binance P2P",
         }

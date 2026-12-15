@@ -1,0 +1,9 @@
+# Tasks 030: Continuidad Contable Mensual, Filtros Operativos, Nomenclatura VEN-NIF y Conciliación Multi-Banco / N-a-1
+
+- [x] T-030.1 Crear especificación formal `SPEC-030` (`spec.md`, `plan.md`, `tasks.md`) bajo `.specify/specs/030-continuity-filters-vennif-reconciliation/`
+- [x] T-030.2 Escribir suite TDD en rojo (`tests/unit/test_spec030_continuity_nomenclature_reconciliation.py` y pruebas frontend en `frontend/tests/`) cubriendo arrastre automático USDT+Bancos sin doble conteo PEPS, nomenclatura `1.1.01`/`3.1.01`/`1.1.09`, detección automática de traspasos BDV<->Mercantil, cruce N-a-1 y filtros/paginación
+- [x] T-030.3 Implementar esquema (`is_manual_opening`, `carried_from_period`), migración idempotente y motor `src/reporting/period_continuity.py` + integración en `accounting_engine.py`, `fiscal_reconciler.py`, `accounting.py` y `fiscal.py` (cero doble conteo FIFO)
+- [x] T-030.4 Implementar nomenclatura VEN-NIF (`1.1.01 Bancos Nacionales (VES)`, `3.1.01` dinámica Persona Natural vs Jurídica, `1.1.09 Egresos Bancarios por Conciliar` con retrocompatibilidad `5.2.02`) en `accounting_engine.py` y exportadores
+- [ ] T-030.5 Implementar detección automática de traspasos propios multi-banco (`±24h`, `≤ Bs. 0,05`, `0` comisión) y conciliación fraccionada N-a-1 sin duplicar `6.1.01`/`5.1.02` en `statement_importer.py`, `accounting_engine.py`, `accounting.py` y `StatementImportModal`
+- [ ] T-030.6 Implementar filtros operativos y paginación en `Libro Diario` (`50` asientos/pág + atajo `2.1.09`/`1.1.09`/`5.2.02`), `Movimientos USDT`, `StatementImportModal`, `/orders` (`bank_reconciliation`) y badge `"Arrastrado de ..."` en `/accounting`
+- [ ] T-030.7 Ejecutar verificación completa (`pytest`, `ruff`, `mypy`, `npm test`, `tsc`, `eslint`, `next build`), auditorías `venezuela-tax-cpa` y `security-review`, y actualizar `MEMORY.md` + `tasks.md`

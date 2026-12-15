@@ -5,6 +5,7 @@ export type StatementFilterTab =
   | "UNMATCHED"
   | "MATCHED"
   | "FEES"
+  | "TRANSFERS"
   | "MISMATCH"
   | "DUPLICATES";
 
@@ -27,6 +28,7 @@ export interface StatementFiltersState {
   query: string;
   movementType: StatementMovementFilter;
   paymentMethod: string;
+  bank?: string;
   action: StatementActionFilter;
   dateFrom: string;
   dateTo: string;
@@ -69,6 +71,7 @@ export function createDefaultStatementFilters(): StatementFiltersState {
     query: "",
     movementType: "ALL",
     paymentMethod: "ALL",
+    bank: "ALL",
     action: "ALL",
     dateFrom: "",
     dateTo: "",
@@ -148,6 +151,7 @@ export function countActiveExtraFilters(filters: StatementFiltersState): number 
   let count = 0;
   if (filters.movementType !== "ALL") count += 1;
   if (filters.paymentMethod !== "ALL") count += 1;
+  if (filters.bank && filters.bank !== "ALL") count += 1;
   if (filters.action !== "ALL") count += 1;
   if (filters.dateFrom.trim() !== "") count += 1;
   if (filters.dateTo.trim() !== "") count += 1;
@@ -178,6 +182,8 @@ function matchesFilterTab(
       return row.selectedAction === "P2P_MATCH";
     case "FEES":
       return row.selectedAction === "BANK_FEE";
+    case "TRANSFERS":
+      return row.selectedAction === "INTERNAL_TRANSFER";
     case "MISMATCH":
       return row.balance_ok === false;
     case "DUPLICATES":
@@ -210,6 +216,8 @@ function buildSearchHaystack(row: StatementFilterableRow): string {
       formatStatementPaymentMethod(row.payment_method),
       row.selectedOrder,
       row.third_party_detail || "",
+      row.matched_transfer_bank || "",
+      row.transfer_badge || "",
       row.notes || "",
     ].join(" ")
   );
@@ -243,6 +251,16 @@ export function filterAndSortStatementRows<T extends StatementFilterableRow>(
     }
     if (filters.action !== "ALL" && row.selectedAction !== filters.action) {
       return false;
+    }
+    if (filters.bank && filters.bank !== "ALL") {
+      const bankNeedle = normalizeSearchText(filters.bank);
+      const rowBankHay = normalizeSearchText(
+        `${row.matched_transfer_bank || ""} ${row.transfer_badge || ""} ${row.concept} ${row.notes || ""}`
+      );
+      const isBdv = bankNeedle.includes("venezuela") || bankNeedle === "bdv";
+      if (isBdv ? !(rowBankHay.includes("venezuela") || rowBankHay.includes("bdv")) : !rowBankHay.includes(bankNeedle)) {
+        return false;
+      }
     }
     if (dateFrom || dateTo) {
       const isoDate = (row.date_vet || "").trim().slice(0, 10);

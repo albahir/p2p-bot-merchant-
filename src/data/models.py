@@ -189,6 +189,8 @@ class AccountingPeriodBalance(Base):
     actual_final_usdt = Column(Float, nullable=True)
     actual_final_banks_json = Column(Text, nullable=True)  # {"Banesco": 62000.0, ...}
     is_closed = Column(Boolean, default=False, nullable=False)
+    is_manual_opening = Column(Boolean, default=False, nullable=False)
+    carried_from_period = Column(String(16), nullable=True)
     updated_at = Column(
         DateTime,
         default=lambda: datetime.now(UTC),

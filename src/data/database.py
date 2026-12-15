@@ -106,6 +106,8 @@ def init_db() -> None:
         ],
         "accounting_period_balances": [
             ("cutoff_start_date", "DATE"),
+            ("is_manual_opening", "BOOLEAN DEFAULT FALSE"),
+            ("carried_from_period", "VARCHAR(16)"),
         ],
         "app_users": [
             ("full_name", "VARCHAR(120)"),
@@ -175,6 +177,11 @@ def init_db() -> None:
     for backfill_sql in (
         "UPDATE wallet_movements SET classification_status = 'CLASSIFIED' WHERE classification_status IS NULL",
         "UPDATE wallet_movements SET igtf_applicable = FALSE WHERE igtf_applicable IS NULL",
+        (
+            "UPDATE accounting_period_balances SET is_manual_opening = TRUE "
+            "WHERE is_manual_opening IS NULL AND COALESCE(initial_usdt, 0) > 0"
+        ),
+        "UPDATE accounting_period_balances SET is_manual_opening = FALSE WHERE is_manual_opening IS NULL",
     ):
         try:
             with engine.connect() as conn:

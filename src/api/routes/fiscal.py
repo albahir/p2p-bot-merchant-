@@ -203,6 +203,9 @@ def get_fiscal_summary(
         reconciler = FiscalReconciler(db_session=db, bcv_service=bcv_svc, user_id=uid)
         from decimal import ROUND_HALF_EVEN, Decimal
 
+        from src.reporting.period_continuity import resolve_period_opening
+        from src.reporting.tax_engine import TaxLot
+
         has_custom_slice = bool(
             all_time
             or start_dt is not None
@@ -213,16 +216,30 @@ def get_fiscal_summary(
             or max_amount is not None
             or (search and search.strip())
         )
-        cfg_q = db.query(AccountingPeriodBalance).filter(AccountingPeriodBalance.period == period)
-        if uid is not None:
-            cfg_q = cfg_q.filter(AccountingPeriodBalance.user_id == uid)
-        cfg_row = None if has_custom_slice else cfg_q.first()
-        cutoff_dt = cfg_row.cutoff_start_date if cfg_row is not None else None
+        resolved_opening = None
+        if not has_custom_slice and "-" in period:
+            try:
+                p_year_s, p_month_s = period.split("-", 1)
+                resolved_opening = resolve_period_opening(
+                    db,
+                    current_user,
+                    int(p_year_s),
+                    int(p_month_s),
+                    cost_method=cost_method,
+                )
+            except (ValueError, TypeError):
+                resolved_opening = None
 
+        cutoff_dt = resolved_opening.cutoff_start_date if resolved_opening is not None else None
+
+        eff_init_lots: list[TaxLot] | None = None
         if isinstance(initial_balance, (int, float)) and float(initial_balance) > 0.0:
             eff_initial_balance: float | None = float(initial_balance)
-        elif cfg_row is not None and float(cfg_row.initial_usdt or 0.0) > 0.0:
-            eff_initial_balance = float(cfg_row.initial_usdt)
+            if resolved_opening is not None and abs(float(initial_balance) - float(resolved_opening.initial_usdt)) <= 1e-4:
+                eff_init_lots = resolved_opening.initial_lots
+        elif resolved_opening is not None and float(resolved_opening.initial_usdt or 0.0) > 0.0:
+            eff_initial_balance = float(resolved_opening.initial_usdt)
+            eff_init_lots = resolved_opening.initial_lots
         elif initial_balance is not None:
             eff_initial_balance = float(initial_balance)
         else:
@@ -230,8 +247,13 @@ def get_fiscal_summary(
 
         eff_init_bcv: float | None = None
         eff_init_cost_ves: float | None = None
-        if cfg_row is not None and eff_initial_balance and eff_initial_balance > 0.0:
-            cost_ves_dec = Decimal(str(float(cfg_row.initial_usdt_cost_ves or 0.0))).quantize(
+        raw_cost_ves = (
+            float(resolved_opening.initial_usdt_cost_ves or 0.0)
+            if resolved_opening is not None
+            else 0.0
+        )
+        if raw_cost_ves > 0.0 and eff_initial_balance and eff_initial_balance > 0.0:
+            cost_ves_dec = Decimal(str(raw_cost_ves)).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_EVEN
             )
             if cost_ves_dec > Decimal("0.00"):
@@ -245,7 +267,7 @@ def get_fiscal_summary(
             initial_usdt_cost_ves=eff_init_cost_ves,
             actual_final_balance=actual_final_balance,
             cost_method=cost_method,
-            cutoff_start_date=cutoff_dt,  # type: ignore[arg-type]
+            cutoff_start_date=cutoff_dt,
             date_from_dt=start_dt,
             date_to_dt=end_dt,
             payment_method_filter=payment_method,
@@ -255,6 +277,7 @@ def get_fiscal_summary(
             max_amount=max_amount,
             search=search,
             order_status=order_status,
+            initial_lots_override=eff_init_lots,
         )
         bcv_val = bcv_svc.fetch_current_rate() or 0.0
         return _to_fiscal_response(res, bcv_val)

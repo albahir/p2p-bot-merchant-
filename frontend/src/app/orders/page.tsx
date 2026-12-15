@@ -128,6 +128,7 @@ export default function OrdersPage() {
   const [maxAmount, setMaxAmount] = useState<string>("");
   const [sortBy, setSortBy] = useState<OrderSortBy>("date_desc");
   const [searchQuery, setSearchQuery] = useState<string>("");
+  const [bankReconFilter, setBankReconFilter] = useState<"ALL" | "RECONCILED" | "UNRECONCILED">("ALL");
   const [costMethod, setCostMethod] = useState<CostMethod>("FIFO");
   const [syncDays, setSyncDays] = useState<number>(30);
 
@@ -158,7 +159,8 @@ export default function OrdersPage() {
         minAmount.trim() ||
         maxAmount.trim() ||
         sortBy !== "date_desc" ||
-        searchQuery.trim()
+        searchQuery.trim() ||
+        bankReconFilter !== "ALL"
     );
   }, [
     tradeFilter,
@@ -170,6 +172,7 @@ export default function OrdersPage() {
     maxAmount,
     sortBy,
     searchQuery,
+    bankReconFilter,
   ]);
 
   function handleResetFilters() {
@@ -184,6 +187,7 @@ export default function OrdersPage() {
     setMaxAmount("");
     setSortBy("date_desc");
     setSearchQuery("");
+    setBankReconFilter("ALL");
   }
 
   function handleApplyDatePreset(preset: DatePreset) {
@@ -240,6 +244,7 @@ export default function OrdersPage() {
             page_size: pageSize,
             ...sharedFilters,
             sort_by: sortBy,
+            bank_reconciliation: bankReconFilter,
             fresh: opts?.fresh,
           }),
           getFiscalSummary(undefined, undefined, undefined, apiMethod, {
@@ -290,6 +295,7 @@ export default function OrdersPage() {
       maxAmount,
       sortBy,
       searchQuery,
+      bankReconFilter,
       costMethod,
     ]
   );
@@ -1030,6 +1036,21 @@ export default function OrdersPage() {
                   </button>
                 ))}
               </div>
+
+              {/* Selector Estado de Conciliación Bancaria (SPEC-030) */}
+              <select
+                aria-label="Filtrar por estado de conciliación bancaria"
+                value={bankReconFilter}
+                onChange={(e) => {
+                  setPage(1);
+                  setBankReconFilter(e.target.value as "ALL" | "RECONCILED" | "UNRECONCILED");
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container border border-[#1e2430] text-xs font-mono text-slate-200 focus:border-primary-container focus:outline-hidden w-full sm:w-auto"
+              >
+                <option value="ALL">Conciliación: Todas</option>
+                <option value="RECONCILED">Conciliadas con banco</option>
+                <option value="UNRECONCILED">Sin conciliar con banco</option>
+              </select>
 
               {/* Selector Método Fiscal PEPS / Costo Promedio */}
               <div className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] grid grid-cols-2 sm:flex items-center text-xs font-mono w-full sm:w-auto">

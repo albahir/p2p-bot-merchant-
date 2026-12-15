@@ -183,6 +183,7 @@ class FiscalReconciler:
         max_amount: float | None = None,
         search: str | None = None,
         order_status: str | None = None,
+        initial_lots_override: list[TaxLot] | None = None,
     ) -> FiscalReconciliationResult:
         """Calcula las 6 piezas fiscales para el período mensual especificado (o filtro personalizado)."""
         start_dt, end_dt = self._parse_period_dates(period, cutoff_start_date=cutoff_start_date)
@@ -255,11 +256,14 @@ class FiscalReconciler:
             tcmv_rate = float(initial_bcv_rate)
 
         # Obtener órdenes para FIFO/AVG (cronológicas desde inicio del corte/historia hasta eff_end_dt)
-        history_start_dt = (
-            eff_start_dt
-            if (eff_start_dt is not None and (not has_custom_slice or (initial_balance > 0.0 and not all_time)))
-            else None
-        )
+        if initial_lots_override is not None:
+            history_start_dt = eff_start_dt
+        else:
+            history_start_dt = (
+                eff_start_dt
+                if (eff_start_dt is not None and (not has_custom_slice or (initial_balance > 0.0 and not all_time)))
+                else None
+            )
         history_orders = [
             o
             for o in self.order_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
@@ -452,9 +456,19 @@ class FiscalReconciler:
         )
         unreconciled_buy_orders_count = max(0, len(p2p_buys) - reconciled_buy_orders_count)
 
-        # Cálculo ISLR mediante FIFO o Costo Promedio con inventario inicial
+        # Cálculo ISLR mediante FIFO o Costo Promedio con inventario inicial (sin duplicar lotes heredados)
         initial_lots: list[TaxLot] = []
-        if initial_balance > 0:
+        if initial_lots_override is not None:
+            initial_lots = [
+                TaxLot(
+                    crypto_amount=float(l.crypto_amount),
+                    total_cost_fiat=float(l.total_cost_fiat),
+                    unit_cost_fiat=float(l.unit_cost_fiat),
+                )
+                for l in initial_lots_override
+                if float(l.crypto_amount or 0.0) > 1e-8
+            ]
+        elif initial_balance > 0:
             init_cost = (
                 float(initial_usdt_cost_ves)
                 if (initial_usdt_cost_ves is not None and float(initial_usdt_cost_ves) > 0.0)

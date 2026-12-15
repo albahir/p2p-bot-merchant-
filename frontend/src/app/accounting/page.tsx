@@ -50,6 +50,20 @@ import {
   syncSheetsNow,
   uploadVoucherFile,
 } from "@/lib/api";
+import {
+  createDefaultJournalFilters,
+  createDefaultWalletFilters,
+  filterJournalEntries,
+  filterWalletMovements,
+  paginateJournalGroups,
+  summarizeJournalEntries,
+  type JournalAccountFilter,
+  type JournalFiltersState,
+  type WalletChannelFilter,
+  type WalletDirectionFilter,
+  type WalletFiltersState,
+  type WalletStatusFilter,
+} from "@/lib/accounting-filters";
 
 type AccountingTab = "JOURNAL" | "LEDGER" | "FISCAL_6" | "WALLET";
 
@@ -312,6 +326,30 @@ export default function AccountingPage() {
     journalStatus === "verified" && journalScopeKey === currentJournalScopeKey;
   const journalEntries =
     journalScopeKey === currentJournalScopeKey ? rawJournalEntries : [];
+  const [journalFilters, setJournalFilters] = useState<JournalFiltersState>(() =>
+    createDefaultJournalFilters()
+  );
+  const [journalPage, setJournalPage] = useState<number>(1);
+  const [walletFilters, setWalletFilters] = useState<WalletFiltersState>(() =>
+    createDefaultWalletFilters()
+  );
+  const filteredJournalEntries = filterJournalEntries(journalEntries, journalFilters);
+  const journalFilterSummary = summarizeJournalEntries(filteredJournalEntries);
+  const paginatedJournal = paginateJournalGroups(filteredJournalEntries, journalPage, 50);
+  const hasJournalFilters = Boolean(
+    journalFilters.query.trim() ||
+      journalFilters.accountFilter !== "ALL" ||
+      journalFilters.bankFilter !== "ALL" ||
+      journalFilters.dateFrom ||
+      journalFilters.dateTo
+  );
+  const filteredWalletMovements = filterWalletMovements(walletMovements, walletFilters);
+  const hasWalletFilters = Boolean(
+    walletFilters.query.trim() ||
+      walletFilters.status !== "ALL" ||
+      walletFilters.direction !== "ALL" ||
+      walletFilters.channel !== "ALL"
+  );
   const hasSealedJournal = !isJournalVerifiedForSelection || journalEntries.length > 0;
   const loadAccountingDataRef = useRef<(cutoffOverride?: string) => Promise<void>>(async () => {});
 
@@ -1359,8 +1397,8 @@ export default function AccountingPage() {
                 {periodConfig?.is_historical_month ? "HISTÓRICO" : "EN CURSO"}
               </span>
               {periodConfig?.source === "carried_over" && periodConfig.carried_from && (
-                <span className="text-[10px] font-mono text-slate-300 bg-surface-container border border-[#283140] px-2 py-0.5 rounded-md">
-                  Saldo heredado de {periodConfig.carried_from}
+                <span className="text-[10px] font-mono text-secondary bg-secondary/10 border border-secondary/35 px-2 py-0.5 rounded-md">
+                  Arrastrado de {periodConfig.carried_from}
                 </span>
               )}
               {periodConfig && periodConfig.bcv_day1_rate > 0 && (
@@ -1985,18 +2023,173 @@ export default function AccountingPage() {
             aria-hidden={activeTab !== "JOURNAL"}
             className={`spa-tab-panel ${activeTab === "JOURNAL" ? "" : "inactive"}`}
           >
+            {/* Barra de Filtros Operativos, Atajo 2.1.09/1.1.09/5.2.02 y Paginación (SPEC-030) */}
+            <div className="p-3.5 border-b border-[#1e2430] bg-surface-container/40 space-y-2.5 text-xs font-mono">
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="search"
+                  aria-label="Buscar en Libro Diario por asiento, referencia, concepto o titular"
+                  value={journalFilters.query}
+                  onChange={(e) => {
+                    setJournalFilters((prev) => ({ ...prev, query: e.target.value }));
+                    setJournalPage(1);
+                  }}
+                  placeholder="Buscar #asiento, Ref:, u1:PAY:, concepto o titular..."
+                  className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white flex-1 min-w-[200px]"
+                />
+                <select
+                  aria-label="Filtrar Libro Diario por cuenta contable"
+                  value={journalFilters.accountFilter}
+                  onChange={(e) => {
+                    setJournalFilters((prev) => ({
+                      ...prev,
+                      accountFilter: e.target.value as JournalAccountFilter,
+                    }));
+                    setJournalPage(1);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
+                >
+                  <option value="ALL">Todas las cuentas</option>
+                  <option value="1.1.01">1.1.01 Bancos</option>
+                  <option value="1.1.05">1.1.05 USDT</option>
+                  <option value="4.1.01">4.1.01 Ventas P2P</option>
+                  <option value="6.1.01">6.1.01 Costo PEPS</option>
+                  <option value="5.1.02">5.1.02 Comisiones Binance</option>
+                  <option value="5.2.01">5.2.01 Comisiones Bancarias</option>
+                  <option value="CRYPTO_EXPENSES">5.2.03 / 5.2.04 Gastos/Pagos Cripto</option>
+                  <option value="EQUITY">3.1.01 / 3.1.02 Patrimonio</option>
+                  <option value="UNIDENTIFIED">2.1.09 / 1.1.09 / 5.2.02 Por identificar</option>
+                </select>
+                <select
+                  aria-label="Filtrar Libro Diario por banco"
+                  value={journalFilters.bankFilter}
+                  onChange={(e) => {
+                    setJournalFilters((prev) => ({ ...prev, bankFilter: e.target.value }));
+                    setJournalPage(1);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
+                >
+                  <option value="ALL">Todos los bancos</option>
+                  <option value="Banco de Venezuela">Banco de Venezuela</option>
+                  <option value="Mercantil">Mercantil</option>
+                  <option value="Banesco">Banesco</option>
+                </select>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="date"
+                    aria-label="Libro Diario fecha desde VET"
+                    value={journalFilters.dateFrom}
+                    onChange={(e) => {
+                      setJournalFilters((prev) => ({ ...prev, dateFrom: e.target.value }));
+                      setJournalPage(1);
+                    }}
+                    className="px-2 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white [color-scheme:dark]"
+                  />
+                  <span className="text-slate-500">a</span>
+                  <input
+                    type="date"
+                    aria-label="Libro Diario fecha hasta VET"
+                    value={journalFilters.dateTo}
+                    onChange={(e) => {
+                      setJournalFilters((prev) => ({ ...prev, dateTo: e.target.value }));
+                      setJournalPage(1);
+                    }}
+                    className="px-2 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-[11px] text-white [color-scheme:dark]"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setJournalFilters((prev) => ({
+                      ...prev,
+                      accountFilter:
+                        prev.accountFilter === "UNIDENTIFIED" ? "ALL" : "UNIDENTIFIED",
+                    }));
+                    setJournalPage(1);
+                  }}
+                  className={`px-2.5 py-1.5 rounded-lg border text-[11px] cursor-pointer transition-colors ${
+                    journalFilters.accountFilter === "UNIDENTIFIED"
+                      ? "bg-amber-500/20 border-amber-400/50 text-amber-200 font-bold"
+                      : "bg-surface-container border-[#283140] text-slate-300 hover:text-white"
+                  }`}
+                >
+                  Partidas por identificar (2.1.09 / 1.1.09 / 5.2.02)
+                </button>
+                {hasJournalFilters && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setJournalFilters(createDefaultJournalFilters());
+                      setJournalPage(1);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-surface-container border border-[#2a3140] text-slate-300 hover:text-white text-[11px] cursor-pointer"
+                  >
+                    Limpiar filtros
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 tabular-nums">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span>
+                    Líneas: <strong className="text-white">{journalFilterSummary.linesCount}</strong>{" "}
+                    ({journalFilterSummary.entriesCount} asientos)
+                  </span>
+                  <span>
+                    Debe:{" "}
+                    <strong className="text-slate-100">
+                      Bs. {journalFilterSummary.totalDebit.toFixed(2)}
+                    </strong>
+                  </span>
+                  <span>
+                    Haber:{" "}
+                    <strong className="text-slate-200">
+                      Bs. {journalFilterSummary.totalCredit.toFixed(2)}
+                    </strong>
+                  </span>
+                </div>
+                {paginatedJournal.totalPages > 1 && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      disabled={paginatedJournal.page <= 1}
+                      onClick={() => setJournalPage((p) => Math.max(1, p - 1))}
+                      className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] text-slate-200 disabled:opacity-40 cursor-pointer"
+                    >
+                      Anterior
+                    </button>
+                    <span className="text-slate-300">
+                      Pág. {paginatedJournal.page} / {paginatedJournal.totalPages}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={paginatedJournal.page >= paginatedJournal.totalPages}
+                      onClick={() =>
+                        setJournalPage((p) => Math.min(paginatedJournal.totalPages, p + 1))
+                      }
+                      className="px-2 py-1 rounded bg-surface-container border border-[#1e2430] text-slate-200 disabled:opacity-40 cursor-pointer"
+                    >
+                      Siguiente
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
             {/* Tarjetas compactas móvil (< md) */}
             <div className="md:hidden divide-y divide-[#1e2430]/70 text-xs">
               {loading ? (
                 <div className="py-10 text-center text-slate-400 font-mono">
                   Cargando asientos...
                 </div>
-              ) : journalEntries.length === 0 ? (
+              ) : paginatedJournal.items.length === 0 ? (
                 <div className="py-10 text-center text-slate-400 font-mono">
-                  Sin asientos en este mes.
+                  {hasJournalFilters
+                    ? "Ningún asiento coincide con los filtros."
+                    : "Sin asientos en este mes."}
                 </div>
               ) : (
-                journalEntries.map((entry, idx) => (
+                paginatedJournal.items.map((entry, idx) => (
                   <div
                     key={`mob-${entry.entry_number}-${entry.account_code}-${idx}`}
                     className="p-3.5 space-y-2"
@@ -2064,14 +2257,16 @@ export default function AccountingPage() {
                         Cargando asientos...
                       </td>
                     </tr>
-                  ) : journalEntries.length === 0 ? (
+                  ) : paginatedJournal.items.length === 0 ? (
                     <tr>
                       <td colSpan={5} className="py-10 text-center text-slate-400 font-mono">
-                        Sin asientos en este mes.
+                        {hasJournalFilters
+                          ? "Ningún asiento coincide con los filtros."
+                          : "Sin asientos en este mes."}
                       </td>
                     </tr>
                   ) : (
-                    journalEntries.map((entry, idx) => (
+                    paginatedJournal.items.map((entry, idx) => (
                       <tr
                         key={`${entry.entry_number}-${entry.account_code}-${idx}`}
                         className="hover:bg-surface-container/70 transition-colors"
@@ -2166,7 +2361,14 @@ export default function AccountingPage() {
                   <tr className="border-b border-[#1e2430] bg-surface-container/95 text-[10px] font-mono uppercase tracking-wider text-slate-400">
                     <th scope="col" className="py-3 px-4">Código</th>
                     <th scope="col" className="py-3 px-4">Cuenta Mayor</th>
-                    <th scope="col" className="py-3 px-4 text-right">Saldo Inicial</th>
+                    <th scope="col" className="py-3 px-4 text-right">
+                      <div>Saldo Inicial</div>
+                      {periodConfig?.source === "carried_over" && periodConfig.carried_from && (
+                        <div className="text-[9px] text-secondary normal-case font-normal">
+                          Arrastrado de {periodConfig.carried_from}
+                        </div>
+                      )}
+                    </th>
                     <th scope="col" className="py-3 px-4 text-right">Total Debe</th>
                     <th scope="col" className="py-3 px-4 text-right">Total Haber</th>
                     <th scope="col" className="py-3 px-4 text-right">Saldo Final</th>
@@ -2316,6 +2518,13 @@ export default function AccountingPage() {
                   <div className="text-[10px] font-mono uppercase text-slate-400 truncate">
                     {piece.title}
                   </div>
+                  {piece.title.startsWith("1.") &&
+                    periodConfig?.source === "carried_over" &&
+                    periodConfig.carried_from && (
+                      <div className="text-[9px] font-mono text-secondary mt-0.5">
+                        Arrastrado de {periodConfig.carried_from}
+                      </div>
+                    )}
                   <div
                     className={`mt-1.5 sm:mt-2 text-base sm:text-lg font-mono font-bold tabular-nums truncate ${piece.tone}`}
                   >
@@ -2507,14 +2716,85 @@ export default function AccountingPage() {
               );
             })()}
 
+            {/* Filtros rápidos de Movimientos USDT (SPEC-030) */}
+            <div className="p-3 border-b border-[#1e2430] bg-surface-container/35 flex flex-wrap items-center gap-2 text-xs font-mono">
+              <input
+                type="search"
+                aria-label="Buscar movimientos USDT por contraparte, detalle o txid"
+                value={walletFilters.query}
+                onChange={(e) =>
+                  setWalletFilters((prev) => ({ ...prev, query: e.target.value }))
+                }
+                placeholder="Buscar contraparte, detalle o txid..."
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white flex-1 min-w-[180px]"
+              />
+              <select
+                aria-label="Filtrar movimientos USDT por estado"
+                value={walletFilters.status}
+                onChange={(e) =>
+                  setWalletFilters((prev) => ({
+                    ...prev,
+                    status: e.target.value as WalletStatusFilter,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
+              >
+                <option value="ALL">Estado: Todos</option>
+                <option value="PENDING">Pendientes por clasificar</option>
+                <option value="CLASSIFIED">Clasificados</option>
+              </select>
+              <select
+                aria-label="Filtrar movimientos USDT por sentido"
+                value={walletFilters.direction}
+                onChange={(e) =>
+                  setWalletFilters((prev) => ({
+                    ...prev,
+                    direction: e.target.value as WalletDirectionFilter,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
+              >
+                <option value="ALL">Sentido: Todos</option>
+                <option value="DEPOSIT">Entradas (+)</option>
+                <option value="WITHDRAWAL">Salidas (-)</option>
+              </select>
+              <select
+                aria-label="Filtrar movimientos USDT por canal"
+                value={walletFilters.channel}
+                onChange={(e) =>
+                  setWalletFilters((prev) => ({
+                    ...prev,
+                    channel: e.target.value as WalletChannelFilter,
+                  }))
+                }
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
+              >
+                <option value="ALL">Canal: Todos</option>
+                <option value="BINANCE_PAY">Binance Pay</option>
+                <option value="ONCHAIN">On-chain TRC20/BSC</option>
+                <option value="MANUAL">Manual</option>
+              </select>
+              {hasWalletFilters && (
+                <button
+                  type="button"
+                  onClick={() => setWalletFilters(createDefaultWalletFilters())}
+                  className="px-2.5 py-1.5 rounded-lg bg-surface-container border border-[#2a3140] text-slate-300 hover:text-white text-[11px] cursor-pointer"
+                >
+                  Limpiar
+                </button>
+              )}
+            </div>
+
             {/* Tarjetas compactas móvil (< md) */}
             <div className="md:hidden divide-y divide-[#1e2430]/70 text-xs">
-              {walletMovements.length === 0 ? (
+              {filteredWalletMovements.length === 0 ? (
                 <div className="py-10 px-4 text-center text-slate-400 font-mono">
-                  Sin transferencias Binance Pay, depósitos ni salidas en Binance en este período.
+                  {hasWalletFilters
+                    ? "Ningún movimiento USDT coincide con los filtros."
+                    : "Sin transferencias Binance Pay, depósitos ni salidas en Binance en este período."}
                 </div>
               ) : (
-                walletMovements.map((wm) => {
+                filteredWalletMovements.map((wm) => {
                   const isDeposit = wm.movement_type === "DEPOSIT";
                   const channelLabel = WALLET_CHANNEL_LABELS[wm.channel] ?? wm.channel;
                   return (
@@ -2625,14 +2905,16 @@ export default function AccountingPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#1e2430]/70 text-xs">
-                  {walletMovements.length === 0 ? (
+                  {filteredWalletMovements.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="py-10 text-center text-slate-400 font-mono">
-                        Sin transferencias Binance Pay, depósitos ni salidas en Binance en este período.
+                        {hasWalletFilters
+                          ? "Ningún movimiento USDT coincide con los filtros."
+                          : "Sin transferencias Binance Pay, depósitos ni salidas en Binance en este período."}
                       </td>
                     </tr>
                   ) : (
-                    walletMovements.map((wm) => {
+                    filteredWalletMovements.map((wm) => {
                       const isDeposit = wm.movement_type === "DEPOSIT";
                       const channelLabel = WALLET_CHANNEL_LABELS[wm.channel] ?? wm.channel;
                       return (

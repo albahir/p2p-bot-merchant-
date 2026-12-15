@@ -328,6 +328,9 @@ class ParsedStatementRow:
     source_page_idx: int | None = None
     third_party_alert: bool = False
     third_party_detail: str | None = None
+    matched_transfer_bank: str | None = None
+    matched_transfer_voucher_id: int | None = None
+    transfer_badge: str | None = None
 
 
 @dataclass
@@ -4126,6 +4129,8 @@ class BankStatementImporter:
         fee_count = 0
         unmatched_count = 0
         used_order_numbers: set[str] = set()
+        used_transfer_voucher_ids: set[int] = set()
+        norm_stmt_bank = normalize_bank_name(preview.bank_name)
 
         for row in preview.rows:
             # 1. Deduplicación contra BankVoucher existentes del mismo usuario (O(1) por referencia)
@@ -4177,8 +4182,31 @@ class BankStatementImporter:
                 )
                 match_count += 1
             else:
-                row.suggested_action = "P2P_UNMATCHED"
-                unmatched_count += 1
+                transfer_match = self._find_interbank_transfer_match(
+                    row=row,
+                    norm_stmt_bank=norm_stmt_bank,
+                    existing_vouchers=existing_vouchers,
+                    used_transfer_voucher_ids=used_transfer_voucher_ids,
+                )
+                if transfer_match is not None:
+                    v_match, other_bank_label = transfer_match
+                    if v_match.id is not None:
+                        used_transfer_voucher_ids.add(int(v_match.id))
+                    src_b, dst_b = (
+                        (other_bank_label, preview.bank_name)
+                        if row.movement_type == "CREDIT"
+                        else (preview.bank_name, other_bank_label)
+                    )
+                    badge_txt = f"Traspaso propio detectado ({src_b} -> {dst_b})"
+                    row.suggested_action = "INTERNAL_TRANSFER"
+                    row.bank_fee_ves = 0.0
+                    row.matched_transfer_bank = other_bank_label
+                    row.matched_transfer_voucher_id = int(v_match.id) if v_match.id is not None else None
+                    row.transfer_badge = badge_txt
+                    row.notes = badge_txt
+                else:
+                    row.suggested_action = "P2P_UNMATCHED"
+                    unmatched_count += 1
 
         preview.duplicate_count = dup_count
         preview.p2p_matched_count = match_count
@@ -4212,6 +4240,56 @@ class BankStatementImporter:
             )
         preview.available_orders = avail
         return preview
+
+    def _find_interbank_transfer_match(
+        self,
+        row: ParsedStatementRow,
+        norm_stmt_bank: str,
+        existing_vouchers: list[BankVoucher],
+        used_transfer_voucher_ids: set[int],
+    ) -> tuple[BankVoucher, str] | None:
+        """Detecta traspasos entre bancos propios (BDV <-> Mercantil <-> Banesco) por monto idéntico en ±24h."""
+        if norm_stmt_bank == "BANCO DESCONOCIDO" or row.amount_ves <= 0.0:
+            return None
+        opposite_type = "CREDIT" if row.movement_type == "DEBIT" else "DEBIT"
+        row_utc = (
+            row.voucher_datetime_utc.astimezone(UTC).replace(tzinfo=None)
+            if row.voucher_datetime_utc.tzinfo is not None
+            else row.voucher_datetime_utc
+        )
+        row_day = datetime.strptime(row.date_vet[:10], "%Y-%m-%d").date()
+
+        best_candidate: tuple[float, BankVoucher, str] | None = None
+        for v in existing_vouchers:
+            if v.id is not None and int(v.id) in used_transfer_voucher_ids:
+                continue
+            if getattr(v, "associated_order_number", None):
+                continue
+            if str(v.movement_type or "DEBIT").upper() != opposite_type:
+                continue
+            if abs(float(v.amount_ves or 0.0) - row.amount_ves) > 0.05:
+                continue
+
+            raw_v_bank = str(v.bank_name or "").strip()
+            norm_v_bank = normalize_bank_name(raw_v_bank)
+            if norm_v_bank == "BANCO DESCONOCIDO" or norm_v_bank == norm_stmt_bank:
+                continue
+
+            v_dt = cast(datetime | None, v.voucher_date) or cast(datetime | None, v.created_at)
+            if v_dt is None:
+                continue
+            v_utc = v_dt.astimezone(UTC).replace(tzinfo=None) if v_dt.tzinfo is not None else v_dt
+            time_diff_sec = abs((row_utc - v_utc).total_seconds())
+            v_vet_day = v_utc.replace(tzinfo=UTC).astimezone(VET_TZ).date()
+            if time_diff_sec > 86_400.0 and abs((row_day - v_vet_day).days) > 1:
+                continue
+
+            if best_candidate is None or time_diff_sec < best_candidate[0]:
+                best_candidate = (time_diff_sec, v, raw_v_bank or norm_v_bank)
+
+        if best_candidate is None:
+            return None
+        return best_candidate[1], best_candidate[2]
 
     def _is_fee_already_covered_by_existing_voucher(
         self,
@@ -4480,7 +4558,11 @@ class BankStatementImporter:
         try:
             for row, (norm_date_vet, tx_dt) in zip(active_rows, parsed_entries, strict=False):
                 amt = round(float(row.amount_ves), 2)
-                fee_amt = round(float(row.bank_fee_ves or (amt if row.action == "BANK_FEE" else 0.0)), 2)
+                fee_amt = (
+                    0.0
+                    if row.action in ("INTERNAL_TRANSFER", "IGNORE", "DUPLICATE_EXISTING")
+                    else round(float(row.bank_fee_ves or (amt if row.action == "BANK_FEE" else 0.0)), 2)
+                )
                 if amt <= 0.0 and fee_amt <= 0.0:
                     ignored_rows += 1
                     continue
