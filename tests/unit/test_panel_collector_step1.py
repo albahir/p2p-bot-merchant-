@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from src.api.routes.websockets import ConnectionManager
 from src.core.binance_schemas import BinanceSearchResponse
 from src.core.panel_collector import (
@@ -144,9 +146,9 @@ def test_apply_panel_filters_with_real_bapi_serialized_ads() -> None:
     assert orders_seq == sorted(orders_seq, reverse=True)
 
 
-def test_panel_collector_loop_binding_and_constants() -> None:
+def test_panel_collector_loop_binding_and_constants(monkeypatch: pytest.MonkeyPatch) -> None:
     """Valida constantes de umbral y que PanelCollector rechace inicialización en otro event loop."""
-    import pytest
+    monkeypatch.setenv("P2P_BAPI_PROXY_URLS", "direct")
 
     from src.core.panel_collector import (
         DEFAULT_ASSET,

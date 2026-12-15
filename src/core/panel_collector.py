@@ -457,6 +457,8 @@ class PanelCollector:
         p95_idx = min(len(durations) - 1, int(len(durations) * 0.95)) if durations else 0
         p95_ms = durations[p95_idx] if durations else 0.0
         total_panels = int(self._metrics.get("total_panels_per_tick") or 0)
+        unique_keys = int(self._metrics.get("unique_keys_per_tick") or 0)
+        dedup_ratio = round(unique_keys / total_panels, 4) if total_panels > 0 else 0.0
         escape_tick = int(self._metrics.get("escape_fetches_per_tick") or 0)
         escape_rate = round(escape_tick / total_panels, 4) if total_panels > 0 else 0.0
 
@@ -470,8 +472,9 @@ class PanelCollector:
             "health_check_success": dict(self._metrics["health_check_success"]),
             "health_check_fail": dict(self._metrics["health_check_fail"]),
             "active_ws_clients": int(self._metrics.get("active_ws_clients") or 0),
-            "unique_keys_per_tick": int(self._metrics.get("unique_keys_per_tick") or 0),
+            "unique_keys_per_tick": unique_keys,
             "total_panels_per_tick": total_panels,
+            "dedup_ratio": dedup_ratio,
             "escape_fetches_per_tick": escape_tick,
             "escape_rate": escape_rate,
             "escape_failures_total": int(self._metrics.get("escape_failures_total") or 0),
@@ -483,6 +486,25 @@ class PanelCollector:
             "stale_cache_hits": int(self._metrics.get("stale_cache_hits") or 0),
             "error_fallback_count": int(self._metrics.get("error_fallback_count") or 0),
         }
+
+    def get_proxy_health(self) -> dict[str, dict[str, Any]]:
+        """Retorna métricas de salud por salida (label solamente; nunca expone proxy_url ni credenciales)."""
+        self._sync_dynamic_metrics()
+        out: dict[str, dict[str, Any]] = {}
+        for p in self._proxies:
+            label = p.label
+            out[label] = {
+                "requests_200": int(self._metrics["requests_200"].get(label, 0)),
+                "requests_429": int(self._metrics["requests_429"].get(label, 0)),
+                "requests_403": int(self._metrics["requests_403"].get(label, 0)),
+                "timeouts": int(self._metrics["timeouts"].get(label, 0)),
+                "cooldown_remaining_sec": float(self._metrics["cooldown_remaining_sec"].get(label, 0.0)),
+                "cooldown_level": int(self._cooldown_level.get(label, 0)),
+                "in_flight": int(self._metrics["in_flight"].get(label, 0)),
+                "health_check_success": int(self._metrics["health_check_success"].get(label, 0)),
+                "health_check_fail": int(self._metrics["health_check_fail"].get(label, 0)),
+            }
+        return out
 
     def _sync_dynamic_metrics(self) -> None:
         now = time.monotonic()
