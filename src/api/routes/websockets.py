@@ -13,6 +13,8 @@ from typing import Any
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from src.core.panel_collector import (
+    HIGH_AMOUNT_THRESHOLD,
+    MIN_RESULTS_THRESHOLD,
     CanonicalKey,
     PanelCollector,
     PanelSub,
@@ -155,8 +157,21 @@ class ConnectionManager:
         """Ruta heredada v1 intacta (se ejecuta cuando P2P_USE_PANEL_COLLECTOR=0)."""
         await self.broadcast_subscribed_panels_once(monitor=monitor)
 
+    async def _try_escape(
+        self,
+        collector: PanelCollector,
+        panel: PanelSub,
+        key: CanonicalKey,
+        filtered: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Ejecuta fetch específico (con escape_cache 10s) cuando la página canónica no alcanza cobertura."""
+        ads = await collector.fetch_escape(panel.filters, key)
+        if ads is None:
+            return filtered
+        return apply_panel_filters(ads, panel.filters, trade_type=key.trade_type)
+
     async def _broadcast_tick_v2(self, collector: PanelCollector | None = None) -> None:
-        """Ruta v2 deduplicada por CanonicalKey con fanout filtrado en memoria."""
+        """Ruta v2 deduplicada por CanonicalKey con stale_cache (60s), escape hatch y fanout filtrado."""
         subs = self.collect_active_subscribers()
         if not subs:
             return
@@ -171,11 +186,11 @@ class ConnectionManager:
         panels_by_ws: dict[WebSocket, list[dict[str, Any]]] = {}
 
         for key, panel_subs in subs.items():
-            raw_ads = results.get(key)
-            for p in panel_subs:
-                bank_label = p.filters.bank or "Todos"
-                pay_types = monitor.resolve_binance_pay_types(bank_label)
-                if raw_ads is None:
+            res = results.get(key)
+            if res is None or res.ads is None:
+                for p in panel_subs:
+                    bank_label = p.filters.bank or "Todos"
+                    pay_types = monitor.resolve_binance_pay_types(bank_label)
                     panel_payload = monitor._build_panel_response(
                         panel_id=p.panel_id,
                         asset=key.asset,
@@ -193,25 +208,34 @@ class ConnectionManager:
                         raw_ads=[],
                         source_label="error_fallback",
                     )
-                else:
-                    filtered = apply_panel_filters(raw_ads, p.filters, trade_type=key.trade_type)
-                    panel_payload = monitor._build_panel_response(
-                        panel_id=p.panel_id,
-                        asset=key.asset,
-                        fiat=key.fiat,
-                        trade_type=key.trade_type,
-                        bank_filter=bank_label,
-                        pay_types=pay_types,
-                        trans_amount_ves=p.filters.amount_ves,
-                        merchant_only=p.filters.merchant_only,
-                        hide_promoted=p.filters.hide_promoted,
-                        max_time_min=p.filters.max_time_min,
-                        sort_by=p.filters.sort_by.upper(),
-                        target_rows=p.target_rows,
-                        raw_total=len(filtered),
-                        raw_ads=filtered,
-                        source_label="binance_bapi",
-                    )
+                    panels_by_ws.setdefault(p.websocket, []).append(panel_payload)
+                continue
+
+            for p in panel_subs:
+                bank_label = p.filters.bank or "Todos"
+                pay_types = monitor.resolve_binance_pay_types(bank_label)
+                filtered = apply_panel_filters(res.ads, p.filters, trade_type=key.trade_type)
+                if len(filtered) < MIN_RESULTS_THRESHOLD or p.filters.amount_ves >= HIGH_AMOUNT_THRESHOLD:
+                    filtered = await self._try_escape(active_collector, p, key, filtered)
+
+                source_label = "stale_cache" if res.stale else "binance_bapi"
+                panel_payload = monitor._build_panel_response(
+                    panel_id=p.panel_id,
+                    asset=key.asset,
+                    fiat=key.fiat,
+                    trade_type=key.trade_type,
+                    bank_filter=bank_label,
+                    pay_types=pay_types,
+                    trans_amount_ves=p.filters.amount_ves,
+                    merchant_only=p.filters.merchant_only,
+                    hide_promoted=p.filters.hide_promoted,
+                    max_time_min=p.filters.max_time_min,
+                    sort_by=p.filters.sort_by.upper(),
+                    target_rows=p.target_rows,
+                    raw_total=len(filtered),
+                    raw_ads=filtered,
+                    source_label=source_label,
+                )
                 panels_by_ws.setdefault(p.websocket, []).append(panel_payload)
 
         if not panels_by_ws:

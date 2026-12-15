@@ -36,6 +36,17 @@ PER_PROXY_MAX_CONCURRENCY = 5
 RATE_LIMIT_BACKOFF_SECONDS: tuple[float, float, float] = (10.0, 30.0, 90.0)
 TIMEOUT_BACKOFF_SECONDS: tuple[float, float, float] = (5.0, 15.0, 45.0)
 HEALTH_CHECK_TIMEOUT_SECONDS = 3.0
+STALE_CACHE_TTL_SECONDS = 60.0
+ESCAPE_CACHE_TTL_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """Resultado de fetch deduplicado con soporte de respaldo stale_cache (TTL 60s)."""
+
+    ads: list[dict[str, Any]] | None
+    stale: bool = False
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -337,6 +348,8 @@ class PanelCollector:
         self._health_check_locks: dict[str, asyncio.Lock] = {}
         self._sf_lock: asyncio.Lock | None = None
         self._sf_inflight: dict[CanonicalKey, asyncio.Task[list[dict[str, Any]] | None]] = {}
+        self._stale_cache: dict[CanonicalKey, tuple[float, list[dict[str, Any]]]] = {}
+        self._escape_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
         self._metrics: dict[str, Any] = {
             "requests_200": defaultdict(int),
             "requests_429": defaultdict(int),
@@ -349,6 +362,7 @@ class PanelCollector:
             "unique_keys_per_tick": 0,
             "total_panels_per_tick": 0,
             "escape_fetches_per_tick": 0,
+            "escape_failures_total": 0,
             "escape_cache_hits": 0,
             "escape_cache_misses": 0,
             "tick_duration_ms": deque(maxlen=60),
@@ -510,7 +524,15 @@ class PanelCollector:
             return lbl
         return None
 
-    async def _fetch_one(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
+    async def _post_bapi(
+        self,
+        payload: dict[str, Any],
+        *,
+        trade_type: str,
+        asset: str,
+        fiat: str,
+    ) -> list[dict[str, Any]] | None:
+        """Envía POST a Binance BAPI usando salida sana, semáforos, jitter y manejo de cooldown."""
         assert self._global_sem is not None
         proxy_label = await self._select_healthy_proxy()
         if proxy_label is None:
@@ -519,18 +541,6 @@ class PanelCollector:
 
         client = self._clients[proxy_label]
         sem = self._sems[proxy_label]
-        payload = {
-            "asset": key.asset,
-            "fiat": key.fiat,
-            "tradeType": key.trade_type,
-            "page": key.page,
-            "rows": key.rows,
-            "transAmount": 0,
-            "payTypes": [],
-            "countries": [],
-            "publisherType": None,
-        }
-
         resp: httpx.Response | None = None
         async with self._global_sem, sem:
             self._in_flight[proxy_label] = self._in_flight.get(proxy_label, 0) + 1
@@ -559,9 +569,9 @@ class PanelCollector:
             if isinstance(body, dict) and isinstance(body.get("data"), list):
                 return _serialize_bapi_ads_if_needed(
                     body["data"],
-                    trade_type=key.trade_type,
-                    asset=key.asset,
-                    fiat=key.fiat,
+                    trade_type=trade_type,
+                    asset=asset,
+                    fiat=fiat,
                 )
             return None
 
@@ -577,6 +587,28 @@ class PanelCollector:
 
         return None
 
+    async def _fetch_one(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
+        payload = {
+            "asset": key.asset,
+            "fiat": key.fiat,
+            "tradeType": key.trade_type,
+            "page": key.page,
+            "rows": key.rows,
+            "transAmount": 0,
+            "payTypes": [],
+            "countries": [],
+            "publisherType": None,
+        }
+        ads = await self._post_bapi(
+            payload,
+            trade_type=key.trade_type,
+            asset=key.asset,
+            fiat=key.fiat,
+        )
+        if ads is not None:
+            self._stale_cache[key] = (time.monotonic(), ads)
+        return ads
+
     async def _fetch_one_tracked(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
         """Ejecuta _fetch_one y limpia _sf_inflight dentro del asyncio.Lock al terminar."""
         assert self._sf_lock is not None
@@ -590,8 +622,8 @@ class PanelCollector:
     async def fetch_deduped(
         self,
         keys: Iterable[CanonicalKey],
-    ) -> dict[CanonicalKey, list[dict[str, Any]] | None]:
-        """Obtiene páginas crudas deduplicadas por CanonicalKey con singleflight y pacing por salida."""
+    ) -> dict[CanonicalKey, FetchResult]:
+        """Obtiene páginas crudas deduplicadas por CanonicalKey con singleflight, pacing y stale_cache (60s)."""
         await self._ensure_ready()
         assert self._sf_lock is not None
 
@@ -614,7 +646,70 @@ class PanelCollector:
         task_list = [tasks_by_key[k] for k in unique_keys]
         raw_results = await asyncio.gather(*task_list, return_exceptions=True)
 
-        output: dict[CanonicalKey, list[dict[str, Any]] | None] = {}
+        now = time.monotonic()
+        output: dict[CanonicalKey, FetchResult] = {}
         for key, res in zip(unique_keys, raw_results, strict=True):
-            output[key] = None if isinstance(res, BaseException) else res
+            if not isinstance(res, BaseException) and res is not None:
+                output[key] = FetchResult(ads=res, stale=False, error=None)
+                continue
+            stale_entry = self._stale_cache.get(key)
+            if stale_entry is not None and (now - stale_entry[0]) < STALE_CACHE_TTL_SECONDS:
+                self._metrics["stale_cache_hits"] += 1
+                output[key] = FetchResult(ads=stale_entry[1], stale=True, error="stale_cache")
+            else:
+                self._metrics["error_fallback_count"] += 1
+                output[key] = FetchResult(ads=None, stale=False, error="upstream_error")
         return output
+
+    async def fetch_escape(
+        self,
+        filters: PanelFilters,
+        key: CanonicalKey,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch puntual con filtros exactos cuando la página mínima no alcanza resultados (escape_cache 10s)."""
+        await self._ensure_ready()
+        exact_key = (
+            key.asset,
+            key.fiat,
+            key.trade_type,
+            round(float(filters.amount_ves or 0.0), 2),
+            filters.bank,
+            bool(filters.merchant_only),
+            bool(filters.hide_promoted),
+            filters.max_time_min,
+            (filters.sort_by or "price").strip().lower(),
+        )
+        now = time.monotonic()
+        cached = self._escape_cache.get(exact_key)
+        if cached is not None and (now - cached[0]) < ESCAPE_CACHE_TTL_SECONDS:
+            self._metrics["escape_cache_hits"] += 1
+            return cached[1]
+
+        self._metrics["escape_cache_misses"] += 1
+        self._metrics["escape_fetches_per_tick"] += 1
+
+        from src.core.spread_monitor import SpreadMonitor
+
+        pay_types = SpreadMonitor.resolve_binance_pay_types(filters.bank or "Todos")
+        payload = {
+            "asset": key.asset,
+            "fiat": key.fiat,
+            "tradeType": key.trade_type,
+            "page": key.page,
+            "rows": key.rows,
+            "transAmount": str(filters.amount_ves) if filters.amount_ves > 0 else 0,
+            "payTypes": pay_types,
+            "countries": [],
+            "publisherType": "merchant" if filters.merchant_only else None,
+        }
+        ads = await self._post_bapi(
+            payload,
+            trade_type=key.trade_type,
+            asset=key.asset,
+            fiat=key.fiat,
+        )
+        if ads is None:
+            self._metrics["escape_failures_total"] += 1
+            return None
+        self._escape_cache[exact_key] = (time.monotonic(), ads)
+        return ads

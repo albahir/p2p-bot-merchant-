@@ -57,15 +57,15 @@ def test_broadcast_tick_v2_dedups_5_panels_into_2_http_calls_and_isolates_send_e
             mgr.set_panel_subscription(
                 ws_ok,  # type: ignore[arg-type]
                 [
-                    {"panel_id": "p1", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Banesco", "amount_ves": 100000},
-                    {"panel_id": "p2", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Mercantil", "amount_ves": 100000},
-                    {"panel_id": "p3", "asset": "USDT", "fiat": "VES", "trade_type": "BUY", "bank": "Banesco", "amount_ves": 50000},
+                    {"panel_id": "p1", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Todos", "merchant_only": False},
+                    {"panel_id": "p2", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Todos", "hide_promoted": True},
+                    {"panel_id": "p3", "asset": "USDT", "fiat": "VES", "trade_type": "BUY", "bank": "Todos", "sort_by": "ORDERS"},
                 ],
             )
             mgr.set_panel_subscription(
                 ws_broken,  # type: ignore[arg-type]
                 [
-                    {"panel_id": "p4", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Pago Móvil"},
+                    {"panel_id": "p4", "asset": "USDT", "fiat": "VES", "trade_type": "SELL", "bank": "Todos", "sort_by": "COMPLETION"},
                     {"panel_id": "p5", "asset": "USDT", "fiat": "VES", "trade_type": "BUY", "bank": "Todos"},
                 ],
             )
