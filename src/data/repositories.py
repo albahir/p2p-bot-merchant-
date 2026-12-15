@@ -277,11 +277,32 @@ class WalletMovementRepository:
             self.db.flush()
         return movement
 
+    def get_by_id(self, movement_id: int, user_id: int | None = None) -> WalletMovement | None:
+        uid = user_id if user_id is not None else self.user_id
+        q = self.db.query(WalletMovement).filter(WalletMovement.id == movement_id)
+        q = _apply_user_scope(self.db, q, WalletMovement, uid)
+        return q.first()
+
     def get_by_txid(self, txid: str, user_id: int | None = None) -> WalletMovement | None:
         uid = user_id if user_id is not None else self.user_id
         q = self.db.query(WalletMovement).filter(WalletMovement.txid == txid)
         q = _apply_user_scope(self.db, q, WalletMovement, uid)
         return q.first()
+
+    def count_pending_in_period(
+        self,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
+        user_id: int | None = None,
+    ) -> int:
+        uid = user_id if user_id is not None else self.user_id
+        q = self.db.query(WalletMovement).filter(WalletMovement.classification_status == "PENDING")
+        q = _apply_user_scope(self.db, q, WalletMovement, uid)
+        if start_date:
+            q = q.filter(WalletMovement.timestamp >= start_date)  # type: ignore[arg-type]
+        if end_date:
+            q = q.filter(WalletMovement.timestamp <= end_date)  # type: ignore[arg-type]
+        return int(q.count())
 
     def list_by_period(
         self,
@@ -313,7 +334,11 @@ class WalletMovementRepository:
     ) -> list[WalletMovement]:
         uid = user_id if user_id is not None else self.user_id
         query = self.db.query(WalletMovement).filter(
-            WalletMovement.status.in_(["COMPLETED", "SUCCESS"])
+            WalletMovement.status.in_(["COMPLETED", "SUCCESS"]),
+            or_(
+                WalletMovement.classification_status == "CLASSIFIED",
+                WalletMovement.classification_status.is_(None),
+            ),
         )
         query = _apply_user_scope(self.db, query, WalletMovement, uid)
         if start_date:

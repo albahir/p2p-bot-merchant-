@@ -1,0 +1,9 @@
+# Tasks 029: Bandeja de Clasificación Fiscal (`PENDING` → `CLASSIFIED`)
+
+- [x] T-029.1 Crear especificación `SPEC-029` (`spec.md`, `plan.md`, `tasks.md`) bajo `.specify/specs/029-wallet-fiscal-classification/`
+- [x] T-029.2 Escribir pruebas TDD en rojo (`tests/unit/test_wallet_fiscal_classification.py`) cubriendo sync `PENDING` con 0 asientos, `PATCH /classify` Ordinario vs SPE (`0%` vs `3% IGTF`), `unit_cost_ves` real en FIFO, `OWNER_DRAW` en `3.1.02`, `BUSINESS_EXPENSE` en `5.2.03`, `DIRECT_INCOME` en `4.1.01`, `409 Conflict` en reclasificación y bloqueo `409 Conflict` en `Cerrar mes`
+- [x] T-029.3 Implementar columnas explícitas en `WalletMovement` y `User.spe_qualified` en `src/data/models.py`, migración segura en `src/data/database.py` y consultas en `src/data/repositories.py`
+- [x] T-029.4 Actualizar helpers fiscales y motores (`islr_calculator.py`, `tax_engine.py`, `accounting_engine.py`, `fiscal_reconciler.py`, `excel_reporter.py`, `pdf_reporter.py`, `sheets_exporter.py`) excluyendo `PENDING` y soportando todas las categorías contables sin romper la cadena SHA-256
+- [x] T-029.5 Implementar `PATCH /api/accounting/wallet-movements/{movement_id}/classify`, desacoplar `sync_binance_pay_movements`, reforzar `POST /wallet-movements`, candado `409` en `PUT /period-config` y perfil SPE en `auth.py`/`fiscal.py`
+- [x] T-029.6 Actualizar `frontend/src/lib/api.ts`, `frontend/src/app/accounting/page.tsx` y `frontend/src/app/settings/page.tsx` con bandeja `PENDING`, modal de clasificación, regla visual IGTF (Ordinario vs SPE) y bloqueo en modal **Cerrar mes**, más pruebas frontend
+- [x] T-029.7 Ejecutar suite completa Python (`pytest`, `ruff`, `mypy`) + Frontend (`npm test`, `lint`, `tsc`, `next build`), ejecutar auditorías `venezuela-tax-cpa` y `security-review`, y actualizar `MEMORY.md` + `tasks.md`

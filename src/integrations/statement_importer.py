@@ -44,6 +44,8 @@ from src.integrations.ai_assistant import AIKeyPool
 from src.reporting.accounting_engine import AccountingEngine
 from src.reporting.islr_calculator import is_third_party_counterparty_mismatch
 from src.reporting.normalizers import (
+    PAGO_MOVIL_KEYWORDS,
+    classify_venezuelan_payment_method,
     detect_bank_from_text,
     normalize_bank_name,
     normalize_reference,
@@ -216,19 +218,7 @@ _BANK_FEE_KEYWORDS: tuple[str, ...] = (
 )
 _COMIS_ABBREV_RE = re.compile(r"\bCOMIS[.,]?\b")
 
-_PAGO_MOVIL_KEYWORDS: tuple[str, ...] = (
-    "PAGO MOVIL",
-    "PAGOMOVIL",
-    "T-PAGO",
-    "TPAGO",
-    "CREDITO INMEDIATO",
-    "PAPM",
-    "P.NAT",
-    "P.JUR",
-    "C2P",
-    "P2C",
-    "P2P MOVIL",
-)
+_PAGO_MOVIL_KEYWORDS: tuple[str, ...] = PAGO_MOVIL_KEYWORDS
 
 _NOISE_LINE_KEYWORDS: tuple[str, ...] = (
     "SALDO ANTERIOR",
@@ -721,10 +711,7 @@ def _parse_vet_date(raw_date: str, default_year: int) -> tuple[str, datetime] | 
 
 
 def _infer_payment_method(concept: str) -> str:
-    upper = normalize_text(concept)
-    if any(k in upper for k in _PAGO_MOVIL_KEYWORDS):
-        return "PAGO_MOVIL"
-    return "TRANSFERENCIA"
+    return classify_venezuelan_payment_method(concept=concept)
 
 
 def _is_bank_fee_concept(concept: str) -> bool:

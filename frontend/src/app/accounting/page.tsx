@@ -16,10 +16,12 @@ import {
   UploadVoucherResponse,
   User,
   VENEZUELAN_BANK_CATALOG,
+  WalletFiscalCategory,
   WalletMovementItem,
   adjustRetroactiveSellCosts,
   bankMatchesProfile,
   canonicalBankName,
+  classifyWalletMovement,
   closeFiscalPeriod,
   createManualVoucher,
   createWalletMovement,
@@ -35,6 +37,7 @@ import {
   getJournalEntries,
   getLedgerSummaries,
   getLiveBalance,
+  getMyProfile,
   getUserBanksSettings,
   listWalletMovements,
   matchVoucherWithOrder,
@@ -98,6 +101,94 @@ const WALLET_CHANNEL_LABELS: Record<string, string> = {
   INTERNAL: "Interno",
 };
 
+const WALLET_DEPOSIT_OPTIONS: Array<{
+  value: WalletFiscalCategory;
+  label: string;
+  desc: string;
+  accountHint: string;
+}> = [
+  {
+    value: "OWN_TRANSFER",
+    label: "Traspaso wallet propia",
+    desc: "Fondos tuyos movidos desde otra billetera o exchange.",
+    accountHint: "3.1.01 · 0% IGTF · Lote FIFO",
+  },
+  {
+    value: "CAPITAL_CONTRIBUTION",
+    label: "Aporte de capital",
+    desc: "Inyección directa de capital propio al negocio P2P.",
+    accountHint: "3.1.01 · 0% IGTF · Lote FIFO",
+  },
+  {
+    value: "DIRECT_INCOME",
+    label: "Cobro / Ingreso directo (ISLR)",
+    desc: "Cobro recibido en USDT por venta o servicio fuera de P2P.",
+    accountHint: "4.1.01 · Gravable ISLR · Lote FIFO",
+  },
+];
+
+const WALLET_WITHDRAWAL_OPTIONS: Array<{
+  value: WalletFiscalCategory;
+  label: string;
+  desc: string;
+  accountHint: string;
+  allowsIgtf?: boolean;
+}> = [
+  {
+    value: "OWN_TRANSFER",
+    label: "Traspaso wallet propia",
+    desc: "Envío a otra cuenta o billetera de tu misma titularidad.",
+    accountHint: "3.1.01 · 0% IGTF",
+  },
+  {
+    value: "BUSINESS_EXPENSE",
+    label: "Gasto operativo / Proveedor",
+    desc: "Pago en USDT de gastos deducibles del negocio (VPS, servicios).",
+    accountHint: "5.2.03 · Deducible ISLR",
+    allowsIgtf: true,
+  },
+  {
+    value: "THIRD_PARTY_PAYMENT",
+    label: "Pago a tercero en divisas/cripto",
+    desc: "Pago comercial o cancelación a un tercero (no afecta margen P2P).",
+    accountHint: "5.2.04 · No afecta utilidad P2P",
+    allowsIgtf: true,
+  },
+  {
+    value: "OWNER_DRAW",
+    label: "Retiro personal del dueño",
+    desc: "Uso personal del socio; separado de gastos y margen P2P.",
+    accountHint: "3.1.02 · Patrimonio · 0% IGTF",
+  },
+];
+
+const WALLET_CATEGORY_BADGE: Record<WalletFiscalCategory, { label: string; cls: string }> = {
+  OWN_TRANSFER: {
+    label: "Traspaso propio",
+    cls: "bg-tertiary/10 border-tertiary/30 text-tertiary",
+  },
+  CAPITAL_CONTRIBUTION: {
+    label: "Aporte capital",
+    cls: "bg-tertiary/10 border-tertiary/30 text-tertiary",
+  },
+  DIRECT_INCOME: {
+    label: "Ingreso 4.1.01",
+    cls: "bg-emerald-500/15 border-emerald-500/40 text-emerald-300",
+  },
+  BUSINESS_EXPENSE: {
+    label: "Gasto 5.2.03",
+    cls: "bg-cyan-500/10 border-cyan-500/35 text-cyan-300",
+  },
+  THIRD_PARTY_PAYMENT: {
+    label: "Pago tercero 5.2.04",
+    cls: "bg-amber-500/10 border-amber-500/30 text-amber-300",
+  },
+  OWNER_DRAW: {
+    label: "Retiro socio 3.1.02",
+    cls: "bg-purple-500/10 border-purple-500/35 text-purple-300",
+  },
+};
+
 export default function AccountingPage() {
   const voucherInputRef = useRef<HTMLInputElement>(null);
   const statementInputRef = useRef<HTMLInputElement>(null);
@@ -159,7 +250,19 @@ export default function AccountingPage() {
   const [wmTransferScope, setWmTransferScope] = useState<
     "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT"
   >("SELF_TRANSFER");
+  const [wmFiscalCategory, setWmFiscalCategory] =
+    useState<WalletFiscalCategory>("OWN_TRANSFER");
+  const [wmIgtfApplicable, setWmIgtfApplicable] = useState<boolean>(false);
   const [wmUnitCostVes, setWmUnitCostVes] = useState<number>(0);
+
+  // SPEC-029: Modal de Clasificación Fiscal (PENDING -> CLASSIFIED)
+  const [classifyTarget, setClassifyTarget] = useState<WalletMovementItem | null>(null);
+  const [classifyCategory, setClassifyCategory] =
+    useState<WalletFiscalCategory>("OWN_TRANSFER");
+  const [classifyIgtf, setClassifyIgtf] = useState<boolean>(false);
+  const [classifyUnitCostVes, setClassifyUnitCostVes] = useState<string>("");
+  const [classifyNote, setClassifyNote] = useState<string>("");
+  const [savingClassify, setSavingClassify] = useState<boolean>(false);
   const [adjustingCosts, setAdjustingCosts] = useState<boolean>(false);
   const [wmDateVet, setWmDateVet] = useState<string>(() => {
     const d = new Date();
@@ -257,9 +360,17 @@ export default function AccountingPage() {
     text: string;
   } | null>(null);
 
-  // Sincronizar bancos registrados del usuario desde el servidor al montar
+  // Sincronizar bancos y perfil fiscal (SPE vs Ordinario) del usuario al montar
   useEffect(() => {
-    setUser(getCurrentUser());
+    const cached = getCurrentUser();
+    setUser(cached);
+    if (cached && cached.role !== "INVITADO") {
+      getMyProfile(true)
+        .then((freshUser) => {
+          if (freshUser) setUser(freshUser);
+        })
+        .catch(() => null);
+    }
     if (banksSyncedRef.current) return;
     banksSyncedRef.current = true;
     getUserBanksSettings()
@@ -488,9 +599,14 @@ export default function AccountingPage() {
         date_vet: wmDateVet || undefined,
         transfer_scope: wmTransferScope,
         unit_cost_ves:
-          wmType === "DEPOSIT" && wmTransferScope === "SELF_TRANSFER" && wmUnitCostVes > 0
-            ? wmUnitCostVes
-            : undefined,
+          wmType === "DEPOSIT" && wmUnitCostVes > 0 ? wmUnitCostVes : undefined,
+        fiscal_category: wmFiscalCategory,
+        igtf_applicable:
+          isUserSpe &&
+          (wmFiscalCategory === "THIRD_PARTY_PAYMENT" ||
+            wmFiscalCategory === "BUSINESS_EXPENSE")
+            ? wmIgtfApplicable
+            : false,
       });
       setShowWalletModal(false);
       setWmAmount(0);
@@ -499,6 +615,8 @@ export default function AccountingPage() {
       setWmCounterparty("");
       setWmNote("");
       setWmTransferScope("SELF_TRANSFER");
+      setWmFiscalCategory("OWN_TRANSFER");
+      setWmIgtfApplicable(false);
       setFeedback({
         type: "success",
         text: `Movimiento USDT (${wmType === "DEPOSIT" ? "Entrada" : "Salida"} · ${wmAmount.toFixed(
@@ -550,6 +668,63 @@ export default function AccountingPage() {
         type: "error",
         text: err.message || "No se pudo eliminar el movimiento.",
       });
+    }
+  }
+
+  function openClassifyModal(wm: WalletMovementItem) {
+    setClassifyTarget(wm);
+    setClassifyCategory("OWN_TRANSFER");
+    setClassifyIgtf(false);
+    setClassifyUnitCostVes(
+      wm.unit_cost_ves && wm.unit_cost_ves > 0 ? String(wm.unit_cost_ves) : ""
+    );
+    setClassifyNote(wm.note || "");
+  }
+
+  async function handleSubmitClassify(e: React.FormEvent) {
+    e.preventDefault();
+    if (!classifyTarget) return;
+    setFeedback(null);
+    setSavingClassify(true);
+    try {
+      const parsedCost =
+        classifyTarget.movement_type === "DEPOSIT" && classifyUnitCostVes.trim() !== ""
+          ? Number(classifyUnitCostVes.replace(",", "."))
+          : undefined;
+      if (parsedCost !== undefined && (Number.isNaN(parsedCost) || parsedCost <= 0)) {
+        setFeedback({
+          type: "error",
+          text: "El costo unitario real debe ser mayor a 0,00 Bs./USDT (o déjalo vacío para usar BCV).",
+        });
+        setSavingClassify(false);
+        return;
+      }
+      const allowIgtf =
+        isUserSpe &&
+        (classifyCategory === "THIRD_PARTY_PAYMENT" ||
+          classifyCategory === "BUSINESS_EXPENSE");
+      await classifyWalletMovement(classifyTarget.id, {
+        fiscal_category: classifyCategory,
+        igtf_applicable: allowIgtf ? classifyIgtf : false,
+        unit_cost_ves: parsedCost,
+        note: classifyNote.trim() || undefined,
+      });
+      setClassifyTarget(null);
+      setClassifyUnitCostVes("");
+      setClassifyNote("");
+      setClassifyIgtf(false);
+      setFeedback({
+        type: "success",
+        text: "Movimiento USDT clasificado y asentado en el Libro Diario SHA-256.",
+      });
+      await loadAccountingData();
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo clasificar el movimiento USDT.",
+      });
+    } finally {
+      setSavingClassify(false);
     }
   }
 
@@ -666,13 +841,15 @@ export default function AccountingPage() {
         if (!periodClosed) {
           setShowManualModal((prev) => !prev);
         }
+      } else if (e.key === "Escape" && classifyTarget && !savingClassify) {
+        setClassifyTarget(null);
       } else if (e.key === "Escape" && showManualModal) {
         setShowManualModal(false);
       }
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [periodClosed, showManualModal]);
+  }, [periodClosed, showManualModal, classifyTarget, savingClassify]);
 
   // Mantener la fecha del modal manual dentro del mes/año seleccionado
   useEffect(() => {
@@ -897,6 +1074,27 @@ export default function AccountingPage() {
   const detectedFormCode =
     fiscalSummary?.form_code ||
     (user?.tax_id?.trim().toUpperCase().startsWith("J") ? "DPJ-99026" : "DPN-99025");
+  const isUserSpe =
+    typeof user?.spe_qualified === "boolean"
+      ? user.spe_qualified
+      : typeof user?.is_special_taxpayer === "boolean"
+      ? user.is_special_taxpayer
+      : typeof fiscalSummary?.spe_advance_applicable === "boolean"
+      ? fiscalSummary.spe_advance_applicable
+      : String(user?.tax_id || "").trim().toUpperCase().startsWith("J") ||
+        String(user?.tax_id || "").trim().toUpperCase().startsWith("G");
+  const pendingWalletMovements = walletMovements.filter(
+    (m) => m.classification_status === "PENDING"
+  );
+  const pendingWalletCount = Math.max(
+    pendingWalletMovements.length,
+    Number(fiscalSummary?.pending_classification_count ?? 0),
+    Number(periodConfig?.pending_classification_count ?? 0)
+  );
+  const suggestedBcvRate =
+    Number(fiscalSummary?.tcmv_rate_ves ?? 0) > 0
+      ? Number(fiscalSummary?.tcmv_rate_ves)
+      : Number(periodConfig?.bcv_day1_rate ?? 0);
   const speInteriorLim =
     (fiscalSummary?.tcmv_rate_ves ?? 0) > 0 ? 50000 * (fiscalSummary?.tcmv_rate_ves ?? 0) : 0;
   const speInteriorPct =
@@ -1181,6 +1379,36 @@ export default function AccountingPage() {
               >
                 {detectedFormCode}
               </span>
+              <span
+                className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
+                  isUserSpe
+                    ? "text-amber-300 bg-amber-500/10 border-amber-500/30"
+                    : "text-slate-400 bg-surface-container border-[#1e2430]"
+                }`}
+                title={
+                  isUserSpe
+                    ? "Sujeto Pasivo Especial (SPE · aplica 3% IGTF a pagos en divisas/cripto a terceros)"
+                    : "Contribuyente Ordinario (0% IGTF)"
+                }
+              >
+                {isUserSpe ? "SPE · IGTF 3%" : "Contribuyente Ordinario · IGTF 0%"}
+              </span>
+              {pendingWalletCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("WALLET")}
+                  className="text-[10px] font-mono font-semibold text-amber-300 bg-amber-500/15 border border-amber-500/40 hover:border-amber-400 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-colors"
+                  title="Haz clic para ir a la bandeja de clasificación fiscal en Movimientos USDT"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
+                  <span>
+                    {pendingWalletCount}{" "}
+                    {pendingWalletCount === 1
+                      ? "movimiento cripto pendiente por clasificar"
+                      : "movimientos cripto pendientes por clasificar"}
+                  </span>
+                </button>
+              )}
               {discreetAlerts.length > 0 && (
                 <button
                   type="button"
@@ -1715,8 +1943,18 @@ export default function AccountingPage() {
                     : "text-slate-400 hover:text-white"
                 }`}
               >
-                <span className="sm:hidden">USDT ({walletMovements.length})</span>
-                <span className="hidden sm:inline">Movimientos USDT ({walletMovements.length})</span>
+                <span className="sm:hidden">
+                  USDT ({walletMovements.length})
+                  {pendingWalletCount > 0 ? ` · ${pendingWalletCount}!` : ""}
+                </span>
+                <span className="hidden sm:inline-flex items-center gap-1.5">
+                  <span>Movimientos USDT ({walletMovements.length})</span>
+                  {pendingWalletCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px]">
+                      {pendingWalletCount} pend.
+                    </span>
+                  )}
+                </span>
               </button>
             </div>
 
@@ -2196,43 +2434,76 @@ export default function AccountingPage() {
               const validUsdtMovs = walletMovements.filter(
                 (m) =>
                   String(m.asset || "USDT").toUpperCase() === "USDT" &&
+                  m.classification_status !== "PENDING" &&
                   (!m.status || ["COMPLETED", "SUCCESS"].includes(String(m.status).toUpperCase()))
               );
               return (
-                walletMovements.length > 0 && (
-                  <div className="px-4 py-2.5 border-b border-[#1e2430] bg-surface-container/50 flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums">
-                    <span className="text-tertiary">
-                      Entradas Pay / Depósitos:{" "}
-                      <strong>
-                        +
-                        {validUsdtMovs
-                          .filter((m) => m.movement_type === "DEPOSIT")
-                          .reduce((acc, m) => acc + Number(m.amount || 0), 0)
-                          .toFixed(2)}{" "}
-                        USDT
-                      </strong>
-                    </span>
-                    <span className="text-amber-300">
-                      Salidas en Binance:{" "}
-                      <strong>
-                        -
+                <>
+                  {pendingWalletCount > 0 && (
+                    <div
+                      role="alert"
+                      className="px-4 py-2.5 border-b border-amber-500/35 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2 text-xs font-mono"
+                    >
+                      <div className="text-amber-200 flex items-center gap-2 min-w-0">
+                        <span className="material-symbols-outlined text-[16px] text-amber-400 shrink-0">
+                          pending_actions
+                        </span>
+                        <span>
+                          <strong>
+                            {pendingWalletCount}{" "}
+                            {pendingWalletCount === 1
+                              ? "movimiento cripto pendiente por clasificar"
+                              : "movimientos cripto pendientes por clasificar"}
+                          </strong>{" "}
+                          — No afectan el Libro Diario SHA-256 ni el PEPS hasta que los clasifiques.
+                        </span>
+                      </div>
+                      {pendingWalletMovements.length > 0 && !periodClosed && (
+                        <button
+                          type="button"
+                          onClick={() => openClassifyModal(pendingWalletMovements[0])}
+                          className="px-2.5 py-1 rounded-lg bg-amber-500/25 border border-amber-400/50 hover:bg-amber-500/35 text-amber-100 text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap"
+                        >
+                          Clasificar primero
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {walletMovements.length > 0 && (
+                    <div className="px-4 py-2.5 border-b border-[#1e2430] bg-surface-container/50 flex flex-wrap items-center gap-3 text-[11px] font-mono tabular-nums">
+                      <span className="text-tertiary">
+                        Entradas Pay / Depósitos:{" "}
+                        <strong>
+                          +
+                          {validUsdtMovs
+                            .filter((m) => m.movement_type === "DEPOSIT")
+                            .reduce((acc, m) => acc + Number(m.amount || 0), 0)
+                            .toFixed(2)}{" "}
+                          USDT
+                        </strong>
+                      </span>
+                      <span className="text-amber-300">
+                        Salidas en Binance:{" "}
+                        <strong>
+                          -
+                          {validUsdtMovs
+                            .filter((m) => m.movement_type === "WITHDRAWAL")
+                            .reduce((acc, m) => acc + Number(m.amount || 0) + Number(m.fee || 0), 0)
+                            .toFixed(2)}{" "}
+                          USDT
+                        </strong>
+                      </span>
+                      <span className="text-slate-400">
+                        Comisiones red:{" "}
                         {validUsdtMovs
                           .filter((m) => m.movement_type === "WITHDRAWAL")
-                          .reduce((acc, m) => acc + Number(m.amount || 0) + Number(m.fee || 0), 0)
-                          .toFixed(2)}{" "}
+                          .reduce((acc, m) => acc + Number(m.fee || 0), 0)
+                          .toFixed(4)}{" "}
                         USDT
-                      </strong>
-                    </span>
-                    <span className="text-slate-400">
-                      Comisiones red:{" "}
-                      {validUsdtMovs
-                        .filter((m) => m.movement_type === "WITHDRAWAL")
-                        .reduce((acc, m) => acc + Number(m.fee || 0), 0)
-                        .toFixed(4)}{" "}
-                      USDT
-                    </span>
-                  </div>
-                )
+                      </span>
+                    </div>
+                  )}
+                </>
               );
             })()}
 
@@ -2263,10 +2534,25 @@ export default function AccountingPage() {
                             <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-[10px] font-mono text-slate-300">
                               {channelLabel}
                             </span>
-                            {wm.transfer_scope === "THIRD_PARTY_PAYMENT" && (
-                              <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300">
-                                IGTF 3%
+                            {wm.classification_status === "PENDING" ? (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[10px] font-mono font-semibold text-amber-300">
+                                Pendiente por clasificar
                               </span>
+                            ) : (
+                              <>
+                                {wm.fiscal_category && WALLET_CATEGORY_BADGE[wm.fiscal_category] && (
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${WALLET_CATEGORY_BADGE[wm.fiscal_category].cls}`}
+                                  >
+                                    {WALLET_CATEGORY_BADGE[wm.fiscal_category].label}
+                                  </span>
+                                )}
+                                {Boolean(wm.igtf_applicable) && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                                    IGTF 3%
+                                  </span>
+                                )}
+                              </>
                             )}
                           </div>
                           <div className="text-[10px] font-mono text-slate-400 mt-1 tabular-nums">
@@ -2299,14 +2585,26 @@ export default function AccountingPage() {
                             <div className="text-[10px] text-slate-500 truncate">{wm.note}</div>
                           )}
                         </div>
-                        <button
-                          type="button"
-                          disabled={periodClosed}
-                          onClick={() => void handleDeleteWalletMovement(wm.id)}
-                          className="text-[11px] font-mono text-slate-400 hover:text-error disabled:opacity-40 shrink-0 cursor-pointer"
-                        >
-                          Eliminar
-                        </button>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {wm.classification_status === "PENDING" && (
+                            <button
+                              type="button"
+                              disabled={periodClosed}
+                              onClick={() => openClassifyModal(wm)}
+                              className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[11px] font-mono font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-40 cursor-pointer"
+                            >
+                              Clasificar
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={periodClosed}
+                            onClick={() => void handleDeleteWalletMovement(wm.id)}
+                            className="text-[11px] font-mono text-slate-400 hover:text-error disabled:opacity-40 cursor-pointer"
+                          >
+                            Eliminar
+                          </button>
+                        </div>
                       </div>
                     </div>
                   );
@@ -2356,10 +2654,25 @@ export default function AccountingPage() {
                               <span className="px-2 py-0.5 rounded bg-surface-container border border-[#283140] text-[10px] font-mono text-slate-300">
                                 {channelLabel}
                               </span>
-                              {wm.transfer_scope === "THIRD_PARTY_PAYMENT" && (
-                                <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300">
-                                  IGTF 3%
+                              {wm.classification_status === "PENDING" ? (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-[10px] font-mono font-semibold text-amber-300">
+                                  Pendiente por clasificar
                                 </span>
+                              ) : (
+                                <>
+                                  {wm.fiscal_category && WALLET_CATEGORY_BADGE[wm.fiscal_category] && (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${WALLET_CATEGORY_BADGE[wm.fiscal_category].cls}`}
+                                    >
+                                      {WALLET_CATEGORY_BADGE[wm.fiscal_category].label}
+                                    </span>
+                                  )}
+                                  {Boolean(wm.igtf_applicable) && (
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                                      IGTF 3%
+                                    </span>
+                                  )}
+                                </>
                               )}
                             </div>
                           </td>
@@ -2383,14 +2696,26 @@ export default function AccountingPage() {
                             {wm.fee > 0 ? `${wm.fee.toFixed(4)} ${wm.asset}` : "-"}
                           </td>
                           <td className="py-3 px-4 text-right">
-                            <button
-                              type="button"
-                              disabled={periodClosed}
-                              onClick={() => void handleDeleteWalletMovement(wm.id)}
-                              className="text-[11px] font-mono text-slate-400 hover:text-error disabled:opacity-40 cursor-pointer"
-                            >
-                              Eliminar
-                            </button>
+                            <div className="inline-flex items-center justify-end gap-2">
+                              {wm.classification_status === "PENDING" && (
+                                <button
+                                  type="button"
+                                  disabled={periodClosed}
+                                  onClick={() => openClassifyModal(wm)}
+                                  className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-[11px] font-mono font-bold text-amber-200 hover:bg-amber-500/30 disabled:opacity-40 cursor-pointer"
+                                >
+                                  Clasificar
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={periodClosed}
+                                onClick={() => void handleDeleteWalletMovement(wm.id)}
+                                className="text-[11px] font-mono text-slate-400 hover:text-error disabled:opacity-40 cursor-pointer"
+                              >
+                                Eliminar
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -2439,7 +2764,12 @@ export default function AccountingPage() {
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => setWmType("DEPOSIT")}
+                      onClick={() => {
+                        setWmType("DEPOSIT");
+                        setWmFiscalCategory("OWN_TRANSFER");
+                        setWmTransferScope("SELF_TRANSFER");
+                        setWmIgtfApplicable(false);
+                      }}
                       className={`px-3 py-2 rounded-xl border text-xs font-mono font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                         wmType === "DEPOSIT"
                           ? "bg-tertiary/15 border-tertiary/50 text-tertiary"
@@ -2451,7 +2781,12 @@ export default function AccountingPage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => setWmType("WITHDRAWAL")}
+                      onClick={() => {
+                        setWmType("WITHDRAWAL");
+                        setWmFiscalCategory("OWN_TRANSFER");
+                        setWmTransferScope("SELF_TRANSFER");
+                        setWmIgtfApplicable(false);
+                      }}
                       className={`px-3 py-2 rounded-xl border text-xs font-mono font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
                         wmType === "WITHDRAWAL"
                           ? "bg-amber-500/15 border-amber-500/50 text-amber-300"
@@ -2546,43 +2881,99 @@ export default function AccountingPage() {
                 </div>
               )}
 
-              <div>
-                <span id="wm-scope-label" className="block text-[10px] font-mono uppercase text-slate-400 mb-1.5">
-                  Clasificación fiscal (IGTF Decreto 4.972)
+              <div className="space-y-2">
+                <span id="wm-scope-label" className="block text-[10px] font-mono uppercase text-slate-400">
+                  Naturaleza fiscal ({wmType === "DEPOSIT" ? "Entrada" : "Salida"})
                 </span>
-                <div role="group" aria-labelledby="wm-scope-label" className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    aria-pressed={wmTransferScope === "SELF_TRANSFER"}
-                    onClick={() => setWmTransferScope("SELF_TRANSFER")}
-                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
-                      wmTransferScope === "SELF_TRANSFER"
-                        ? "bg-tertiary/15 border-tertiary/50 text-tertiary font-semibold"
-                        : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    Traspaso propio (0% IGTF)
-                  </button>
-                  <button
-                    type="button"
-                    aria-pressed={wmTransferScope === "THIRD_PARTY_PAYMENT"}
-                    onClick={() => setWmTransferScope("THIRD_PARTY_PAYMENT")}
-                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
-                      wmTransferScope === "THIRD_PARTY_PAYMENT"
-                        ? "bg-amber-500/15 border-amber-500/50 text-amber-300 font-semibold"
-                        : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
-                    }`}
-                  >
-                    Pago a tercero (3% IGTF)
-                  </button>
+                <div role="group" aria-labelledby="wm-scope-label" className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {(wmType === "DEPOSIT" ? WALLET_DEPOSIT_OPTIONS : WALLET_WITHDRAWAL_OPTIONS).map((opt) => {
+                    const selected = wmFiscalCategory === opt.value;
+                    const allowsIgtf =
+                      opt.value === "BUSINESS_EXPENSE" || opt.value === "THIRD_PARTY_PAYMENT";
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        aria-pressed={selected}
+                        onClick={() => {
+                          setWmFiscalCategory(opt.value);
+                          setWmTransferScope(
+                            allowsIgtf ? "THIRD_PARTY_PAYMENT" : "SELF_TRANSFER"
+                          );
+                          if (!isUserSpe || !allowsIgtf) {
+                            setWmIgtfApplicable(false);
+                          }
+                        }}
+                        className={`p-2 rounded-lg border text-left cursor-pointer transition-colors ${
+                          selected
+                            ? "bg-primary-container/15 border-primary-container/60 text-white"
+                            : "bg-surface-container border-[#1e2430] text-slate-300 hover:border-slate-500"
+                        }`}
+                      >
+                        <div className="text-[11px] font-mono font-bold">{opt.label}</div>
+                        <div className="text-[10px] text-slate-400 leading-snug mt-0.5">
+                          {opt.accountHint}
+                        </div>
+                      </button>
+                    );
+                  })}
                 </div>
+
+                {!isUserSpe ? (
+                  <div className="px-3 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-[11px] font-mono text-slate-300">
+                    Contribuyente Ordinario · IGTF 0% (Decreto 4.972 3% solo aplica a SPE).
+                  </div>
+                ) : wmFiscalCategory === "BUSINESS_EXPENSE" ||
+                  wmFiscalCategory === "THIRD_PARTY_PAYMENT" ? (
+                  <div role="group" aria-label="Alícuota IGTF SPE" className="grid grid-cols-2 gap-2 pt-1">
+                    <button
+                      type="button"
+                      aria-pressed={!wmIgtfApplicable}
+                      onClick={() => setWmIgtfApplicable(false)}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
+                        !wmIgtfApplicable
+                          ? "bg-tertiary/15 border-tertiary/50 text-tertiary font-semibold"
+                          : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      Exento / 0% IGTF
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={wmIgtfApplicable}
+                      onClick={() => setWmIgtfApplicable(true)}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-mono text-center cursor-pointer transition-colors ${
+                        wmIgtfApplicable
+                          ? "bg-amber-500/15 border-amber-500/50 text-amber-300 font-semibold"
+                          : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      Aplica 3% IGTF (SPE)
+                    </button>
+                  </div>
+                ) : (
+                  <div className="px-3 py-1.5 rounded-lg bg-surface-container border border-[#1e2430] text-[10px] font-mono text-slate-400">
+                    0% IGTF · Movimiento propio o no gravado por Decreto 4.972.
+                  </div>
+                )}
               </div>
 
-              {wmType === "DEPOSIT" && wmTransferScope === "SELF_TRANSFER" && (
+              {wmType === "DEPOSIT" && (
                 <div className="space-y-1.5">
-                  <label htmlFor="wm-unit-cost" className="block text-[10px] font-mono uppercase text-slate-400">
-                    Costo unitario real (Bs./USDT, opcional — vacío = BCV)
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label htmlFor="wm-unit-cost" className="block text-[10px] font-mono uppercase text-slate-400">
+                      Costo unitario real (Bs./USDT, opcional — vacío = BCV)
+                    </label>
+                    {suggestedBcvRate > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setWmUnitCostVes(Number(suggestedBcvRate.toFixed(4)))}
+                        className="text-[10px] font-mono text-primary hover:underline cursor-pointer"
+                      >
+                        Usar BCV ({suggestedBcvRate.toFixed(2)})
+                      </button>
+                    )}
+                  </div>
                   <BankAmountInput
                     id="wm-unit-cost"
                     value={wmUnitCostVes}
@@ -2998,6 +3389,34 @@ export default function AccountingPage() {
                   />
                 </div>
 
+                {pendingWalletCount > 0 && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-xs font-mono text-amber-200 space-y-2"
+                  >
+                    <div>
+                      Cierre bloqueado: tienes{" "}
+                      <strong>
+                        {pendingWalletCount}{" "}
+                        {pendingWalletCount === 1
+                          ? "movimiento cripto pendiente por clasificar"
+                          : "movimientos cripto pendientes por clasificar"}
+                      </strong>{" "}
+                      en el período. Clasifica cada movimiento para sellar el Libro Diario.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowCloseModal(false);
+                        setActiveTab("WALLET");
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-500/25 border border-amber-400/50 text-amber-100 text-[11px] font-bold hover:bg-amber-500/35 cursor-pointer"
+                    >
+                      Ir a clasificar en Movimientos USDT
+                    </button>
+                  </div>
+                )}
+
                 <div className="flex justify-end gap-2 pt-1">
                   <button
                     type="button"
@@ -3011,7 +3430,7 @@ export default function AccountingPage() {
                   </button>
                   <button
                     type="button"
-                    disabled={closeConfirmText !== "CERRAR-MES"}
+                    disabled={closeConfirmText !== "CERRAR-MES" || pendingWalletCount > 0}
                     onClick={async () => {
                       try {
                         const periodStr = `${year}-${String(month).padStart(2, "0")}`;
@@ -3054,6 +3473,247 @@ export default function AccountingPage() {
                   </button>
                 </div>
               </div>
+            </div>
+          );
+        })()}
+
+        {/* SPEC-029: Modal de Clasificación Fiscal para movimientos USDT sincronizados */}
+        {classifyTarget && (() => {
+          const isDeposit = classifyTarget.movement_type === "DEPOSIT";
+          const options = isDeposit ? WALLET_DEPOSIT_OPTIONS : WALLET_WITHDRAWAL_OPTIONS;
+          const allowsIgtf =
+            classifyCategory === "BUSINESS_EXPENSE" ||
+            classifyCategory === "THIRD_PARTY_PAYMENT";
+          const parsedUnitCost = Number(classifyUnitCostVes.replace(",", "."));
+          const previewVes =
+            isDeposit &&
+            classifyUnitCostVes.trim() !== "" &&
+            !Number.isNaN(parsedUnitCost) &&
+            parsedUnitCost > 0
+              ? Number(classifyTarget.amount || 0) * parsedUnitCost
+              : null;
+
+          return (
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="classify-modal-title"
+              className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4 overscroll-contain"
+            >
+              <form
+                onSubmit={handleSubmitClassify}
+                className="w-full max-w-lg rounded-2xl bg-surface-container-low border border-amber-500/40 p-5 sm:p-6 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto overscroll-contain animate-panel-enter"
+              >
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2
+                      id="classify-modal-title"
+                      className="text-base font-bold text-white flex items-center gap-2"
+                    >
+                      <span className="material-symbols-outlined text-[18px] text-amber-400">
+                        fact_check
+                      </span>
+                      <span>Clasificar movimiento USDT</span>
+                    </h2>
+                    <p className="text-[11px] font-mono text-slate-400 mt-0.5 tabular-nums">
+                      {isDeposit ? "↓ Entrada" : "↑ Salida"} ·{" "}
+                      <strong className="text-white">
+                        {Number(classifyTarget.amount || 0).toFixed(4)} {classifyTarget.asset}
+                      </strong>
+                      {classifyTarget.fee > 0
+                        ? ` (+ ${Number(classifyTarget.fee).toFixed(4)} fee red)`
+                        : ""}{" "}
+                      · {classifyTarget.date_vet}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={savingClassify}
+                    onClick={() => setClassifyTarget(null)}
+                    className="text-xs font-mono text-slate-400 hover:text-white cursor-pointer"
+                  >
+                    Cerrar
+                  </button>
+                </div>
+
+                {classifyTarget.counterparty && (
+                  <div className="px-3 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-[11px] font-mono text-slate-300 truncate">
+                    Contraparte / Referencia: {classifyTarget.counterparty}
+                  </div>
+                )}
+
+                <div className="space-y-2">
+                  <span
+                    id="classify-cat-label"
+                    className="block text-[10px] font-mono uppercase text-slate-400"
+                  >
+                    Categoría contable y fiscal ({isDeposit ? "Entrada" : "Salida"})
+                  </span>
+                  <div
+                    role="radiogroup"
+                    aria-labelledby="classify-cat-label"
+                    className="grid grid-cols-1 gap-2"
+                  >
+                    {options.map((opt) => {
+                      const active = classifyCategory === opt.value;
+                      const catIgtfAllowed =
+                        opt.value === "BUSINESS_EXPENSE" ||
+                        opt.value === "THIRD_PARTY_PAYMENT";
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          onClick={() => {
+                            setClassifyCategory(opt.value);
+                            if (!isUserSpe || !catIgtfAllowed) {
+                              setClassifyIgtf(false);
+                            }
+                          }}
+                          className={`p-2.5 rounded-xl border text-left cursor-pointer transition-colors ${
+                            active
+                              ? "bg-primary-container/15 border-primary-container/60 text-white"
+                              : "bg-surface-container border-[#1e2430] text-slate-300 hover:border-slate-500"
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-mono font-bold">{opt.label}</span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {opt.accountHint}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-400 mt-0.5">{opt.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Regla visual IGTF: Ordinario 0% oculta selector 3%; SPE muestra 0% vs 3% cuando aplica */}
+                {!isUserSpe ? (
+                  <div className="px-3 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-[11px] font-mono text-slate-300">
+                    Contribuyente Ordinario · IGTF 0% (exento de retención Decreto 4.972).
+                  </div>
+                ) : allowsIgtf ? (
+                  <div className="space-y-1.5">
+                    <span className="block text-[10px] font-mono uppercase text-slate-400">
+                      IGTF Decreto 4.972 (Sujeto Pasivo Especial)
+                    </span>
+                    <div role="group" aria-label="Selector IGTF SPE" className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        aria-pressed={!classifyIgtf}
+                        onClick={() => setClassifyIgtf(false)}
+                        className={`px-2.5 py-2 rounded-lg border text-xs font-mono cursor-pointer transition-colors ${
+                          !classifyIgtf
+                            ? "bg-tertiary/15 border-tertiary/50 text-tertiary font-semibold"
+                            : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Exento · 0% IGTF
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={classifyIgtf}
+                        onClick={() => setClassifyIgtf(true)}
+                        className={`px-2.5 py-2 rounded-lg border text-xs font-mono cursor-pointer transition-colors ${
+                          classifyIgtf
+                            ? "bg-amber-500/15 border-amber-500/50 text-amber-300 font-semibold"
+                            : "bg-surface-container border-[#1e2430] text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Aplica 3% IGTF (SPE)
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="px-3 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-[11px] font-mono text-slate-400">
+                    0% IGTF · Categoría no gravada con IGTF.
+                  </div>
+                )}
+
+                {isDeposit && (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor="classify-unit-cost"
+                        className="block text-[10px] font-mono uppercase text-slate-400"
+                      >
+                        Costo unitario real (Bs./USDT, opcional)
+                      </label>
+                      {suggestedBcvRate > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setClassifyUnitCostVes(suggestedBcvRate.toFixed(4))}
+                          className="text-[10px] font-mono text-primary hover:underline cursor-pointer"
+                        >
+                          Usar tasa BCV ({suggestedBcvRate.toFixed(2)})
+                        </button>
+                      )}
+                    </div>
+                    <input
+                      id="classify-unit-cost"
+                      type="text"
+                      inputMode="decimal"
+                      autoComplete="off"
+                      value={classifyUnitCostVes}
+                      onChange={(e) => setClassifyUnitCostVes(e.target.value)}
+                      placeholder={
+                        suggestedBcvRate > 0
+                          ? `Vacío = BCV oficial (~Bs. ${suggestedBcvRate.toFixed(2)})`
+                          : "Vacío = Tasa BCV oficial del día"
+                      }
+                      className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white text-right tabular-nums"
+                    />
+                    {previewVes !== null && (
+                      <div className="text-[10px] font-mono text-tertiary text-right tabular-nums">
+                        Lote FIFO valorado en Bs.{" "}
+                        {previewVes.toLocaleString("es-VE", {
+                          minimumFractionDigits: 2,
+                          maximumFractionDigits: 2,
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div>
+                  <label
+                    htmlFor="classify-note"
+                    className="block text-[10px] font-mono uppercase text-slate-400 mb-1"
+                  >
+                    Concepto / respaldo contable (opcional)
+                  </label>
+                  <input
+                    id="classify-note"
+                    type="text"
+                    autoComplete="off"
+                    value={classifyNote}
+                    onChange={(e) => setClassifyNote(e.target.value)}
+                    placeholder="Ej. Pago servidor VPS, Traspaso Binance Pay propio, Retiro mensual"
+                    className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs text-white"
+                  />
+                </div>
+
+                <div className="flex justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    disabled={savingClassify}
+                    onClick={() => setClassifyTarget(null)}
+                    className="px-3.5 py-2 rounded-lg bg-surface-container text-xs text-slate-300 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={savingClassify}
+                    className="px-4 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                  >
+                    {savingClassify ? "Asentando..." : "Confirmar y Asentar (SHA-256)"}
+                  </button>
+                </div>
+              </form>
             </div>
           );
         })()}

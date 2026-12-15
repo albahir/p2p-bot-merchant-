@@ -80,6 +80,22 @@ class FiscalReconciliationResponse(BaseModel):
     deductible_fees_ves: float = 0.0
     informative_cost_fees_ves: float = 0.0
     igtf_unvalued_count: int = 0
+    buy_exchange_fees_ves: float = 0.0
+    sell_exchange_fees_ves: float = 0.0
+    reconciled_orders_count: int = 0
+    unreconciled_orders_count: int = 0
+    reconciled_buy_orders_count: int = 0
+    unreconciled_buy_orders_count: int = 0
+    gross_peps_profit_ves: float = 0.0
+    deductibles_ves: float = 0.0
+    uncovered_usdt: float = 0.0
+    has_missing_cost_basis: bool = False
+    gross_operating_profit_usdt: float = 0.0
+    net_operating_profit_usdt: float = 0.0
+    binance_fees_usdt: float = 0.0
+    pending_classification_count: int = 0
+    direct_income_ves: float = 0.0
+    operating_expenses_ves: float = 0.0
 
 
 def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> FiscalReconciliationResponse:
@@ -135,6 +151,22 @@ def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> Fisc
         deductible_fees_ves=res.deductible_fees_ves,
         informative_cost_fees_ves=res.informative_cost_fees_ves,
         igtf_unvalued_count=res.igtf_unvalued_count,
+        buy_exchange_fees_ves=res.buy_exchange_fees_ves,
+        sell_exchange_fees_ves=res.sell_exchange_fees_ves,
+        reconciled_orders_count=res.reconciled_orders_count,
+        unreconciled_orders_count=res.unreconciled_orders_count,
+        reconciled_buy_orders_count=res.reconciled_buy_orders_count,
+        unreconciled_buy_orders_count=res.unreconciled_buy_orders_count,
+        gross_peps_profit_ves=res.gross_peps_profit_ves,
+        deductibles_ves=res.deductibles_ves,
+        uncovered_usdt=res.uncovered_usdt,
+        has_missing_cost_basis=res.has_missing_cost_basis,
+        gross_operating_profit_usdt=res.gross_operating_profit_usdt,
+        net_operating_profit_usdt=res.net_operating_profit_usdt,
+        binance_fees_usdt=res.binance_fees_usdt,
+        pending_classification_count=res.pending_classification_count,
+        direct_income_ves=res.direct_income_ves,
+        operating_expenses_ves=res.operating_expenses_ves,
     )
 
 

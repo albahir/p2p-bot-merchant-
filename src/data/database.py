@@ -99,6 +99,10 @@ def init_db() -> None:
         "wallet_movements": [
             ("user_id", "INTEGER"),
             ("note", "VARCHAR(255)"),
+            ("classification_status", "VARCHAR(20) DEFAULT 'CLASSIFIED'"),
+            ("fiscal_category", "VARCHAR(40)"),
+            ("igtf_applicable", "BOOLEAN DEFAULT FALSE"),
+            ("unit_cost_ves", "NUMERIC(18, 8)"),
         ],
         "accounting_period_balances": [
             ("cutoff_start_date", "DATE"),
@@ -106,6 +110,7 @@ def init_db() -> None:
         "app_users": [
             ("full_name", "VARCHAR(120)"),
             ("tax_id", "VARCHAR(30)"),
+            ("spe_qualified", "BOOLEAN"),
             ("email", "VARCHAR(150)"),
             ("email_verified", "BOOLEAN DEFAULT FALSE"),
             ("google_sheet_id", "VARCHAR(100)"),
@@ -166,6 +171,17 @@ def init_db() -> None:
                 logging.getLogger("database").debug(
                     "Verificación de columna %s.%s: %s", table_name, col_name, err
                 )
+
+    for backfill_sql in (
+        "UPDATE wallet_movements SET classification_status = 'CLASSIFIED' WHERE classification_status IS NULL",
+        "UPDATE wallet_movements SET igtf_applicable = FALSE WHERE igtf_applicable IS NULL",
+    ):
+        try:
+            with engine.connect() as conn:
+                conn.execute(text(backfill_sql))
+                conn.commit()
+        except SQLAlchemyError as err:
+            logging.getLogger("database").debug("Backfill wallet_movements: %s", err)
 
     # Endurecimiento relacional no destructivo para PostgreSQL (FKs + UNIQUE por usuario sin borrar usuarios)
     if not _IS_SQLITE:

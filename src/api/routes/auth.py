@@ -1381,6 +1381,9 @@ def update_recovery_profile(
     if req.tax_id is not None and req.tax_id.strip():
         current_user.tax_id = _validate_and_normalize_tax_id(req.tax_id)  # type: ignore[assignment]
 
+    if "spe_qualified" in req.model_fields_set:
+        current_user.spe_qualified = req.spe_qualified  # type: ignore[assignment]
+
     if req.binance_nickname is not None:
         clean_bnick = re.sub(r"\s+", " ", req.binance_nickname.strip())[:80]
         current_user.binance_nickname = clean_bnick or None  # type: ignore[assignment]

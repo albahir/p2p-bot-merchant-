@@ -23,6 +23,8 @@ export interface User {
   username: string;
   full_name?: string | null;
   tax_id?: string | null;
+  spe_qualified?: boolean | null;
+  is_special_taxpayer?: boolean;
   email?: string | null;
   role: "ADMIN" | "TRADER" | "INVITADO";
   telegram_id?: string | null;
@@ -925,6 +927,7 @@ export type RecoveryMethod =
 export interface RecoveryProfileUpdateData {
   full_name?: string;
   tax_id?: string;
+  spe_qualified?: boolean | null;
   telegram_id?: string;
   email?: string;
   email_verification_token?: string;
@@ -1580,6 +1583,9 @@ export interface FiscalSummary {
   gross_operating_profit_usdt?: number;
   net_operating_profit_usdt?: number;
   binance_fees_usdt?: number;
+  pending_classification_count?: number;
+  direct_income_ves?: number;
+  operating_expenses_ves?: number;
 }
 
 export async function getFiscalSummary(
@@ -1756,6 +1762,7 @@ export interface AccountingPeriodConfig {
   actual_final_banks: Record<string, number> | null;
   bcv_day1_rate: number;
   orders_count_in_period: number;
+  pending_classification_count?: number;
 }
 
 export async function getAccountingPeriodConfig(
@@ -1786,6 +1793,16 @@ export async function saveAccountingPeriodConfig(payload: {
   });
 }
 
+export type WalletClassificationStatus = "PENDING" | "CLASSIFIED";
+
+export type WalletFiscalCategory =
+  | "OWN_TRANSFER"
+  | "CAPITAL_CONTRIBUTION"
+  | "DIRECT_INCOME"
+  | "BUSINESS_EXPENSE"
+  | "THIRD_PARTY_PAYMENT"
+  | "OWNER_DRAW";
+
 export interface WalletMovementItem {
   id: number;
   movement_type: "DEPOSIT" | "WITHDRAWAL";
@@ -1799,6 +1816,9 @@ export interface WalletMovementItem {
   status: string;
   date_vet: string;
   transfer_scope?: "UNCLASSIFIED" | "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT";
+  classification_status?: WalletClassificationStatus;
+  fiscal_category?: WalletFiscalCategory | null;
+  igtf_applicable?: boolean;
   unit_cost_ves?: number | null;
 }
 
@@ -1812,7 +1832,16 @@ export interface CreateWalletMovementPayload {
   note?: string;
   date_vet?: string;
   transfer_scope?: "UNCLASSIFIED" | "SELF_TRANSFER" | "THIRD_PARTY_PAYMENT";
+  fiscal_category?: WalletFiscalCategory;
+  igtf_applicable?: boolean;
   unit_cost_ves?: number;
+}
+
+export interface ClassifyWalletMovementPayload {
+  fiscal_category: WalletFiscalCategory;
+  igtf_applicable?: boolean;
+  unit_cost_ves?: number | null;
+  note?: string;
 }
 
 export interface SyncBinancePayResponse {
@@ -1826,7 +1855,21 @@ export interface SyncBinancePayResponse {
   pay_out_count?: number;
   deposits_count?: number;
   withdrawals_count?: number;
+  pending_classification_count?: number;
   warnings?: string[];
+}
+
+export async function classifyWalletMovement(
+  movementId: number,
+  payload: ClassifyWalletMovementPayload
+): Promise<WalletMovementItem> {
+  return apiRequest<WalletMovementItem>(
+    `/api/accounting/wallet-movements/${movementId}/classify`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
 }
 
 export async function listWalletMovements(

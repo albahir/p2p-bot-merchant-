@@ -127,7 +127,15 @@ def test_sandbox_ingestion_and_metrics_lifecycle(test_db_session):
     # Las ganancias por lote individual difieren entre FIFO y Promedio
     assert fifo_results[0].acquisition_cost_fiat != avg_results[0].acquisition_cost_fiat
 
-    # 7. Simulación Dinámica: El comerciante ejecuta una nueva venta en el Sandbox
+    # 7. Simulación Dinámica: El comerciante compra 50 USDT a 36.00 VES y ejecuta una nueva venta a 38.50 VES
+    client.add_simulated_trade(
+        order_number="202610140005B",
+        trade_type="BUY",
+        amount=50.0,
+        unit_price=36.00,
+        fee_fiat=0.0,
+        status="COMPLETED",
+    )
     # Venta de 50 USDT a 38.50 VES = 1925.00 VES con 2.00 Bs de comisión
     client.add_simulated_trade(
         order_number="202610140006",
@@ -138,9 +146,9 @@ def test_sandbox_ingestion_and_metrics_lifecycle(test_db_session):
         status="COMPLETED"
     )
 
-    # Sincronizar de nuevo: debe detectar exactamente 1 orden nueva
+    # Sincronizar de nuevo: deben detectarse exactamente 2 órdenes nuevas (BUY + SELL)
     inserted_dynamic = ingestor.ingest_recent_orders(trade_type="ALL", days_back=7)
-    assert inserted_dynamic == 1, "Debe insertarse exactamente la nueva orden simulada"
+    assert inserted_dynamic == 2, "Deben insertarse exactamente las 2 nuevas órdenes simuladas"
 
     # 8. Verificación de Métricas Actualizadas dinámicamente
     db = test_db_session()
@@ -148,9 +156,9 @@ def test_sandbox_ingestion_and_metrics_lifecycle(test_db_session):
     updated_completed = repo.list_completed()
     db.close()
 
-    assert len(updated_completed) == 5
+    assert len(updated_completed) == 6
     new_total_volume = sum(o.fiat_amount for o in updated_completed)
-    assert new_total_volume == 18616.00 + 1925.00
+    assert new_total_volume == 18616.00 + 1800.00 + 1925.00
 
     new_fifo_results = fifo.process_orders(updated_completed)
     assert len(new_fifo_results) == 3  # Ahora hay 3 ventas procesadas

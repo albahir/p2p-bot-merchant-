@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from src.reporting.islr_calculator import is_user_spe_qualified
+
 
 class LoginRequest(BaseModel):
     """Credenciales para inicio de sesión clásico con usuario, correo o Telegram ID."""
@@ -75,6 +77,7 @@ class RecoveryProfileUpdateRequest(BaseModel):
     """Actualización de datos de respaldo y recuperación para usuarios existentes."""
     full_name: str | None = Field(default=None, max_length=120)
     tax_id: str | None = Field(default=None, max_length=30)
+    spe_qualified: bool | None = Field(default=None, description="Calificación tributaria SPE explícita (None=auto por RIF, True=SPE, False=Ordinario)")
     telegram_id: str | None = Field(default=None, max_length=30)
     email: str | None = Field(default=None, max_length=150)
     email_verification_token: str | None = Field(default=None)
@@ -118,6 +121,8 @@ class UserPublicResponse(BaseModel):
     username: str
     full_name: str | None = None
     tax_id: str | None = None
+    spe_qualified: bool | None = None
+    is_special_taxpayer: bool = False
     email: str | None = None
     email_verified: bool = False
     role: str
@@ -174,6 +179,11 @@ class UserPublicResponse(BaseModel):
             "username": getattr(data, "username", ""),
             "full_name": full_name_val,
             "tax_id": getattr(data, "tax_id", None),
+            "spe_qualified": getattr(data, "spe_qualified", None),
+            "is_special_taxpayer": is_user_spe_qualified(
+                tax_id=getattr(data, "tax_id", None),
+                spe_qualified=getattr(data, "spe_qualified", None),
+            ),
             "email": email_val,
             "email_verified": bool(getattr(data, "email_verified", False)),
             "role": getattr(data, "role", "INVITADO"),

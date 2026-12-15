@@ -27,6 +27,9 @@ from src.reporting.islr_calculator import (
     compute_islr_estimation,
     compute_spe_biweekly_metrics,
     extract_wallet_transfer_scope,
+    extract_wallet_unit_cost_ves,
+    is_wallet_movement_pending,
+    resolve_wallet_igtf_taxable,
 )
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
 
@@ -90,6 +93,22 @@ class FiscalReconciliationResult:
     deposit_cost_ves: float = 0.0
     withdrawal_cost_ves: float = 0.0
     igtf_unvalued_count: int = 0
+    buy_exchange_fees_ves: float = 0.0
+    sell_exchange_fees_ves: float = 0.0
+    reconciled_orders_count: int = 0
+    unreconciled_orders_count: int = 0
+    reconciled_buy_orders_count: int = 0
+    unreconciled_buy_orders_count: int = 0
+    gross_peps_profit_ves: float = 0.0
+    deductibles_ves: float = 0.0
+    uncovered_usdt: float = 0.0
+    has_missing_cost_basis: bool = False
+    gross_operating_profit_usdt: float = 0.0
+    net_operating_profit_usdt: float = 0.0
+    binance_fees_usdt: float = 0.0
+    pending_classification_count: int = 0
+    direct_income_ves: float = 0.0
+    operating_expenses_ves: float = 0.0
 
 
 class FiscalReconciler:
@@ -305,13 +324,31 @@ class FiscalReconciler:
             }
         )
 
-        # Obtener movimientos de billetera (Depósitos y Retiros)
+        tax_id = None
+        spe_qualified: bool | None = None
+        if self.user_id is not None:
+            usr = self.db.query(User).filter(User.id == self.user_id).first()
+            if usr is not None:
+                if usr.tax_id:
+                    tax_id = str(usr.tax_id)
+                spe_qualified = getattr(usr, "spe_qualified", None)
+
+        # Obtener movimientos de billetera (Depósitos y Retiros ya clasificados) y contar pendientes
+        pending_classification_count = self.wallet_repo.count_pending_in_period(
+            start_date=eff_start_dt if not (all_time and date_from_dt is None and date_to_dt is None) else None,
+            end_date=eff_end_dt if not (all_time and date_from_dt is None and date_to_dt is None) else None,
+            user_id=self.user_id,
+        )
         all_movements = (
             self.wallet_repo.list_completed()
             if (all_time and date_from_dt is None and date_to_dt is None)
             else self.wallet_repo.list_completed(start_date=eff_start_dt, end_date=eff_end_dt)
         )
-        asset_movements = [m for m in all_movements if (m.asset or "").upper() == asset.upper()]
+        asset_movements = [
+            m
+            for m in all_movements
+            if (m.asset or "").upper() == asset.upper() and not is_wallet_movement_pending(m)
+        ]
 
         deposits = [m for m in asset_movements if m.movement_type == "DEPOSIT"]
         withdrawals = [m for m in asset_movements if m.movement_type == "WITHDRAWAL"]
@@ -380,17 +417,40 @@ class FiscalReconciler:
         matched_vouchers_all = [
             v for v in vouchers if str(getattr(v, "verification_status", "") or "").upper() == "MATCHED"
         ]
-        matched_vouchers_count = len(matched_vouchers_all)
-        scoped_matched_vouchers = (
-            [
-                v
-                for v in matched_vouchers_all
-                if v.associated_order_number and str(v.associated_order_number) in scoped_order_numbers
-            ]
-            if has_order_level_filter
-            else matched_vouchers_all
-        )
+        matched_by_order: dict[int, BankVoucher] = {}
+        if scoped_order_numbers:
+            order_num_list = sorted(scoped_order_numbers)
+            for idx in range(0, len(order_num_list), 500):
+                chunk = order_num_list[idx : idx + 500]
+                ov_q = self.db.query(BankVoucher).filter(
+                    BankVoucher.verification_status == "MATCHED",
+                    BankVoucher.associated_order_number.in_(chunk),
+                )
+                for v in _apply_user_scope(self.db, ov_q, BankVoucher, self.user_id).all():
+                    if v.id is not None:
+                        matched_by_order[int(v.id)] = v
+
+        if has_order_level_filter:
+            scoped_matched_vouchers = list(matched_by_order.values())
+        else:
+            merged_vouchers: dict[int, BankVoucher] = dict(matched_by_order)
+            for v in matched_vouchers_all:
+                if v.id is not None:
+                    merged_vouchers[int(v.id)] = v
+            scoped_matched_vouchers = list(merged_vouchers.values())
+        matched_vouchers_count = len(scoped_matched_vouchers)
         bank_vouchers_fees = sum(float(v.bank_fee_ves or 0.0) for v in scoped_matched_vouchers)
+        reconciled_order_nums = {
+            str(v.associated_order_number)
+            for v in scoped_matched_vouchers
+            if v.associated_order_number and str(v.associated_order_number) in scoped_order_numbers
+        }
+        reconciled_orders_count = len(reconciled_order_nums)
+        unreconciled_orders_count = max(0, len(asset_orders) - reconciled_orders_count)
+        reconciled_buy_orders_count = sum(
+            1 for o in p2p_buys if str(o.order_number) in reconciled_order_nums
+        )
+        unreconciled_buy_orders_count = max(0, len(p2p_buys) - reconciled_buy_orders_count)
 
         # Cálculo ISLR mediante FIFO o Costo Promedio con inventario inicial
         initial_lots: list[TaxLot] = []
@@ -411,7 +471,7 @@ class FiscalReconciler:
         all_hist_movs = [
             m
             for m in self.wallet_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
-            if (m.asset or "").upper() == asset.upper()
+            if (m.asset or "").upper() == asset.upper() and not is_wallet_movement_pending(m)
         ]
         bcv_map: dict[date, float] = {}
         for m in all_hist_movs:
@@ -419,7 +479,10 @@ class FiscalReconciler:
             is_dep = m_type == "DEPOSIT"
             is_tp_wdr = (
                 m_type == "WITHDRAWAL"
-                and extract_wallet_transfer_scope(cast(str | None, getattr(m, "note", None))) == "THIRD_PARTY_PAYMENT"
+                and (
+                    resolve_wallet_igtf_taxable(m, spe_advance_applicable=spe_qualified)
+                    or extract_wallet_transfer_scope(cast(str | None, getattr(m, "note", None))) == "THIRD_PARTY_PAYMENT"
+                )
             )
             if not (is_dep or is_tp_wdr) or not getattr(m, "timestamp", None):
                 continue
@@ -489,27 +552,56 @@ class FiscalReconciler:
             diff_label = "Faltante (merma no justificada)" if discrepancy < 0 else "Sobrante no registrado"
             message = f"Discrepancia detectada: {diff_label} de {abs(discrepancy):.4f} {asset}."
 
-        # Unificación con ExcelReporter y PDFReporter: deducir también comisiones bancarias verificadas (5.2.01)
-        net_profit_ves = sum(r.net_profit_fiat for r in trade_results) - bank_vouchers_fees
-
+        # Unificación con ExcelReporter y PDFReporter: separar Utilidad Bruta PEPS vs Utilidad Neta y Operativa Real en USDT
         valid_bcv_rates = [float(r.bcv_rate) for r in trade_results if float(r.bcv_rate or 0.0) > 0]
         eff_bcv_for_bank_fee = valid_bcv_rates[-1] if valid_bcv_rates else initial_bcv_rate
-        raw_net_usd = sum(r.net_profit_usd for r in trade_results)
-        if bank_vouchers_fees > 0 and eff_bcv_for_bank_fee > 0:
-            net_profit_usd = raw_net_usd - (bank_vouchers_fees / eff_bcv_for_bank_fee)
-        else:
-            net_profit_usd = raw_net_usd
+        sell_vol_u = sum(r.crypto_amount for r in trade_results if r.crypto_amount > 0.0)
+        sell_vol_v = sum(r.total_revenue_fiat for r in trade_results if r.crypto_amount > 0.0)
+        eff_ref_usdt = (
+            (sell_vol_v / sell_vol_u)
+            if (sell_vol_u > 0.0 and sell_vol_v > 0.0)
+            else ((volume_operated_ves / volume_operated) if (volume_operated > 0.0 and volume_operated_ves > 0.0) else None)
+        )
+        peps_summary = calculator.build_summary(
+            bank_fees_ves=bank_vouchers_fees,
+            trade_results=trade_results,
+            reference_usdt_rate=eff_ref_usdt,
+            fallback_bcv_rate=eff_bcv_for_bank_fee,
+        )
+        net_profit_ves = peps_summary.net_profit_ves
+        net_profit_usd = peps_summary.net_profit_usd
 
-        tax_id = None
-        if self.user_id is not None:
-            usr = self.db.query(User).filter(User.id == self.user_id).first()
-            if usr is not None and usr.tax_id:
-                tax_id = str(usr.tax_id)
+        direct_income_ves = 0.0
+        for dep in deposits:
+            if str(getattr(dep, "fiscal_category", "") or "").upper() != "DIRECT_INCOME":
+                continue
+            explicit_c = float(getattr(dep, "unit_cost_ves", 0.0) or 0.0)
+            if explicit_c <= 0.0:
+                explicit_c = float(extract_wallet_unit_cost_ves(cast(str | None, getattr(dep, "note", None))) or 0.0)
+            if explicit_c <= 0.0 and getattr(dep, "timestamp", None) is not None:
+                try:
+                    d_vet = hist_svc_wd.to_venezuela_time(cast(datetime, dep.timestamp)).date()
+                    explicit_c = float(bcv_map.get(d_vet, 0.0) or hist_svc_wd.get_rate_for_date(d_vet) or 0.0)
+                except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                    explicit_c = 0.0
+            if explicit_c <= 0.0:
+                explicit_c = float(eff_bcv_for_bank_fee or initial_bcv_rate or 0.0)
+            direct_income_ves += float(dep.amount or 0.0) * max(0.0, explicit_c)
+        direct_income_ves = round(direct_income_ves, 2)
+
+        operating_expenses_ves = round(
+            sum(
+                float(calculator.withdrawal_cost_by_item_id.get(id(wdr), 0.0))
+                for wdr in withdrawals
+                if str(getattr(wdr, "fiscal_category", "") or "").upper() == "BUSINESS_EXPENSE"
+            ),
+            2,
+        )
 
         islr_est = compute_islr_estimation(
-            gross_revenue_ves=gross_revenue_ves,
+            gross_revenue_ves=gross_revenue_ves + direct_income_ves,
             cost_of_sales_ves=acquisition_cost_ves,
-            deductible_expenses_ves=sell_exchange_fees_ves + bank_vouchers_fees,
+            deductible_expenses_ves=sell_exchange_fees_ves + bank_vouchers_fees + operating_expenses_ves,
             tax_id=tax_id,
         )
         eff_bcv_spe = eff_bcv_for_bank_fee if eff_bcv_for_bank_fee > 0 else float(initial_bcv_rate or 0.0)
@@ -534,6 +626,7 @@ class FiscalReconciler:
             tax_id=tax_id,
             net_profit_ves=net_profit_ves,
             bcv_rate_by_date=bcv_map,
+            spe_qualified=spe_qualified,
         )
 
         # Riesgo 3: Detectar desacople entre Libro Diario inmutable (asentado en FIFO al momento) vs AVG o compras retroactivas
@@ -579,6 +672,10 @@ class FiscalReconciler:
                     )
 
         inv_warnings = list(calculator.inventory_warnings) + list(calculator.bcv_warnings)
+        if pending_classification_count > 0:
+            inv_warnings.append(
+                f"{pending_classification_count} movimiento(s) cripto en estado PENDIENTE por clasificar fiscalmente (excluidos del Kardex e IGTF)."
+            )
 
         return FiscalReconciliationResult(
             period=period,
@@ -635,6 +732,22 @@ class FiscalReconciler:
             deposit_cost_ves=round(calculator.deposit_cost_total_ves, 2),
             withdrawal_cost_ves=round(calculator.withdrawal_cost_total_ves, 2),
             igtf_unvalued_count=biweekly.igtf_unvalued_count,
+            buy_exchange_fees_ves=round(buy_p2p_bcv_fees_ves, 2),
+            sell_exchange_fees_ves=round(sell_exchange_fees_ves, 2),
+            reconciled_orders_count=reconciled_orders_count,
+            unreconciled_orders_count=unreconciled_orders_count,
+            reconciled_buy_orders_count=reconciled_buy_orders_count,
+            unreconciled_buy_orders_count=unreconciled_buy_orders_count,
+            gross_peps_profit_ves=peps_summary.gross_peps_profit_ves,
+            deductibles_ves=peps_summary.deductibles_ves,
+            uncovered_usdt=peps_summary.uncovered_usdt,
+            has_missing_cost_basis=peps_summary.has_missing_cost_basis,
+            gross_operating_profit_usdt=peps_summary.gross_operating_profit_usdt,
+            net_operating_profit_usdt=peps_summary.net_operating_profit_usdt,
+            binance_fees_usdt=peps_summary.binance_fees_usdt,
+            pending_classification_count=pending_classification_count,
+            direct_income_ves=direct_income_ves,
+            operating_expenses_ves=operating_expenses_ves,
         )
 
     def save_snapshot(self, result: FiscalReconciliationResult) -> FiscalPeriodSnapshot:

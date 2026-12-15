@@ -597,6 +597,13 @@ test("/orders syncs filters with fiscal summary and server avg price; /accountin
   assert.ok(accountingSrc.includes("wmUnitCostVes"));
   assert.ok(accountingSrc.includes("adjustRetroactiveSellCosts"));
   assert.ok(ordersSrc.includes("deductible_fees_ves"));
+  assert.ok(ordersSrc.includes("gross_peps_profit_ves"));
+  assert.ok(ordersSrc.includes("net_operating_profit_usdt"));
+  assert.ok(ordersSrc.includes("has_missing_cost_basis"));
+  assert.ok(ordersSrc.includes("uncovered_usdt"));
+  assert.ok(ordersSrc.includes("Ganancia Bruta"));
+  assert.ok(ordersSrc.includes("Utilidad Neta"));
+  assert.ok(ordersSrc.includes("Ganancia Operativa Real"));
   assert.ok(apiSrc.includes("adjustRetroactiveSellCosts"));
 });
 
@@ -909,4 +916,46 @@ test("P2PWatchBoard separates WS pong heartbeat from panels_update liveness and 
       boardSrc.includes("remoteSyncReadyRef"),
     "P2PWatchBoard must persist and restore per-user panels and filters via /api/users/me/board-prefs"
   );
+});
+
+test("SPEC-029: /accounting exposes PENDING inbox, classify modal, SPE vs Ordinario IGTF guard, Cerrar mes block, and /settings SPE profile toggle", () => {
+  const apiSrc = readSource("src/lib/api.ts");
+  const accountingSrc = readSource("src/app/accounting/page.tsx");
+  const settingsSrc = readSource("src/app/settings/page.tsx");
+
+  for (const apiToken of [
+    "classifyWalletMovement",
+    "WalletFiscalCategory",
+    "classification_status?: WalletClassificationStatus",
+    "pending_classification_count?: number",
+    "spe_qualified?: boolean | null",
+  ]) {
+    assert.ok(apiSrc.includes(apiToken), `api.ts must define SPEC-029 token: ${apiToken}`);
+  }
+
+  for (const acctToken of [
+    "WALLET_DEPOSIT_OPTIONS",
+    "WALLET_WITHDRAWAL_OPTIONS",
+    "Pendiente por clasificar",
+    "Clasificar movimiento USDT",
+    "Contribuyente Ordinario · IGTF 0%",
+    "Aplica 3% IGTF (SPE)",
+    "pendingWalletCount > 0",
+    'disabled={closeConfirmText !== "CERRAR-MES" || pendingWalletCount > 0}',
+    "!isUserSpe ?",
+  ]) {
+    assert.ok(accountingSrc.includes(acctToken), `/accounting must enforce SPEC-029 UI invariant: ${acctToken}`);
+  }
+
+  assert.ok(!accountingSrc.includes("transition-all"), "/accounting must never use transition-all");
+
+  for (const settingsToken of [
+    'id="rec-spe-qualified"',
+    "recSpeQualified",
+    "Condición SENIAT (IGTF 3% / SPE)",
+    "Contribuyente Ordinario (0% IGTF · exento)",
+    "Sujeto Pasivo Especial / SPE (3% IGTF + 1% anticipo)",
+  ]) {
+    assert.ok(settingsSrc.includes(settingsToken), `/settings must expose SPEC-029 profile control: ${settingsToken}`);
+  }
 });

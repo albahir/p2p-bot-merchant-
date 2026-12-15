@@ -23,7 +23,7 @@ from src.data.models import (
 )
 from src.data.repositories import JournalEntryRepository, _apply_user_scope
 from src.reporting.bcv_history_service import BCVHistoryService
-from src.reporting.islr_calculator import extract_wallet_unit_cost_ves
+from src.reporting.islr_calculator import extract_wallet_unit_cost_ves, is_wallet_movement_pending
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot
 
 logger = logging.getLogger("accounting_engine")
@@ -213,6 +213,7 @@ class AccountingEngine:
             m
             for m in wm_q.order_by(WalletMovement.timestamp.asc(), WalletMovement.id.asc()).all()
             if str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+            and not is_wallet_movement_pending(m)
         ]
 
         bcv_map: dict[date, float] = {}
@@ -330,6 +331,53 @@ class AccountingEngine:
         cogs_ves, matched_fee, uncovered_fee = self._resolve_sell_cost_and_fee_breakdown(order, eff_uid)
         return cogs_ves, round(matched_fee + uncovered_fee, 2)
 
+    @staticmethod
+    def _resolve_wallet_journal_contra(movement: WalletMovement) -> tuple[str, str, str]:
+        """Determina (account_code, account_name, descripcion_base) según sentido y categoría fiscal."""
+        m_type = str(getattr(movement, "movement_type", "") or "").upper()
+        cat = str(getattr(movement, "fiscal_category", "") or "").strip().upper()
+        if m_type == "DEPOSIT":
+            if cat == "DIRECT_INCOME":
+                return (
+                    AccountingEngine.ACCOUNT_REVENUE_P2P,
+                    "Ingresos Directos Cripto (Gravables ISLR)",
+                    "Ingreso directo USDT gravable ISLR",
+                )
+            if cat == "CAPITAL_CONTRIBUTION":
+                return (
+                    "3.1.01",
+                    "Capital Social / Aportes Cripto Propios",
+                    "Contrapartida aporte de capital cripto",
+                )
+            return (
+                "3.1.01",
+                "Capital Social / Aportes Cripto Propios",
+                "Contrapartida traspaso/aporte cripto propio",
+            )
+        if cat == "OWNER_DRAW":
+            return (
+                "3.1.02",
+                "Cuenta Personal / Retiros del Dueño",
+                "Retiro personal del dueño USDT",
+            )
+        if cat == "BUSINESS_EXPENSE":
+            return (
+                "5.2.03",
+                "Gastos Operativos del Negocio (Cripto)",
+                "Gasto operativo del negocio pagado en USDT",
+            )
+        if cat == "THIRD_PARTY_PAYMENT":
+            return (
+                "5.2.04",
+                "Pagos a Terceros en Divisas / Cripto",
+                "Pago a tercero en USDT",
+            )
+        return (
+            "3.1.01",
+            "Capital Social / Retiros y Pagos Cripto",
+            "Retiro / Salida USDT",
+        )
+
     def record_wallet_movement(
         self,
         movement: WalletMovement,
@@ -340,10 +388,12 @@ class AccountingEngine:
         fallback_bcv_rate: float = 0.0,
         auto_commit: bool = True,
     ) -> list[JournalEntry]:
-        """Asienta en Libro Diario (1.1.05 <-> 3.1.01) los movimientos USDT de billetera (DEPOSIT / WITHDRAWAL)."""
+        """Asienta en Libro Diario (1.1.05 <-> contrapartida fiscal) los movimientos USDT ya clasificados."""
         if str(getattr(movement, "asset", "") or "").upper() != "USDT":
             return []
         if str(getattr(movement, "status", "") or "").upper() not in ("COMPLETED", "SUCCESS"):
+            return []
+        if is_wallet_movement_pending(movement):
             return []
 
         eff_uid = self.user_id if self.user_id is not None else cast(int | None, movement.user_id)
@@ -424,6 +474,7 @@ class AccountingEngine:
                     safe_ref,
                 )
                 return []
+            contra_code, contra_name, contra_desc = self._resolve_wallet_journal_contra(movement)
             lines = [
                 {
                     "account_code": self.ACCOUNT_USDT_ASSET,
@@ -434,12 +485,12 @@ class AccountingEngine:
                     "description": f"Depósito / Entrada USDT ({amt:.4f} USDT @ Bs. {eff_rate:,.2f}) [{channel_lbl}]",
                 },
                 {
-                    "account_code": "3.1.01",
-                    "account_name": "Capital Social / Aportes Cripto Propios",
+                    "account_code": contra_code,
+                    "account_name": contra_name,
                     "debit": 0.0,
                     "credit": cost_ves,
                     "reference": safe_ref,
-                    "description": f"Contrapartida aporte/entrada cripto propia - Ref {safe_ref}",
+                    "description": f"{contra_desc} - Ref {safe_ref}",
                 },
             ]
         elif m_type == "WITHDRAWAL" and (amt + fee) > 0.0:
@@ -478,14 +529,15 @@ class AccountingEngine:
             if cost_ves <= 0.0:
                 return []
             total_qty = round(amt + fee, 4)
+            contra_code, contra_name, contra_desc = self._resolve_wallet_journal_contra(movement)
             lines = [
                 {
-                    "account_code": "3.1.01",
-                    "account_name": "Capital Social / Retiros y Pagos Cripto",
+                    "account_code": contra_code,
+                    "account_name": contra_name,
                     "debit": cost_ves,
                     "credit": 0.0,
                     "reference": safe_ref,
-                    "description": f"Retiro / Salida USDT ({total_qty:.4f} USDT incl. red) [{channel_lbl}]",
+                    "description": f"{contra_desc} ({total_qty:.4f} USDT incl. red) [{channel_lbl}]",
                 },
                 {
                     "account_code": self.ACCOUNT_USDT_ASSET,
@@ -526,14 +578,29 @@ class AccountingEngine:
         if net_1105 == 0.0:
             return []
 
+        all_ref_q = self.db.query(JournalEntry).filter(
+            JournalEntry.reference.in_(ref_candidates),
+            JournalEntry.account_code != self.ACCOUNT_USDT_ASSET,
+        )
+        contra_rows = list(_apply_user_scope(self.db, all_ref_q, JournalEntry, eff_uid).all())
+        non_rev_contra = next(
+            (r for r in contra_rows if "reverso" not in str(r.description or "").lower()),
+            contra_rows[0] if contra_rows else None,
+        )
+        if non_rev_contra is not None:
+            contra_code = str(non_rev_contra.account_code)
+            contra_name = str(non_rev_contra.account_name)
+        else:
+            contra_code, contra_name, _ = self._resolve_wallet_journal_contra(movement)
+
         raw_ts = cast(datetime | None, movement.timestamp) or datetime.now(UTC)
         dt_utc = raw_ts.astimezone(UTC).replace(tzinfo=None) if raw_ts.tzinfo is not None else raw_ts
         amt_rev = round(abs(net_1105), 2)
         if net_1105 > 0.0:
             lines = [
                 {
-                    "account_code": "3.1.01",
-                    "account_name": "Capital Social / Reverso Aporte Cripto",
+                    "account_code": contra_code,
+                    "account_name": contra_name,
                     "debit": amt_rev,
                     "credit": 0.0,
                     "reference": safe_ref,
@@ -559,8 +626,8 @@ class AccountingEngine:
                     "description": f"Reverso descarga inventario salida eliminada - Ref {safe_ref}",
                 },
                 {
-                    "account_code": "3.1.01",
-                    "account_name": "Capital Social / Reverso Retiro Cripto",
+                    "account_code": contra_code,
+                    "account_name": contra_name,
                     "debit": 0.0,
                     "credit": amt_rev,
                     "reference": safe_ref,
@@ -821,11 +888,12 @@ class AccountingEngine:
                 if delta_wdr == 0.0:
                     continue
                 amt_w = round(abs(delta_wdr), 2)
+                w_contra_code, w_contra_name, _ = self._resolve_wallet_journal_contra(wm)
                 w_lines = (
                     [
                         {
-                            "account_code": "3.1.01",
-                            "account_name": "Capital Social / Retiros y Pagos Cripto",
+                            "account_code": w_contra_code,
+                            "account_name": w_contra_name,
                             "debit": amt_w,
                             "credit": 0.0,
                             "reference": safe_ref,
@@ -851,8 +919,8 @@ class AccountingEngine:
                             "description": f"Reclasificación 1.1.05 retiro retroactivo - Ref {safe_ref}",
                         },
                         {
-                            "account_code": "3.1.01",
-                            "account_name": "Capital Social / Retiros y Pagos Cripto",
+                            "account_code": w_contra_code,
+                            "account_name": w_contra_name,
                             "debit": 0.0,
                             "credit": amt_w,
                             "reference": safe_ref,
@@ -1641,6 +1709,9 @@ class AccountingEngine:
             self.ACCOUNT_UNMATCHED_CREDIT: "Pasivos / Créditos Bancarios por Conciliar",
             self.ACCOUNT_COGS_P2P: "Costo de Ventas P2P (PEPS)",
             "3.1.01": "Capital Social / Aportes y Traspasos",
+            "3.1.02": "Cuenta Personal / Retiros del Dueño",
+            "5.2.03": "Gastos Operativos del Negocio (Cripto)",
+            "5.2.04": "Pagos a Terceros en Divisas / Cripto",
         }
         account_name: str = (
             str(entries[0].account_name)
@@ -1760,6 +1831,8 @@ class AccountingEngine:
             if str(m.asset or "").upper() != "USDT":
                 continue
             if str(m.status or "").upper() not in ("COMPLETED", "SUCCESS"):
+                continue
+            if is_wallet_movement_pending(m):
                 continue
             m_type = str(m.movement_type or "").upper()
             amt = float(m.amount or 0.0)

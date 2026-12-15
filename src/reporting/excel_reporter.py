@@ -22,6 +22,7 @@ from src.reporting.islr_calculator import (
     compute_spe_biweekly_metrics,
     evaluate_seniat_thresholds,
     is_third_party_counterparty_mismatch,
+    is_wallet_movement_pending,
 )
 from src.reporting.tax_engine import TaxLot, TradeResult, compute_kardex_wallet_and_inventory_costs
 
@@ -145,6 +146,7 @@ class ExcelReporter:
                 "Estado": m.status,
             }
             for m in wallet_movements
+            if not is_wallet_movement_pending(m)
         ]
         df_movs = pd.DataFrame(movs_data)
 
@@ -328,6 +330,7 @@ class ExcelReporter:
         tcmv_rate: float | None = None,
         bcv_rate_by_date: dict[date, float] | None = None,
         prior_lots: list[TaxLot] | None = None,
+        spe_qualified: bool | None = None,
     ) -> str:
         """Crea el informe contable venezolano de 8 pestañas conformes con LISLR / BA VEN-NIF N° 12 / SENIAT:
         1. 'Resumen Ejecutivo SENIAT': Papel de trabajo con casillas DPN-99025 / DPJ-99026 y semáforo SPE.
@@ -411,7 +414,16 @@ class ExcelReporter:
         ]
 
         # 3. Estado de Resultados Real (PEPS + Gastos Deducibles, nunca flujo 1.1.01)
-        ingresos_ventas = round(sum(float(r.total_revenue_fiat) for r in results), 2)
+        ingresos_p2p = round(sum(float(r.total_revenue_fiat) for r in results), 2)
+        ingresos_directos_cripto = round(
+            sum(
+                float(e.credit) - float(e.debit)
+                for e in journal_entries
+                if str(e.account_code) == "4.1.01" and not getattr(e, "order_number", None) and not getattr(e, "voucher_id", None)
+            ),
+            2,
+        )
+        ingresos_ventas = round(ingresos_p2p + max(0.0, ingresos_directos_cripto), 2)
         costo_ventas_peps = round(sum(float(r.acquisition_cost_fiat) for r in results), 2)
         utilidad_bruta = round(ingresos_ventas - costo_ventas_peps, 2)
         comisiones_binance = round(sum(float(r.fee_fiat) for r in results), 2)
@@ -434,7 +446,11 @@ class ExcelReporter:
         comisiones_banco = round(
             sum(float(e.debit) for e in journal_entries if e.account_code == "5.2.01"), 2
         )
-        total_gastos_deducibles = round(comisiones_binance + comisiones_banco, 2)
+        gastos_operativos_cripto = round(
+            sum(float(e.debit) - float(e.credit) for e in journal_entries if str(e.account_code) == "5.2.03"),
+            2,
+        )
+        total_gastos_deducibles = round(comisiones_binance + comisiones_banco + max(0.0, gastos_operativos_cripto), 2)
         enriquecimiento_neto = round(utilidad_bruta - total_gastos_deducibles, 2)
 
         ref_bcv = float(bcv_rate or 0.0)
@@ -518,6 +534,7 @@ class ExcelReporter:
             for m in (wallet_movements or [])
             if str(getattr(m, "asset", "") or "").upper() == "USDT"
             and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+            and not is_wallet_movement_pending(m)
         ]
         otros_ing_usdt_dec = sum(
             (Decimal(str(float(m.amount or 0.0))) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"),
@@ -633,14 +650,18 @@ class ExcelReporter:
             2,
         )
         pasivo_pendiente_ves = max(0.0, pasivo_pendiente_ves)
+        retiros_socio_3102 = round(
+            sum(float(e.debit) - float(e.credit) for e in journal_entries if str(e.account_code) == "3.1.02"),
+            2,
+        )
         total_activo_ves = round(efectivo_bancos_ves + inventario_final_ves, 2)
         capital_inicial_ves = round(float(initial_ves or 0.0) + init_usdt_cost, 2)
         ajuste_conciliacion_ves = round(
-            total_activo_ves - pasivo_pendiente_ves - capital_inicial_ves - enriquecimiento_neto,
+            total_activo_ves - pasivo_pendiente_ves - (capital_inicial_ves - retiros_socio_3102) - enriquecimiento_neto,
             2,
         )
         total_pasivo_patrimonio_ves = round(
-            pasivo_pendiente_ves + capital_inicial_ves + enriquecimiento_neto + ajuste_conciliacion_ves,
+            pasivo_pendiente_ves + (capital_inicial_ves - retiros_socio_3102) + enriquecimiento_neto + ajuste_conciliacion_ves,
             2,
         )
         diff_ves_arqueo = (
@@ -679,6 +700,17 @@ class ExcelReporter:
                 "Monto (VES)": enriquecimiento_neto,
                 "Equivalente USD (BCV)": enriquecimiento_usd_bcv,
             },
+            *(
+                [
+                    {
+                        "Rubro (BA VEN-NIF N° 12)": "3.1.02 (-) Retiros Personales del Dueño",
+                        "Monto (VES)": -retiros_socio_3102,
+                        "Equivalente USD (BCV)": round(-retiros_socio_3102 / ref_bcv, 2) if ref_bcv > 0 else 0.0,
+                    }
+                ]
+                if abs(retiros_socio_3102) > 0.005
+                else []
+            ),
             {
                 "Rubro (BA VEN-NIF N° 12)": "3.2.02 Ajustes de Arqueo / Tránsito Bancario",
                 "Monto (VES)": ajuste_conciliacion_ves,
@@ -776,13 +808,14 @@ class ExcelReporter:
                 spe_yr, spe_mo = None, None
         biweekly = compute_spe_biweekly_metrics(
             orders=usdt_orders,
-            wallet_movements=wallet_movements,
+            wallet_movements=wm_usdt,
             year=spe_yr,
             month=spe_mo,
             bcv_rate=ref_bcv,
             tax_id=rif,
             net_profit_ves=enriquecimiento_neto,
             bcv_rate_by_date=bcv_rate_by_date,
+            spe_qualified=spe_qualified,
         )
         ledger_6101 = round(
             sum(float(e.debit) - float(e.credit) for e in journal_entries if str(e.account_code) == "6.1.01"),

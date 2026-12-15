@@ -59,6 +59,7 @@ def _safe_id_cell_text(raw: Any, default: str = "-") -> str:
 
 from src.data.models import JournalEntry
 from src.reporting.accounting_engine import LedgerSummary
+from src.reporting.islr_calculator import is_wallet_movement_pending
 from src.reporting.tax_engine import TradeResult
 
 try:
@@ -726,6 +727,8 @@ class SheetsExporter:
             ]
             movs_rows: list[list[Any]] = [movs_headers]
             for m in wallet_movements:
+                if is_wallet_movement_pending(m):
+                    continue
                 dt_str = _to_vet_str(getattr(m, "timestamp", None))
                 movs_rows.append([
                     dt_str,
@@ -1211,6 +1214,7 @@ class SheetsExporter:
                 m for m in wallet_movements
                 if str(getattr(m, "asset", "") or "").upper() == "USDT"
                 and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+                and not is_wallet_movement_pending(m)
             ]
             ing_otros_u_dec = sum(
                 (_dec(getattr(m, "amount", 0)) for m in wm_usdt if str(m.movement_type or "").upper() == "DEPOSIT"),
@@ -1277,6 +1281,8 @@ class SheetsExporter:
                 ["Fecha (VET)", "Tipo Movimiento", "Activo", "Cantidad", "Comisión Red", "Canal / Red", "Referencia / TXID", "Contraparte / Dirección", "Estado"],
             ]
             for m in wallet_movements:
+                if is_wallet_movement_pending(m):
+                    continue
                 movs_rows.append([
                     _to_vet_str(getattr(m, "timestamp", None)),
                     _safe_cell_text(getattr(m, "movement_type", ""), default=""),

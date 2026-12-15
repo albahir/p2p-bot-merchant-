@@ -369,10 +369,27 @@ def test_full_accounting_simulation_exact_mathematical_parity(sim_db):
             "/api/accounting/wallet-movements/sync-binance-pay",
             json={"year": 2026, "month": 10, "include_spot_transfers": True},
         )
-    assert pay_res.status_code == 200
-    assert pay_res.json()["pay_in_count"] == 1
-    assert pay_res.json()["pay_out_count"] == 1
-    assert pay_res.json()["withdrawals_count"] == 1
+        assert pay_res.status_code == 200
+        assert pay_res.json()["pay_in_count"] == 1
+        assert pay_res.json()["pay_out_count"] == 1
+        assert pay_res.json()["withdrawals_count"] == 1
+        assert pay_res.json()["pending_classification_count"] == 3
+
+        # Clasificar los 3 movimientos sincronizados en la bandeja fiscal (PENDING -> CLASSIFIED)
+        wm_list_res = _request(app, "GET", "/api/accounting/wallet-movements?year=2026&month=10")
+        assert wm_list_res.status_code == 200
+        wm_rows = wm_list_res.json()
+        assert len(wm_rows) == 3
+        assert all(w["classification_status"] == "PENDING" for w in wm_rows)
+        for wm_row in sorted(wm_rows, key=lambda x: x["date_vet"]):
+            cls_res = _request(
+                app,
+                "PATCH",
+                f"/api/accounting/wallet-movements/{wm_row['id']}/classify",
+                json={"fiscal_category": "OWN_TRANSFER"},
+            )
+            assert cls_res.status_code == 200
+            assert cls_res.json()["classification_status"] == "CLASSIFIED"
 
     # =========================================================================
     # AUDITORÍA NUMÉRICA EXACTA CONTRA TODAS LAS VISTAS Y REPORTES
