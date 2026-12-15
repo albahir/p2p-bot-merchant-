@@ -343,7 +343,7 @@ class PanelCollector:
 
     def _init_loop_resources(self) -> None:
         """Inicializa clientes AsyncClient, semáforos y locks vinculados al loop activo."""
-        self._global_sem = asyncio.Semaphore(GLOBAL_MAX_CONCURRENCY)
+        self._global_sem = asyncio.Semaphore(GLOBAL_MAX_CONCURRENCY)  # defensa: techo si se añaden más salidas
         self._sf_lock = asyncio.Lock()
         for p in self._proxies:
             if p.label not in self._sems:
@@ -353,7 +353,7 @@ class PanelCollector:
             if p.label not in self._clients:
                 client_kwargs: dict[str, Any] = {
                     "timeout": httpx.Timeout(connect=2.5, read=3.5, write=2.5, pool=2.5),
-                    "limits": httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                    "limits": httpx.Limits(max_connections=10, max_keepalive_connections=5),
                 }
                 if self._transport_factory is not None:
                     client_kwargs["transport"] = self._transport_factory(p)
@@ -535,6 +535,16 @@ class PanelCollector:
 
         return None
 
+    async def _fetch_one_tracked(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
+        """Ejecuta _fetch_one y limpia _sf_inflight dentro del asyncio.Lock al terminar."""
+        assert self._sf_lock is not None
+        try:
+            return await self._fetch_one(key)
+        finally:
+            async with self._sf_lock:
+                if self._sf_inflight.get(key) is asyncio.current_task():
+                    self._sf_inflight.pop(key, None)
+
     async def fetch_deduped(
         self,
         keys: Iterable[CanonicalKey],
@@ -548,7 +558,6 @@ class PanelCollector:
             return {}
 
         tasks_by_key: dict[CanonicalKey, asyncio.Task[list[dict[str, Any]] | None]] = {}
-        owned_keys: list[CanonicalKey] = []
 
         async with self._sf_lock:
             for key in unique_keys:
@@ -556,20 +565,12 @@ class PanelCollector:
                 if existing is not None and not existing.done():
                     tasks_by_key[key] = existing
                 else:
-                    task = asyncio.create_task(self._fetch_one(key))
+                    task = asyncio.create_task(self._fetch_one_tracked(key))
                     self._sf_inflight[key] = task
                     tasks_by_key[key] = task
-                    owned_keys.append(key)
 
-        try:
-            task_list = [tasks_by_key[k] for k in unique_keys]
-            raw_results = await asyncio.gather(*task_list, return_exceptions=True)
-        finally:
-            async with self._sf_lock:
-                for key in owned_keys:
-                    t = self._sf_inflight.get(key)
-                    if t is tasks_by_key.get(key) and (t is not None and t.done()):
-                        self._sf_inflight.pop(key, None)
+        task_list = [tasks_by_key[k] for k in unique_keys]
+        raw_results = await asyncio.gather(*task_list, return_exceptions=True)
 
         output: dict[CanonicalKey, list[dict[str, Any]] | None] = {}
         for key, res in zip(unique_keys, raw_results, strict=True):

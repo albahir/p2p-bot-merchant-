@@ -253,3 +253,37 @@ def test_warp_health_check_reentry_and_timeout_backoff() -> None:
             await collector.aclose()
 
     asyncio.run(_run())
+
+
+def test_all_proxies_in_cooldown_returns_none_without_exception() -> None:
+    """Si todos los proxies están en cooldown, fetch_deduped devuelve {key: None} sin lanzar excepción."""
+    called = False
+
+    async def handler(_req: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return _ok_response()
+
+    async def _run() -> None:
+        collector = PanelCollector(
+            proxies=[
+                ProxyConfig("direct", None),
+                ProxyConfig("warp2", "socks5://warp2:1080"),
+                ProxyConfig("warp3", "socks5://warp3:1080"),
+            ],
+            transport_factory=lambda _p: httpx.MockTransport(handler),
+        )
+        await collector.startup()
+        try:
+            future_ts = time.monotonic() + 60.0
+            collector._cooldowns = {"direct": future_ts, "warp2": future_ts, "warp3": future_ts}
+            k1 = CanonicalKey("USDT", "VES", "BUY", 1, 20)
+            k2 = CanonicalKey("USDT", "VES", "SELL", 1, 20)
+            res = await collector.fetch_deduped([k1, k2])
+            assert res == {k1: None, k2: None}
+            assert called is False
+        finally:
+            await collector.aclose()
+
+    asyncio.run(_run())
+
