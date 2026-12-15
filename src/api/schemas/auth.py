@@ -1,9 +1,9 @@
 """Modelos de datos Pydantic para autenticación, roles y Telegram SSO."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class LoginRequest(BaseModel):
@@ -239,3 +239,63 @@ class AuthorizeTelegramRequest(BaseModel):
 class UpdateUserSheetRequest(BaseModel):
     """Solicitud de administrador para vincular/editar la hoja Google Sheets de un operador."""
     google_sheet_id: str | None = Field(default=None, max_length=255)
+
+
+class BoardPanelPrefItem(BaseModel):
+    """Configuración individual persistida de un panel del Libro de Anuncios P2P."""
+    id: str = Field(..., min_length=1, max_length=64)
+    tradeType: Literal["BUY", "SELL"] = "BUY"
+    asset: Literal["USDT", "USDC"] = "USDT"
+    fiat: Literal["VES"] = "VES"
+    bank: str = Field(default="Todos", min_length=1, max_length=80)
+    amountVes: float | None = Field(default=None, ge=0, le=10_000_000_000)
+    merchantOnly: bool = False
+    hidePromoted: bool = False
+    maxTimeMin: int | None = Field(default=None, ge=1, le=180)
+    sortBy: Literal["PRICE", "ORDERS", "COMPLETION"] = "PRICE"
+    rows: int = Field(default=10, ge=1, le=20)
+    alertsEnabled: bool = True
+
+    @field_validator("bank", mode="before")
+    @classmethod
+    def _clean_bank(cls, value: object) -> str:
+        clean = str(value or "").strip()
+        return clean[:80] if clean else "Todos"
+
+
+class UserBoardPrefsPayload(BaseModel):
+    """Preferencias completas del tablero multi-panel P2P sincronizadas por usuario."""
+    panels: list[BoardPanelPrefItem] = Field(default_factory=list, max_length=16)
+    layout_rows: Literal[1, 2] = 1
+    is_clean_view: bool = False
+    refresh_rate_ms: Literal[0, 2000] = 2000
+    goal_rank: Literal[1, 2, 3, 5] = 1
+    hud_open: bool = True
+    sound_enabled: bool = True
+    followed_nicks: list[str] = Field(default_factory=list, max_length=25)
+
+    @field_validator("followed_nicks", mode="before")
+    @classmethod
+    def _clean_followed_nicks(cls, value: object) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            nick = str(item or "").strip()[:80]
+            if not nick:
+                continue
+            low = nick.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            cleaned.append(nick)
+            if len(cleaned) >= 25:
+                break
+        return cleaned
+
+
+class UserBoardPrefsResponse(UserBoardPrefsPayload):
+    """Respuesta del estado sincronizado de preferencias del tablero P2P."""
+    has_saved_prefs: bool = False
+    updated_at: str | None = None

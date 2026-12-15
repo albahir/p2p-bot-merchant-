@@ -241,6 +241,9 @@ export interface OrderItem {
   counterparty_name?: string | null;
   payment_method?: string | null;
   created_at: string;
+  effective_unit_price?: number;
+  bank_reconciled?: boolean;
+  bank_fee_ves?: number;
 }
 
 export interface OrderListResponse {
@@ -1067,6 +1070,53 @@ export async function updateRecoveryProfile(data: RecoveryProfileUpdateData): Pr
   return res;
 }
 
+export interface BoardPanelPrefItem {
+  id: string;
+  tradeType: "BUY" | "SELL";
+  asset: "USDT" | "USDC";
+  fiat: "VES";
+  bank: string;
+  amountVes: number | null;
+  merchantOnly: boolean;
+  hidePromoted: boolean;
+  maxTimeMin: number | null;
+  sortBy: "PRICE" | "ORDERS" | "COMPLETION";
+  rows: number;
+  alertsEnabled?: boolean;
+}
+
+export interface UserBoardPrefsPayload {
+  panels: BoardPanelPrefItem[];
+  layout_rows: 1 | 2;
+  is_clean_view: boolean;
+  refresh_rate_ms: 0 | 2000;
+  goal_rank: 1 | 2 | 3 | 5;
+  hud_open: boolean;
+  sound_enabled: boolean;
+  followed_nicks: string[];
+}
+
+export interface UserBoardPrefsResponse extends UserBoardPrefsPayload {
+  has_saved_prefs: boolean;
+  updated_at?: string | null;
+}
+
+export async function getMyBoardPrefs(fresh = true): Promise<UserBoardPrefsResponse> {
+  return apiRequest<UserBoardPrefsResponse>("/api/users/me/board-prefs", {
+    fresh,
+    cacheTtlMs: 0,
+  });
+}
+
+export async function saveMyBoardPrefs(
+  payload: UserBoardPrefsPayload
+): Promise<UserBoardPrefsResponse> {
+  return apiRequest<UserBoardPrefsResponse>("/api/users/me/board-prefs", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}
+
 // Métodos de configuración y diagnóstico de Binance API
 export interface BinanceStatusResponse {
   is_configured: boolean;
@@ -1517,6 +1567,19 @@ export interface FiscalSummary {
   spe_regime_warning?: string;
   deductible_fees_ves?: number;
   informative_cost_fees_ves?: number;
+  buy_exchange_fees_ves?: number;
+  sell_exchange_fees_ves?: number;
+  reconciled_orders_count?: number;
+  unreconciled_orders_count?: number;
+  reconciled_buy_orders_count?: number;
+  unreconciled_buy_orders_count?: number;
+  gross_peps_profit_ves?: number;
+  deductibles_ves?: number;
+  uncovered_usdt?: number;
+  has_missing_cost_basis?: boolean;
+  gross_operating_profit_usdt?: number;
+  net_operating_profit_usdt?: number;
+  binance_fees_usdt?: number;
 }
 
 export async function getFiscalSummary(

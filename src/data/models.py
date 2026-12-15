@@ -240,6 +240,7 @@ class User(Base):
     google_auth_type = Column(String(30), default="SERVICE_ACCOUNT", nullable=False)  # SERVICE_ACCOUNT | OAUTH2
     preferred_banks_json = Column(Text, nullable=True)  # Lista JSON de bancos con los que opera el usuario
     bank_balances_json = Column(Text, nullable=True)  # Mapa JSON {banco: saldo_inicial_ves} del operador
+    p2p_board_prefs_json = Column(Text, nullable=True)  # Preferencias JSON de paneles/filtros del tablero P2P del usuario
     security_question = Column(String(200), nullable=True)  # Pregunta secreta de recuperación de perfil
     security_answer_hash = Column(String(255), nullable=True)  # Hash PBKDF2-HMAC-SHA256 de la respuesta secreta
     recovery_key_hash = Column(String(255), nullable=True)  # Hash PBKDF2 de Llave Maestra de respaldo (single-use)

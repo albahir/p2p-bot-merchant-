@@ -597,6 +597,13 @@ test("/orders syncs filters with fiscal summary and server avg price; /accountin
   assert.ok(accountingSrc.includes("wmUnitCostVes"));
   assert.ok(accountingSrc.includes("adjustRetroactiveSellCosts"));
   assert.ok(ordersSrc.includes("deductible_fees_ves"));
+  assert.ok(ordersSrc.includes("gross_peps_profit_ves"));
+  assert.ok(ordersSrc.includes("net_operating_profit_usdt"));
+  assert.ok(ordersSrc.includes("has_missing_cost_basis"));
+  assert.ok(ordersSrc.includes("uncovered_usdt"));
+  assert.ok(ordersSrc.includes("Ganancia Bruta"));
+  assert.ok(ordersSrc.includes("Utilidad Neta"));
+  assert.ok(ordersSrc.includes("Ganancia Operativa Real"));
   assert.ok(apiSrc.includes("adjustRetroactiveSellCosts"));
 });
 
@@ -902,5 +909,11 @@ test("P2PWatchBoard separates WS pong heartbeat from panels_update liveness and 
       boardSrc.includes('data-testid="p2p-flow-bar"') &&
       !boardSrc.includes("{!isExpanded && !isCleanView && orderbookFlow &&"),
     "P2PWatchBoard must keep the Flujo en Todos bar with full numeric breakdown visible in Pantalla completa / Monitor mode"
+  );
+  assert.ok(
+    boardSrc.includes("getMyBoardPrefs") &&
+      boardSrc.includes("saveMyBoardPrefs") &&
+      boardSrc.includes("remoteSyncReadyRef"),
+    "P2PWatchBoard must persist and restore per-user panels and filters via /api/users/me/board-prefs"
   );
 });
