@@ -58,6 +58,11 @@ from src.reporting.normalizers import (
     infer_venezuelan_bank_fee,
 )
 from src.reporting.pdf_reporter import PDFReporter
+from src.reporting.period_continuity import (
+    compute_period_closing_state,
+    next_year_month,
+    resolve_period_opening,
+)
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
 from src.security.file_guards import (
     MAX_VOUCHER_UPLOAD_BYTES,
@@ -136,6 +141,7 @@ class PeriodConfigResponse(BaseModel):
     source: Literal["saved", "carried_over", "profile_default", "empty"]
     carried_from: str | None = None
     is_closed: bool = False
+    is_manual_opening: bool = False
     is_historical_month: bool = False
     initial_usdt: float = 0.0
     initial_usdt_cost_ves: float = 0.0
@@ -157,6 +163,7 @@ class PeriodConfigUpdateRequest(BaseModel):
     actual_final_usdt: float | None = Field(default=None, ge=0.0)
     actual_final_banks: dict[str, float] | None = Field(default=None)
     mark_closed: bool | None = Field(default=None)
+    is_manual_opening: bool | None = Field(default=None)
 
 
 def _prev_year_month(year: int, month: int) -> tuple[int, int]:
@@ -233,30 +240,14 @@ def get_period_config(
     year: Annotated[int, Query(ge=2020, le=2100)] = 2026,
     month: Annotated[int, Query(ge=1, le=12)] = 11,
 ) -> PeriodConfigResponse:
-    """Retorna apertura y arqueo final por período (YYYY-MM), con arrastre automático desde el mes anterior."""
-    from datetime import date as date_cls
-
-    from src.reporting.bcv_history_service import BCVHistoryService
-
+    """Retorna apertura y arqueo final por período (YYYY-MM), con arrastre automático continuo desde meses previos."""
     uid = int(current_user.id) if current_user and current_user.id is not None else None
-    period = f"{year}-{month:02d}"
     vet_tz = timezone(timedelta(hours=-4))
     now_vet = datetime.now(vet_tz)
     is_historical = (year, month) < (now_vet.year, now_vet.month)
 
-    row = _get_period_balance_row(db, uid, period)
-    cutoff_date: date | None = cast(date | None, row.cutoff_start_date) if row is not None else None
-    effective_bcv_date = (
-        cutoff_date
-        if (cutoff_date is not None and cutoff_date.year == year and cutoff_date.month == month)
-        else date_cls(year, month, 1)
-    )
-
-    bcv_svc = BCVHistoryService(db)
-    bcv_day1 = bcv_svc.get_rate_for_date(effective_bcv_date)
-
-    # Contar órdenes completadas del período en hora VET (respetando fecha de corte)
-    start_utc, end_utc = _period_vet_bounds_utc(year, month, cutoff_date)
+    resolved = resolve_period_opening(db, current_user, year, month, cost_method="FIFO")
+    start_utc, end_utc = _period_vet_bounds_utc(year, month, resolved.cutoff_start_date)
     orders_q = db.query(Order).filter(
         Order.order_status == "COMPLETED",
         Order.created_at.between(start_utc, end_utc),
@@ -270,99 +261,22 @@ def get_period_config(
         user_id=uid,
     )
 
-    user_prefs = list(getattr(current_user, "preferred_banks", []) or [])
-    base_banks: dict[str, float] = {b: 0.0 for b in user_prefs}
-
-    if row is not None:
-        banks = {**base_banks, **row.initial_banks}
-        return PeriodConfigResponse(
-            period=period,
-            year=year,
-            month=month,
-            cutoff_start_date=cutoff_date.isoformat() if cutoff_date is not None else None,
-            source="saved",
-            carried_from=None,
-            is_closed=bool(row.is_closed),
-            is_historical_month=is_historical,
-            initial_usdt=round(float(row.initial_usdt or 0.0), 4),
-            initial_usdt_cost_ves=round(float(row.initial_usdt_cost_ves or 0.0), 2),
-            initial_banks=banks,
-            actual_final_usdt=round(float(row.actual_final_usdt), 4) if row.actual_final_usdt is not None else None,
-            actual_final_banks=row.actual_final_banks,
-            bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
-            orders_count_in_period=orders_count,
-            pending_classification_count=pending_count,
-        )
-
-    # Arrastre automático desde el mes inmediatamente anterior
-    prev_y, prev_m = _prev_year_month(year, month)
-    prev_period = f"{prev_y}-{prev_m:02d}"
-    prev_row = _get_period_balance_row(db, uid, prev_period)
-    if prev_row is not None and (prev_row.actual_final_usdt is not None or prev_row.actual_final_banks):
-        carried_usdt = round(float(prev_row.actual_final_usdt or 0.0), 4)
-        carried_banks = {**base_banks, **(prev_row.actual_final_banks or prev_row.initial_banks)}
-        suggested_cost = round(carried_usdt * bcv_day1, 2) if (carried_usdt > 0 and bcv_day1 > 0) else 0.0
-        return PeriodConfigResponse(
-            period=period,
-            year=year,
-            month=month,
-            source="carried_over",
-            carried_from=prev_period,
-            is_closed=False,
-            is_historical_month=is_historical,
-            initial_usdt=carried_usdt,
-            initial_usdt_cost_ves=suggested_cost,
-            initial_banks=carried_banks,
-            actual_final_usdt=None,
-            actual_final_banks=None,
-            bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
-            orders_count_in_period=orders_count,
-            pending_classification_count=pending_count,
-        )
-
-    prev_snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == prev_period)
-    if uid is not None:
-        prev_snap_q = prev_snap_q.filter(FiscalPeriodSnapshot.user_id == uid)
-    prev_snap = prev_snap_q.order_by(FiscalPeriodSnapshot.id.desc()).first()
-    if prev_snap is not None:
-        carried_usdt = round(float(prev_snap.actual_final_balance or 0.0), 4)
-        profile_banks = _canonicalize_bank_map(getattr(current_user, "bank_initial_balances", {}) or {})
-        suggested_cost = round(carried_usdt * bcv_day1, 2) if (carried_usdt > 0 and bcv_day1 > 0) else 0.0
-        return PeriodConfigResponse(
-            period=period,
-            year=year,
-            month=month,
-            source="carried_over",
-            carried_from=prev_period,
-            is_closed=False,
-            is_historical_month=is_historical,
-            initial_usdt=carried_usdt,
-            initial_usdt_cost_ves=suggested_cost,
-            initial_banks={**base_banks, **profile_banks},
-            actual_final_usdt=None,
-            actual_final_banks=None,
-            bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
-            orders_count_in_period=orders_count,
-            pending_classification_count=pending_count,
-        )
-
-    # Mes 1: fallback al perfil de bancos del usuario
-    profile_banks = _canonicalize_bank_map(getattr(current_user, "bank_initial_balances", {}) or {})
-    merged_banks = {**base_banks, **profile_banks}
     return PeriodConfigResponse(
-        period=period,
+        period=resolved.period,
         year=year,
         month=month,
-        source="profile_default" if profile_banks else "empty",
-        carried_from=None,
-        is_closed=False,
+        cutoff_start_date=resolved.cutoff_start_date.isoformat() if resolved.cutoff_start_date is not None else None,
+        source=cast(Literal["saved", "carried_over", "profile_default", "empty"], resolved.source),
+        carried_from=resolved.carried_from,
+        is_closed=resolved.is_closed,
+        is_manual_opening=resolved.is_manual_opening,
         is_historical_month=is_historical,
-        initial_usdt=0.0,
-        initial_usdt_cost_ves=0.0,
-        initial_banks=merged_banks,
-        actual_final_usdt=None,
-        actual_final_banks=None,
-        bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
+        initial_usdt=resolved.initial_usdt,
+        initial_usdt_cost_ves=resolved.initial_usdt_cost_ves,
+        initial_banks=resolved.initial_banks,
+        actual_final_usdt=resolved.actual_final_usdt,
+        actual_final_banks=resolved.actual_final_banks,
+        bcv_day1_rate=resolved.bcv_day1_rate,
         orders_count_in_period=orders_count,
         pending_classification_count=pending_count,
     )
@@ -413,6 +327,18 @@ def save_period_config(
                     "pendiente(s) por clasificar fiscalmente."
                 ),
             )
+    has_nonzero_opening = bool(
+        float(payload.initial_usdt or 0.0) > 1e-8 or sum(clean_init_banks.values()) > 0.01
+    )
+    if payload.is_manual_opening is not None:
+        eff_is_manual = bool(payload.is_manual_opening)
+    elif row is not None:
+        eff_is_manual = bool(getattr(row, "is_manual_opening", False)) or (
+            has_nonzero_opening and payload.mark_closed is not True and not getattr(row, "carried_from_period", None)
+        )
+    else:
+        eff_is_manual = has_nonzero_opening and payload.mark_closed is not True
+
     if row is None:
         row = AccountingPeriodBalance(
             user_id=uid,
@@ -432,6 +358,8 @@ def save_period_config(
                 else None
             ),
             is_closed=bool(payload.mark_closed) if payload.mark_closed is not None else False,
+            is_manual_opening=eff_is_manual,
+            carried_from_period=None,
         )
         db.add(row)
     else:
@@ -441,6 +369,9 @@ def save_period_config(
         row_obj.initial_usdt = round(float(payload.initial_usdt), 4)
         row_obj.initial_usdt_cost_ves = round(float(payload.initial_usdt_cost_ves), 2)
         row_obj.initial_banks_json = json.dumps(clean_init_banks, ensure_ascii=False)
+        row_obj.is_manual_opening = eff_is_manual
+        if eff_is_manual:
+            row_obj.carried_from_period = None
         if payload.actual_final_usdt is not None:
             row_obj.actual_final_usdt = round(float(payload.actual_final_usdt), 4)
         if clean_final_banks is not None:
@@ -448,6 +379,36 @@ def save_period_config(
         if payload.mark_closed is not None:
             row_obj.is_closed = bool(payload.mark_closed)
     db.commit()
+
+    # Al cerrar el mes N, propagar automáticamente el saldo final hacia el mes N+1 si no tiene apertura manual
+    if payload.mark_closed is True:
+        c_usdt, c_banks, _c_lots, c_cost_ves, _ = compute_period_closing_state(
+            db, current_user, payload.year, payload.month
+        )
+        next_y, next_m = next_year_month(payload.year, payload.month)
+        next_period = f"{next_y:04d}-{next_m:02d}"
+        next_row = _get_period_balance_row(db, uid, next_period)
+        if next_row is None:
+            db.add(
+                AccountingPeriodBalance(
+                    user_id=uid,
+                    period=next_period,
+                    initial_usdt=round(c_usdt, 4),
+                    initial_usdt_cost_ves=round(c_cost_ves, 2),
+                    initial_banks_json=json.dumps(_canonicalize_bank_map(c_banks), ensure_ascii=False),
+                    is_closed=False,
+                    is_manual_opening=False,
+                    carried_from_period=period,
+                )
+            )
+            db.commit()
+        elif not bool(next_row.is_closed) and not bool(getattr(next_row, "is_manual_opening", False)):
+            next_obj: Any = next_row
+            next_obj.initial_usdt = round(c_usdt, 4)
+            next_obj.initial_usdt_cost_ves = round(c_cost_ves, 2)
+            next_obj.initial_banks_json = json.dumps(_canonicalize_bank_map(c_banks), ensure_ascii=False)
+            next_obj.carried_from_period = period
+            db.commit()
 
     return get_period_config(year=payload.year, month=payload.month, db=db, current_user=current_user)
 
@@ -490,6 +451,9 @@ class StatementPreviewRowResponse(BaseModel):
     notes: str = ""
     third_party_alert: bool = False
     third_party_detail: str | None = None
+    matched_transfer_bank: str | None = None
+    matched_transfer_voucher_id: int | None = None
+    transfer_badge: str | None = None
 
 
 class StatementAvailableOrderResponse(BaseModel):
@@ -1509,6 +1473,9 @@ def _build_statement_preview_response(res: Any) -> StatementPreviewResponse:
                 notes=r.notes,
                 third_party_alert=r.third_party_alert,
                 third_party_detail=r.third_party_detail,
+                matched_transfer_bank=r.matched_transfer_bank,
+                matched_transfer_voucher_id=r.matched_transfer_voucher_id,
+                transfer_badge=r.transfer_badge,
             )
             for r in res.rows
         ],

@@ -786,6 +786,7 @@ export async function getOrders(params: {
   max_amount?: number;
   sort_by?: OrderSortBy;
   search?: string;
+  bank_reconciliation?: "ALL" | "RECONCILED" | "UNRECONCILED";
   fresh?: boolean;
 }): Promise<OrderListResponse> {
   const query = new URLSearchParams();
@@ -806,6 +807,9 @@ export async function getOrders(params: {
     query.set("sort_by", params.sort_by);
   }
   if (params.search) query.set("search", params.search);
+  if (params.bank_reconciliation && params.bank_reconciliation !== "ALL") {
+    query.set("bank_reconciliation", params.bank_reconciliation);
+  }
   return apiRequest<OrderListResponse>(`/api/orders?${query.toString()}`, {
     fresh: params.fresh,
   });
@@ -2030,6 +2034,9 @@ export interface StatementPreviewRow {
   notes: string;
   third_party_alert?: boolean;
   third_party_detail?: string | null;
+  matched_transfer_bank?: string | null;
+  matched_transfer_voucher_id?: number | null;
+  transfer_badge?: string | null;
 }
 
 export interface StatementAvailableOrder {

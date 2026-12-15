@@ -15,10 +15,10 @@ from typing import Any, cast
 from sqlalchemy.orm import Session
 
 from src.data.models import (
-    AccountingPeriodBalance,
     BankVoucher,
     JournalEntry,
     Order,
+    User,
     WalletMovement,
 )
 from src.data.repositories import JournalEntryRepository, _apply_user_scope
@@ -84,10 +84,22 @@ class AccountingEngine:
     ACCOUNT_REVENUE_P2P = "4.1.01"
     ACCOUNT_BANK_FEE = "5.2.01"
     ACCOUNT_BINANCE_FEE = "5.1.02"
-    ACCOUNT_UNMATCHED_DEBIT = "5.2.02"
+    ACCOUNT_UNMATCHED_DEBIT = "1.1.09"
+    LEGACY_ACCOUNT_UNMATCHED_DEBIT = "5.2.02"
     ACCOUNT_PENDING_CRYPTO_FEE = "2.1.08"
     ACCOUNT_UNMATCHED_CREDIT = "2.1.09"
     ACCOUNT_COGS_P2P = "6.1.01"
+
+    def _resolve_capital_account_name(self, eff_uid: int | None) -> str:
+        """Determina nombre VEN-NIF de 3.1.01 según perfil Persona Natural vs Jurídica."""
+        tax_id = ""
+        if eff_uid is not None:
+            usr = self.db.query(User).filter(User.id == eff_uid).first()
+            if usr is not None and getattr(usr, "tax_id", None):
+                tax_id = str(usr.tax_id).strip().upper()
+        if tax_id.startswith(("J", "G")):
+            return "Capital Social / Aportes de Accionistas"
+        return "Patrimonio / Cuenta Capital del Comerciante"
 
     def __init__(self, db: Session, user_id: int | None = None):
         self.db = db
@@ -165,34 +177,29 @@ class AccountingEngine:
         up_to_utc: datetime | None = None,
         fallback_bcv: float = 0.0,
     ) -> tuple[list[TaxLot], list[Order], list[WalletMovement], dict[date, float], float]:
-        """Carga lotes iniciales, órdenes COMPLETED, movimientos USDT y mapa BCV VET del período."""
-        period_str = f"{year:04d}-{month:02d}"
-        cfg_q = self.db.query(AccountingPeriodBalance).filter(AccountingPeriodBalance.period == period_str)
-        if eff_uid is not None:
-            cfg_q = cfg_q.filter(AccountingPeriodBalance.user_id == eff_uid)
-        cfg_row = cfg_q.first()
+        """Carga lotes iniciales continuos (sin doble conteo), órdenes COMPLETED, movimientos y mapa BCV."""
+        from src.reporting.period_continuity import resolve_period_opening
 
-        cutoff_date = cast(date | None, cfg_row.cutoff_start_date) if cfg_row is not None else None
+        usr_obj: User | None = (
+            self.db.query(User).filter(User.id == eff_uid).first() if eff_uid is not None else None
+        )
+        resolved = resolve_period_opening(self.db, usr_obj, year, month, cost_method="FIFO")
+        cutoff_date = resolved.cutoff_start_date
         period_start_utc, period_end_utc = self._period_window(year, month, cutoff_date)
         eff_end_utc = up_to_utc if up_to_utc is not None else period_end_utc
 
-        cfg_bcv = float(getattr(cfg_row, "bcv_day1_rate", 0.0) or 0.0) if cfg_row is not None else 0.0
+        cfg_bcv = float(resolved.bcv_day1_rate or 0.0)
         eff_bcv = cfg_bcv if cfg_bcv > 0.0 else float(fallback_bcv or 0.0)
 
-        initial_lots: list[TaxLot] = []
-        if cfg_row is not None:
-            init_u = float(cfg_row.initial_usdt or 0.0)
-            init_cost = float(cfg_row.initial_usdt_cost_ves or 0.0)
-            if init_cost <= 0.0 and init_u > 0.0 and eff_bcv > 0.0:
-                init_cost = round(init_u * eff_bcv, 2)
-            if init_u > 0.0:
-                initial_lots.append(
-                    TaxLot(
-                        crypto_amount=init_u,
-                        total_cost_fiat=init_cost,
-                        unit_cost_fiat=(init_cost / init_u) if init_u > 0.0 else 0.0,
-                    )
-                )
+        initial_lots: list[TaxLot] = [
+            TaxLot(
+                crypto_amount=float(l.crypto_amount),
+                total_cost_fiat=float(l.total_cost_fiat),
+                unit_cost_fiat=float(l.unit_cost_fiat),
+            )
+            for l in resolved.initial_lots
+            if float(l.crypto_amount or 0.0) > 1e-8
+        ]
 
         orders_q = self.db.query(Order).filter(
             Order.order_status == "COMPLETED",
@@ -1014,6 +1021,20 @@ class AccountingEngine:
             if self.user_id is not None
             else (voucher.user_id if voucher.user_id is not None else order.user_id)
         )
+        existing_order_entries: list[JournalEntry] = []
+        if order.order_number:
+            ord_q: Any = self.db.query(JournalEntry).filter(JournalEntry.order_number == str(order.order_number))
+            pre_uid = (
+                self.user_id
+                if self.user_id is not None
+                else (voucher.user_id if voucher.user_id is not None else order.user_id)
+            )
+            if pre_uid is not None:
+                ord_q = ord_q.filter(JournalEntry.user_id == pre_uid)
+            existing_order_entries = ord_q.all()
+        order_already_has_cogs = any(e.account_code == self.ACCOUNT_COGS_P2P for e in existing_order_entries)
+        order_already_has_binance_fee = any(e.account_code == self.ACCOUNT_BINANCE_FEE for e in existing_order_entries)
+
         eff_cogs_ves = 0.0
         eff_sell_fee_ves = 0.0
         eff_fee_matched_ves = 0.0
@@ -1031,22 +1052,44 @@ class AccountingEngine:
                 else:
                     eff_fee_matched_ves = calc_matched
                     eff_sell_fee_ves = round(calc_matched + calc_uncovered, 2)
+            # N-a-1: los pagos fraccionados subsecuentes no deben duplicar 6.1.01 ni 5.1.02
+            if order_already_has_cogs:
+                eff_cogs_ves = 0.0
+            if order_already_has_binance_fee:
+                eff_sell_fee_ves = 0.0
+                eff_fee_matched_ves = 0.0
         dt = cast(datetime | None, voucher.voucher_date) or cast(datetime | None, order.created_at) or datetime.now(UTC)
         if dt.tzinfo is not None:
             dt = dt.astimezone(UTC).replace(tzinfo=None)
 
         lines: list[dict[str, Any]] = []
-        has_provisional_unmatched = any(
-            e.order_number is None
-            and e.account_code in (self.ACCOUNT_UNMATCHED_CREDIT, self.ACCOUNT_UNMATCHED_DEBIT)
-            for e in existing_voucher_entries
+        provisional_unmatched = next(
+            (
+                e
+                for e in existing_voucher_entries
+                if e.order_number is None
+                and e.account_code
+                in (self.ACCOUNT_UNMATCHED_CREDIT, self.ACCOUNT_UNMATCHED_DEBIT, self.LEGACY_ACCOUNT_UNMATCHED_DEBIT)
+            ),
+            None,
         )
 
-        if has_provisional_unmatched:
-            # El extracto bancario ya registró el flujo real en 1.1.01 y una cuenta transitoria (2.1.09 / 5.2.02).
-            # En libro diario append-only reclasificamos la cuenta transitoria sin duplicar 1.1.01.
+        if provisional_unmatched is not None:
+            # El extracto bancario ya registró el flujo real en 1.1.01 y una cuenta transitoria (2.1.09 / 1.1.09 / 5.2.02).
+            # En libro diario append-only reclasificamos esa misma cuenta transitoria sin duplicar 1.1.01.
             already_has_bank_fee = any(e.account_code == self.ACCOUNT_BANK_FEE for e in existing_voucher_entries)
             if trade_type == "BUY":
+                unmatched_debit_code = (
+                    str(provisional_unmatched.account_code)
+                    if str(provisional_unmatched.account_code)
+                    in (self.ACCOUNT_UNMATCHED_DEBIT, self.LEGACY_ACCOUNT_UNMATCHED_DEBIT)
+                    else self.ACCOUNT_UNMATCHED_DEBIT
+                )
+                unmatched_debit_name = (
+                    "Egresos Bancarios por Conciliar"
+                    if unmatched_debit_code == self.ACCOUNT_UNMATCHED_DEBIT
+                    else "Gastos / Egresos Bancarios por Conciliar"
+                )
                 lines.append({
                     "account_code": self.ACCOUNT_USDT_ASSET,
                     "account_name": "Activos Criptográficos - USDT",
@@ -1059,8 +1102,8 @@ class AccountingEngine:
                     ),
                 })
                 lines.append({
-                    "account_code": self.ACCOUNT_UNMATCHED_DEBIT,
-                    "account_name": "Gastos / Egresos Bancarios por Conciliar",
+                    "account_code": unmatched_debit_code,
+                    "account_name": unmatched_debit_name,
                     "debit": 0.0,
                     "credit": amount_ves,
                     "reference": str(voucher.reference_number or order.order_number),
@@ -1369,7 +1412,7 @@ class AccountingEngine:
         if mov_type == "DEBIT":
             lines.append({
                 "account_code": self.ACCOUNT_UNMATCHED_DEBIT,
-                "account_name": "Egresos Bancarios por Identificar / Partida no Conciliada",
+                "account_name": "Egresos Bancarios por Conciliar",
                 "debit": amount_ves,
                 "credit": 0.0,
                 "reference": str(voucher.reference_number),
@@ -1422,7 +1465,7 @@ class AccountingEngine:
                 reference=line["reference"],
             )
 
-            eff_uid = self.user_id if self.user_id is not None else voucher.user_id
+            eff_uid: int | None = self.user_id if self.user_id is not None else (int(voucher.user_id) if voucher.user_id is not None else None)
             entry = JournalEntry(
                 user_id=eff_uid,
                 entry_number=entry_number,
@@ -1504,7 +1547,8 @@ class AccountingEngine:
         ]
 
         created: list[JournalEntry] = []
-        eff_uid = self.user_id if self.user_id is not None else voucher.user_id
+        _v_uid = getattr(voucher, "user_id", None)
+        eff_uid: int | None = self.user_id if self.user_id is not None else (int(_v_uid) if _v_uid is not None else None)
         for line in lines:
             entry_hash = self._compute_hash(
                 prev_hash=current_prev_hash,
@@ -1573,6 +1617,9 @@ class AccountingEngine:
 
         mov_type = str(voucher.movement_type or "CREDIT").upper()
         safe_ref = str(voucher.reference_number or "TRASPASO")[:50]
+        _v_uid = getattr(voucher, "user_id", None)
+        eff_uid: int | None = self.user_id if self.user_id is not None else (int(_v_uid) if _v_uid is not None else None)
+        capital_acc_name = self._resolve_capital_account_name(eff_uid)
         lines: list[dict[str, Any]]
         if mov_type == "CREDIT":
             lines = [
@@ -1585,7 +1632,7 @@ class AccountingEngine:
                 },
                 {
                     "account_code": "3.1.01",
-                    "account_name": "Capital Social / Aportes del Comerciante",
+                    "account_name": capital_acc_name,
                     "debit": 0.0,
                     "credit": amount_ves,
                     "description": f"Contrapartida capital propio (no gravable P2P) - Ref {safe_ref}",
@@ -1595,7 +1642,7 @@ class AccountingEngine:
             lines = [
                 {
                     "account_code": "3.1.01",
-                    "account_name": "Capital Social / Retiros y Traspasos Propios",
+                    "account_name": capital_acc_name,
                     "debit": amount_ves,
                     "credit": 0.0,
                     "description": f"Retiro / traspaso entre cuentas propias - Ref {safe_ref}",
@@ -1610,7 +1657,6 @@ class AccountingEngine:
             ]
 
         created: list[JournalEntry] = []
-        eff_uid = self.user_id if self.user_id is not None else voucher.user_id
         for line in lines:
             entry_hash = self._compute_hash(
                 prev_hash=current_prev_hash,
@@ -1699,25 +1745,34 @@ class AccountingEngine:
         else:
             final_balance = initial_balance + total_credit - total_debit
 
+        capital_name = self._resolve_capital_account_name(self.user_id)
         default_names = {
-            self.ACCOUNT_BANCO_VES: "Banco Nacional VES",
+            self.ACCOUNT_BANCO_VES: "Bancos Nacionales (VES)",
             self.ACCOUNT_USDT_ASSET: "Activos Criptográficos - USDT",
             self.ACCOUNT_REVENUE_P2P: "Ingresos Brutos P2P (Ventas USDT)",
             self.ACCOUNT_BANK_FEE: "Gastos Financieros - Comisiones Bancarias",
             self.ACCOUNT_BINANCE_FEE: "Gastos Operativos - Comisiones Binance P2P",
-            self.ACCOUNT_UNMATCHED_DEBIT: "Gastos / Egresos Bancarios por Conciliar",
+            self.ACCOUNT_UNMATCHED_DEBIT: "Egresos Bancarios por Conciliar",
+            self.LEGACY_ACCOUNT_UNMATCHED_DEBIT: "Gastos / Egresos Bancarios por Conciliar",
             self.ACCOUNT_UNMATCHED_CREDIT: "Pasivos / Créditos Bancarios por Conciliar",
             self.ACCOUNT_COGS_P2P: "Costo de Ventas P2P (PEPS)",
-            "3.1.01": "Capital Social / Aportes y Traspasos",
+            "3.1.01": capital_name,
             "3.1.02": "Cuenta Personal / Retiros del Dueño",
             "5.2.03": "Gastos Operativos del Negocio (Cripto)",
             "5.2.04": "Pagos a Terceros en Divisas / Cripto",
         }
-        account_name: str = (
-            str(entries[0].account_name)
-            if entries
-            else default_names.get(account_code, f"Cuenta {account_code}")
-        )
+        if account_code == self.ACCOUNT_BANCO_VES:
+            account_name = "Bancos Nacionales (VES)"
+        elif account_code == "3.1.01":
+            account_name = capital_name
+        elif account_code == self.ACCOUNT_UNMATCHED_DEBIT:
+            account_name = "Egresos Bancarios por Conciliar"
+        else:
+            account_name = (
+                str(entries[0].account_name)
+                if entries
+                else default_names.get(account_code, f"Cuenta {account_code}")
+            )
 
         return LedgerSummary(
             account_code=account_code,
@@ -1741,7 +1796,7 @@ class AccountingEngine:
         """Genera el reporte consolidado de Libro Mayor para cuentas base y cualquier cuenta activa del período."""
         balances = initial_balances or {}
         core_accounts = [
-            (self.ACCOUNT_BANCO_VES, "Banco Nacional VES"),
+            (self.ACCOUNT_BANCO_VES, "Bancos Nacionales (VES)"),
             (self.ACCOUNT_USDT_ASSET, "Activos Criptográficos - USDT"),
             (self.ACCOUNT_BANK_FEE, "Gastos Financieros - Comisiones Bancarias"),
             (self.ACCOUNT_BINANCE_FEE, "Gastos Operativos - Comisiones Binance P2P"),

@@ -176,7 +176,7 @@ def test_monthly_ledger_includes_non_core_accounts_and_endpoint_loads_opening_ba
         initial_balances={"1.1.01": 5000.0, "1.1.05": 9000.0},
     )
     codes = {s.account_code: s for s in ledger}
-    assert "5.2.02" in codes and codes["5.2.02"].total_debit == pytest.approx(400.0)
+    assert "1.1.09" in codes and codes["1.1.09"].total_debit == pytest.approx(400.0)
     assert "2.1.09" in codes and codes["2.1.09"].total_credit == pytest.approx(700.0)
     assert "3.1.01" in codes and codes["3.1.01"].total_credit == pytest.approx(2000.0)
 
@@ -190,7 +190,7 @@ def test_monthly_ledger_includes_non_core_accounts_and_endpoint_loads_opening_ba
     items = {x["account_code"]: x for x in res.json()}
     assert items["1.1.01"]["initial_balance"] == pytest.approx(5000.0)
     assert items["1.1.05"]["initial_balance"] == pytest.approx(9000.0)
-    assert "5.2.02" in items and "2.1.09" in items and "3.1.01" in items
+    assert "1.1.09" in items and "2.1.09" in items and "3.1.01" in items
 
     # Fecha inválida en /journal no debe ignorarse silenciosamente
     bad_j = _request(app, "GET", "/api/accounting/journal?start_date=fecha-mala")

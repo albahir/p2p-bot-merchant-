@@ -129,6 +129,8 @@ export function StatementImportModal({
   );
   const [showFilters, setShowFilters] = useState<boolean>(false);
   const [bulkAction, setBulkAction] = useState<StatementAction>("INTERNAL_TRANSFER");
+  const [selectedRowIds, setSelectedRowIds] = useState<number[]>([]);
+  const [splitTargetOrder, setSplitTargetOrder] = useState<string>("");
   const [page, setPage] = useState<number>(1);
   const PAGE_SIZE = 50;
 
@@ -144,6 +146,8 @@ export function StatementImportModal({
     );
     setColMap({});
     setFilters(createDefaultStatementFilters());
+    setSelectedRowIds([]);
+    setSplitTargetOrder("");
     setShowFilters(false);
     setPage(1);
   }, [preview]);
@@ -203,8 +207,50 @@ export function StatementImportModal({
   const matchedCount = rows.filter((r) => r.selectedAction === "P2P_MATCH").length;
   const unmatchedCount = rows.filter((r) => r.selectedAction === "P2P_UNMATCHED").length;
   const feesCount = rows.filter((r) => r.selectedAction === "BANK_FEE").length;
+  const transfersCount = rows.filter((r) => r.selectedAction === "INTERNAL_TRANSFER").length;
   const mismatchCount = rows.filter((r) => r.balance_ok === false).length;
   const ignoredOrDupCount = rows.length - activeRows.length;
+
+  const selectedRowsForSplit = rows.filter((r) => selectedRowIds.includes(r.row_index));
+  const selectedSplitSumVes = Math.round(
+    selectedRowsForSplit.reduce((acc, r) => acc + Number(r.amount_ves || 0), 0) * 100
+  ) / 100;
+  const selectedSplitDirection =
+    selectedRowsForSplit.length > 0 &&
+    selectedRowsForSplit.every((r) => r.movement_type === selectedRowsForSplit[0].movement_type)
+      ? selectedRowsForSplit[0].movement_type
+      : null;
+  const splitCandidateOrders = (availableOrders || []).filter((o) => {
+    if (!selectedSplitDirection) return false;
+    const exp = selectedSplitDirection === "DEBIT" ? "BUY" : "SELL";
+    return String(o.trade_type || "").toUpperCase() === exp;
+  });
+
+  function toggleRowSelection(rowIdx: number) {
+    setSelectedRowIds((prev) =>
+      prev.includes(rowIdx) ? prev.filter((id) => id !== rowIdx) : [...prev, rowIdx]
+    );
+  }
+
+  function handleApplyNto1Match() {
+    if (selectedRowIds.length < 2 || !splitTargetOrder.trim()) return;
+    const idSet = new Set(selectedRowIds);
+    const chosenOrder = splitTargetOrder.trim();
+    setRows((prev) =>
+      prev.map((r) =>
+        idSet.has(r.row_index)
+          ? {
+              ...r,
+              selectedAction: "P2P_MATCH",
+              selectedOrder: chosenOrder,
+              notes: `Cruce fraccionado N-a-1 (${selectedRowIds.length} pagos) -> Orden ${chosenOrder}`,
+            }
+          : r
+      )
+    );
+    setSelectedRowIds([]);
+    setSplitTargetOrder("");
+  }
   const isViewingExcluded = filters.tab === "DUPLICATES" || filters.action === "IGNORE";
   const bulkTargetRows = filteredRows.filter(
     (r) =>
@@ -551,9 +597,10 @@ export function StatementImportModal({
                 {(
                   [
                     { id: "ALL", label: `Todos (${rows.length})` },
-                    { id: "UNMATCHED", label: `Pendientes (${unmatchedCount})` },
-                    { id: "MATCHED", label: `P2P (${matchedCount})` },
+                    { id: "MATCHED", label: `Conciliados P2P (${matchedCount})` },
+                    { id: "UNMATCHED", label: `Sin orden (${unmatchedCount})` },
                     { id: "FEES", label: `Comisiones (${feesCount})` },
+                    { id: "TRANSFERS", label: `Traspasos propios (${transfersCount})` },
                     ...(mismatchCount > 0
                       ? [{ id: "MISMATCH" as StatementFilterTab, label: `Descuadres (${mismatchCount})` }]
                       : []),
@@ -681,6 +728,18 @@ export function StatementImportModal({
                     {formatStatementPaymentMethod(method)}
                   </option>
                 ))}
+              </select>
+
+              <select
+                aria-label="Filtrar por banco"
+                value={filters.bank || "ALL"}
+                onChange={(e) => updateFilters({ bank: e.target.value })}
+                className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#1e2430] text-[10px] text-white w-full md:w-auto md:max-w-[165px]"
+              >
+                <option value="ALL">Banco: Todos</option>
+                <option value="Banco de Venezuela">Banco de Venezuela</option>
+                <option value="Mercantil">Mercantil</option>
+                <option value="Banesco">Banesco</option>
               </select>
 
               <select
@@ -943,11 +1002,79 @@ export function StatementImportModal({
                 ))}
               </div>
 
+              {/* Barra de Cruce Bancario N-a-1 (Pagos fraccionados contra 1 orden P2P) */}
+              {selectedRowIds.length >= 2 && (
+                <div className="mb-3 p-2.5 rounded-lg bg-secondary/10 border border-secondary/35 flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                  <div className="text-slate-200">
+                    <strong className="text-secondary">Cruce N-a-1 ({selectedRowIds.length} filas)</strong>
+                    {" · "}Suma:{" "}
+                    <strong className="text-white tabular-nums">
+                      Bs.{" "}
+                      {selectedSplitSumVes.toLocaleString("es-VE", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })}
+                    </strong>
+                    {!selectedSplitDirection && (
+                      <span className="ml-2 text-amber-300">
+                        (Selecciona solo ingresos o solo egresos)
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Orden P2P destino para cruce N-a-1"
+                      value={splitTargetOrder}
+                      disabled={!selectedSplitDirection}
+                      onChange={(e) => setSplitTargetOrder(e.target.value)}
+                      className="px-2 py-1 rounded-md bg-surface-container-lowest border border-[#2a3140] text-[11px] text-white max-w-[260px]"
+                    >
+                      <option value="">Selecciona orden P2P...</option>
+                      {splitCandidateOrders.map((ord) => {
+                        const diff = Math.abs(ord.fiat_amount - selectedSplitSumVes);
+                        const matchMark = diff <= Math.max(1.0, ord.fiat_amount * 0.005) ? "✓ " : "";
+                        return (
+                          <option key={ord.order_number} value={ord.order_number}>
+                            {matchMark}
+                            {ord.order_number} · Bs.{" "}
+                            {ord.fiat_amount.toLocaleString("es-VE", {
+                              minimumFractionDigits: 2,
+                              maximumFractionDigits: 2,
+                            })}
+                          </option>
+                        );
+                      })}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={!selectedSplitDirection || !splitTargetOrder}
+                      onClick={handleApplyNto1Match}
+                      className="px-2.5 py-1 rounded-md bg-secondary text-on-secondary font-bold disabled:opacity-40 cursor-pointer"
+                    >
+                      Vincular N-a-1
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedRowIds([]);
+                        setSplitTargetOrder("");
+                      }}
+                      className="px-2 py-1 rounded-md bg-surface-container border border-[#2a3140] text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {/* Tabla Densa para Laptop y Escritorio (md+) */}
               <div className="hidden md:block">
                 <table className="w-full text-left border-collapse text-xs">
                   <thead className="sticky top-0 z-10 bg-surface-container text-[10px] font-mono uppercase text-slate-400 border-b border-[#1e2430]">
                     <tr>
+                      <th scope="col" className="py-2 px-2 w-7" title="Seleccionar varias filas para cruce N-a-1">
+                        N-1
+                      </th>
                       <th scope="col" className="py-2 px-2">Fecha (VET)</th>
                       <th scope="col" className="py-2 px-2">Ref</th>
                       <th scope="col" className="py-2 px-2">Concepto</th>
@@ -968,6 +1095,16 @@ export function StatementImportModal({
                             : "hover:bg-surface-container/50"
                         }`}
                       >
+                        <td className="py-2 px-2 text-center">
+                          <input
+                            type="checkbox"
+                            aria-label={`Seleccionar fila ${r.row_index} para cruce N-a-1`}
+                            checked={selectedRowIds.includes(r.row_index)}
+                            disabled={r.selectedAction === "DUPLICATE_EXISTING"}
+                            onChange={() => toggleRowSelection(r.row_index)}
+                            className="accent-secondary cursor-pointer"
+                          />
+                        </td>
                         <td className="py-2 px-2 font-mono text-[11px] text-slate-300 whitespace-nowrap tabular-nums">
                           {r.date_vet}
                         </td>
@@ -975,10 +1112,34 @@ export function StatementImportModal({
                           {r.reference_number}
                         </td>
                         <td
-                          className="py-2 px-2 text-slate-200 max-w-[165px] lg:max-w-[220px] xl:max-w-[280px] truncate"
+                          className="py-2 px-2 text-slate-200 max-w-[165px] lg:max-w-[220px] xl:max-w-[280px]"
                           title={r.concept}
                         >
-                          {r.concept}
+                          <div className="truncate">{r.concept}</div>
+                          {r.transfer_badge && (
+                            <div className="mt-0.5 flex items-center gap-1.5 flex-wrap">
+                              <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/35 text-[9px] font-mono text-sky-300">
+                                {r.transfer_badge}
+                              </span>
+                              {r.selectedAction !== "INTERNAL_TRANSFER" && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setRows((prev) =>
+                                      prev.map((item) =>
+                                        item.row_index === r.row_index
+                                          ? { ...item, selectedAction: "INTERNAL_TRANSFER", selectedOrder: "" }
+                                          : item
+                                      )
+                                    )
+                                  }
+                                  className="text-[9px] font-mono text-sky-200 underline cursor-pointer"
+                                >
+                                  Confirmar 1 clic
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="py-2 px-2 font-mono text-[11px] whitespace-nowrap">
                           <span

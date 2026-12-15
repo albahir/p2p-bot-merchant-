@@ -32,6 +32,7 @@ try {
       path.join("tests", "statement-filters.test.ts"),
       path.join("tests", "p2p-panels.test.ts"),
       path.join("tests", "p2p-positioning.test.ts"),
+      path.join("tests", "accounting-filters.test.ts"),
     ],
     { cwd: frontendRoot, stdio: "inherit" }
   );
@@ -46,6 +47,7 @@ try {
       path.join(outDir, "tests", "statement-filters.test.js"),
       path.join(outDir, "tests", "p2p-panels.test.js"),
       path.join(outDir, "tests", "p2p-positioning.test.js"),
+      path.join(outDir, "tests", "accounting-filters.test.js"),
     ],
     { cwd: frontendRoot, stdio: "inherit" }
   );

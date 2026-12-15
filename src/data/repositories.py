@@ -111,6 +111,7 @@ class OrderRepository:
         payment_method: str | None = None,
         min_amount: float | None = None,
         max_amount: float | None = None,
+        bank_reconciliation: str | None = None,
     ) -> Any:
         uid = user_id if user_id is not None else self.user_id
         query = _apply_user_scope(self.db, self.db.query(Order), Order, uid)
@@ -140,6 +141,18 @@ class OrderRepository:
                 | (Order.counterparty_name.ilike(s))
                 | (Order.payment_method.ilike(s))
             )
+        norm_recon = (bank_reconciliation or "").strip().upper()
+        if norm_recon in ("RECONCILED", "UNRECONCILED"):
+            vq: Any = self.db.query(BankVoucher.id).filter(
+                BankVoucher.verification_status == "MATCHED",
+                BankVoucher.associated_order_number == Order.order_number,
+            )
+            if uid is not None:
+                vq = vq.filter(BankVoucher.user_id == uid)
+            if norm_recon == "RECONCILED":
+                query = query.filter(vq.exists())
+            else:
+                query = query.filter(~vq.exists())
         return query
 
     def get_completed_aggregates(
@@ -154,6 +167,7 @@ class OrderRepository:
         payment_method: str | None = None,
         min_amount: float | None = None,
         max_amount: float | None = None,
+        bank_reconciliation: str | None = None,
     ) -> tuple[int, float, float, float]:
         """Calcula conteo, volumen USDT/VES y precio promedio sobre todo el filtro (sin paginar)."""
         query = self._build_filtered_query(
@@ -166,6 +180,7 @@ class OrderRepository:
             payment_method=payment_method,
             min_amount=min_amount,
             max_amount=max_amount,
+            bank_reconciliation=bank_reconciliation,
         ).filter(
             Order.order_status == "COMPLETED",
             Order.asset == "USDT",
@@ -196,6 +211,7 @@ class OrderRepository:
         min_amount: float | None = None,
         max_amount: float | None = None,
         sort_by: str = "date_desc",
+        bank_reconciliation: str | None = None,
     ) -> tuple[int, list[Order]]:
         query = self._build_filtered_query(
             trade_type=trade_type,
@@ -207,6 +223,7 @@ class OrderRepository:
             payment_method=payment_method,
             min_amount=min_amount,
             max_amount=max_amount,
+            bank_reconciliation=bank_reconciliation,
         )
         total = query.count()
         sort_map = {
