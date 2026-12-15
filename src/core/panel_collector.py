@@ -361,6 +361,7 @@ class PanelCollector:
             "health_check_fail": defaultdict(int),
             "unique_keys_per_tick": 0,
             "total_panels_per_tick": 0,
+            "active_ws_clients": 0,
             "escape_fetches_per_tick": 0,
             "escape_failures_total": 0,
             "escape_cache_hits": 0,
@@ -440,6 +441,48 @@ class PanelCollector:
         self._global_sem = None
         self._sf_lock = None
         self._loop = None
+
+    def record_tick_duration(self, duration_ms: float) -> None:
+        """Registra duración del tick en ms (deque maxlen=60)."""
+        self._metrics["tick_duration_ms"].append(round(max(0.0, float(duration_ms)), 3))
+
+    def get_metrics_snapshot(self, *, active_ws_clients: int | None = None) -> dict[str, Any]:
+        """Retorna copia JSON-serializable de todas las métricas actuales del colector."""
+        self._sync_dynamic_metrics()
+        if active_ws_clients is not None:
+            self._metrics["active_ws_clients"] = int(active_ws_clients)
+
+        durations = sorted(float(x) for x in self._metrics["tick_duration_ms"])
+        p50_ms = durations[len(durations) // 2] if durations else 0.0
+        p95_idx = min(len(durations) - 1, int(len(durations) * 0.95)) if durations else 0
+        p95_ms = durations[p95_idx] if durations else 0.0
+        total_panels = int(self._metrics.get("total_panels_per_tick") or 0)
+        escape_tick = int(self._metrics.get("escape_fetches_per_tick") or 0)
+        escape_rate = round(escape_tick / total_panels, 4) if total_panels > 0 else 0.0
+
+        return {
+            "requests_200": dict(self._metrics["requests_200"]),
+            "requests_429": dict(self._metrics["requests_429"]),
+            "requests_403": dict(self._metrics["requests_403"]),
+            "timeouts": dict(self._metrics["timeouts"]),
+            "cooldown_remaining_sec": dict(self._metrics["cooldown_remaining_sec"]),
+            "in_flight": dict(self._metrics["in_flight"]),
+            "health_check_success": dict(self._metrics["health_check_success"]),
+            "health_check_fail": dict(self._metrics["health_check_fail"]),
+            "active_ws_clients": int(self._metrics.get("active_ws_clients") or 0),
+            "unique_keys_per_tick": int(self._metrics.get("unique_keys_per_tick") or 0),
+            "total_panels_per_tick": total_panels,
+            "escape_fetches_per_tick": escape_tick,
+            "escape_rate": escape_rate,
+            "escape_failures_total": int(self._metrics.get("escape_failures_total") or 0),
+            "escape_cache_hits": int(self._metrics.get("escape_cache_hits") or 0),
+            "escape_cache_misses": int(self._metrics.get("escape_cache_misses") or 0),
+            "tick_duration_ms": list(self._metrics["tick_duration_ms"]),
+            "tick_p50_ms": round(p50_ms, 2),
+            "tick_p95_ms": round(p95_ms, 2),
+            "stale_cache_hits": int(self._metrics.get("stale_cache_hits") or 0),
+            "error_fallback_count": int(self._metrics.get("error_fallback_count") or 0),
+        }
 
     def _sync_dynamic_metrics(self) -> None:
         now = time.monotonic()

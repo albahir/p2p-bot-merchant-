@@ -72,6 +72,7 @@ class ConnectionManager:
         self._broadcaster_task: asyncio.Task[None] | None = None
         self._client_push_tasks: dict[WebSocket, asyncio.Task[None]] = {}
         self._panel_collector: PanelCollector | None = None
+        self._tick_counter: int = 0
 
     def _get_panel_collector(self) -> PanelCollector:
         return self._panel_collector if self._panel_collector is not None else PanelCollector.get_instance()
@@ -141,8 +142,9 @@ class ConnectionManager:
     async def _panel_broadcast_loop(self) -> None:
         while self.panel_subscriptions:
             tick_t0 = time.monotonic()
+            use_v2 = is_panel_collector_enabled()
             try:
-                if is_panel_collector_enabled():
+                if use_v2:
                     await self._broadcast_tick_v2()
                 else:
                     await self._broadcast_tick_v1()
@@ -151,7 +153,28 @@ class ConnectionManager:
             except Exception:  # pragma: no cover - protección de bucle en vivo ante fallos transitorios
                 logger.exception("panel broadcast tick failed")
             elapsed = time.monotonic() - tick_t0
+            if use_v2:
+                self._record_and_maybe_log_tick_stats(elapsed)
             await asyncio.sleep(max(0.0, PANEL_BROADCAST_INTERVAL_SECONDS - elapsed))
+
+    def _record_and_maybe_log_tick_stats(self, elapsed_seconds: float) -> None:
+        collector = self._get_panel_collector()
+        collector.record_tick_duration(elapsed_seconds * 1000.0)
+        self._tick_counter += 1
+        if self._tick_counter % 10 == 0:
+            snap = collector.get_metrics_snapshot(active_ws_clients=len(self.active_connections))
+            logger.info(
+                json.dumps({
+                    "event": "panel_tick_stats",
+                    "unique_keys": snap["unique_keys_per_tick"],
+                    "total_panels": snap["total_panels_per_tick"],
+                    "stale_hits": snap["stale_cache_hits"],
+                    "error_count": snap["error_fallback_count"],
+                    "escape_rate": snap["escape_rate"],
+                    "p50_ms": snap["tick_p50_ms"],
+                    "p95_ms": snap["tick_p95_ms"],
+                })
+            )
 
     async def _broadcast_tick_v1(self, monitor: Any = None) -> None:
         """Ruta heredada v1 intacta (se ejecuta cuando P2P_USE_PANEL_COLLECTOR=0)."""
@@ -178,6 +201,12 @@ class ConnectionManager:
 
         active_collector = collector if collector is not None else self._get_panel_collector()
         unique_keys = list(subs.keys())
+        total_panels = sum(len(v) for v in subs.values())
+        active_collector._metrics["unique_keys_per_tick"] = len(unique_keys)
+        active_collector._metrics["total_panels_per_tick"] = total_panels
+        active_collector._metrics["active_ws_clients"] = len(self.active_connections)
+        active_collector._metrics["escape_fetches_per_tick"] = 0
+
         results = await active_collector.fetch_deduped(unique_keys)
 
         from src.core.spread_monitor import SpreadMonitor
