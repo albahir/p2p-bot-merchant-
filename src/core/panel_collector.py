@@ -108,6 +108,7 @@ class PanelSub:
     filters: PanelFilters
     websocket: WebSocket
     filters_strict: bool = False
+    target_rows: int = 10
 
 
 _BANK_MATCH_ALIASES: dict[str, str] = {
@@ -212,6 +213,7 @@ def build_panel_sub_from_spec(spec: dict[str, Any], websocket: WebSocket) -> Pan
         ),
         websocket=websocket,
         filters_strict=filters_strict,
+        target_rows=safe_rows,
     )
 
 
@@ -273,6 +275,41 @@ def apply_panel_filters(
         filtered = [*promo, *organic]
 
     return filtered
+
+
+def _serialize_bapi_ads_if_needed(
+    raw_items: list[dict[str, Any]],
+    *,
+    trade_type: str,
+    asset: str,
+    fiat: str,
+) -> list[dict[str, Any]]:
+    """Convierte ítems crudos de Binance BAPI (adv+advertiser) al esquema serializado sin alterar dicts ya serializados."""
+    if not raw_items:
+        return []
+    first = raw_items[0]
+    if not (isinstance(first, dict) and "adv" in first and "advertiser" in first):
+        return raw_items
+
+    from src.core.binance_schemas import BinanceSearchOrderItem
+    from src.core.spread_monitor import SpreadMonitor
+
+    sm = SpreadMonitor()
+    out: list[dict[str, Any]] = []
+    for raw_item in raw_items:
+        try:
+            parsed = BinanceSearchOrderItem.model_validate(raw_item)
+            serialized = sm._serialize_orderbook_ad(
+                item=parsed,
+                trade_type=trade_type,
+                asset=asset,
+                fiat=fiat,
+            )
+            if serialized is not None:
+                out.append(serialized)
+        except (ValueError, TypeError, KeyError):
+            continue
+    return out
 
 
 class PanelCollector:
@@ -520,7 +557,12 @@ class PanelCollector:
             except ValueError:
                 return None
             if isinstance(body, dict) and isinstance(body.get("data"), list):
-                return body["data"]
+                return _serialize_bapi_ads_if_needed(
+                    body["data"],
+                    trade_type=key.trade_type,
+                    asset=key.asset,
+                    fiat=key.fiat,
+                )
             return None
 
         if resp.status_code == 429:

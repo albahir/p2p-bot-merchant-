@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from datetime import datetime
 from decimal import Decimal
@@ -11,7 +12,13 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from src.core.panel_collector import CanonicalKey, PanelSub, build_panel_sub_from_spec
+from src.core.panel_collector import (
+    CanonicalKey,
+    PanelCollector,
+    PanelSub,
+    apply_panel_filters,
+    build_panel_sub_from_spec,
+)
 
 logger = logging.getLogger("api_websockets")
 
@@ -19,6 +26,11 @@ router = APIRouter(tags=["WebSockets"])
 
 PANEL_BROADCAST_INTERVAL_SECONDS = 2.0
 MAX_WS_PANELS_PER_CONNECTION = 16
+
+
+def is_panel_collector_enabled() -> bool:
+    """Feature flag P2P_USE_PANEL_COLLECTOR (default '0' OFF para rollback instantáneo sin redeploy)."""
+    return os.getenv("P2P_USE_PANEL_COLLECTOR", "0") == "1"
 
 
 def _ws_json_default(obj: Any) -> Any:
@@ -57,6 +69,10 @@ class ConnectionManager:
         self.panel_subscriptions: dict[WebSocket, list[dict[str, Any]]] = {}
         self._broadcaster_task: asyncio.Task[None] | None = None
         self._client_push_tasks: dict[WebSocket, asyncio.Task[None]] = {}
+        self._panel_collector: PanelCollector | None = None
+
+    def _get_panel_collector(self) -> PanelCollector:
+        return self._panel_collector if self._panel_collector is not None else PanelCollector.get_instance()
 
     async def connect(self, websocket: WebSocket) -> None:
         await websocket.accept()
@@ -124,13 +140,101 @@ class ConnectionManager:
         while self.panel_subscriptions:
             tick_t0 = time.monotonic()
             try:
-                await self.broadcast_subscribed_panels_once()
+                if is_panel_collector_enabled():
+                    await self._broadcast_tick_v2()
+                else:
+                    await self._broadcast_tick_v1()
             except asyncio.CancelledError:
                 raise
-            except (RuntimeError, OSError, ValueError, TypeError, KeyError, LookupError) as err:  # pragma: no cover - protección de bucle en vivo ante fallos transitorios
-                logger.warning("Error en bucle de difusión WS de paneles: %s", err)
+            except Exception:  # pragma: no cover - protección de bucle en vivo ante fallos transitorios
+                logger.exception("panel broadcast tick failed")
             elapsed = time.monotonic() - tick_t0
-            await asyncio.sleep(max(0.25, PANEL_BROADCAST_INTERVAL_SECONDS - elapsed))
+            await asyncio.sleep(max(0.0, PANEL_BROADCAST_INTERVAL_SECONDS - elapsed))
+
+    async def _broadcast_tick_v1(self, monitor: Any = None) -> None:
+        """Ruta heredada v1 intacta (se ejecuta cuando P2P_USE_PANEL_COLLECTOR=0)."""
+        await self.broadcast_subscribed_panels_once(monitor=monitor)
+
+    async def _broadcast_tick_v2(self, collector: PanelCollector | None = None) -> None:
+        """Ruta v2 deduplicada por CanonicalKey con fanout filtrado en memoria."""
+        subs = self.collect_active_subscribers()
+        if not subs:
+            return
+
+        active_collector = collector if collector is not None else self._get_panel_collector()
+        unique_keys = list(subs.keys())
+        results = await active_collector.fetch_deduped(unique_keys)
+
+        from src.core.spread_monitor import SpreadMonitor
+
+        monitor = SpreadMonitor()
+        panels_by_ws: dict[WebSocket, list[dict[str, Any]]] = {}
+
+        for key, panel_subs in subs.items():
+            raw_ads = results.get(key)
+            for p in panel_subs:
+                bank_label = p.filters.bank or "Todos"
+                pay_types = monitor.resolve_binance_pay_types(bank_label)
+                if raw_ads is None:
+                    panel_payload = monitor._build_panel_response(
+                        panel_id=p.panel_id,
+                        asset=key.asset,
+                        fiat=key.fiat,
+                        trade_type=key.trade_type,
+                        bank_filter=bank_label,
+                        pay_types=pay_types,
+                        trans_amount_ves=p.filters.amount_ves,
+                        merchant_only=p.filters.merchant_only,
+                        hide_promoted=p.filters.hide_promoted,
+                        max_time_min=p.filters.max_time_min,
+                        sort_by=p.filters.sort_by.upper(),
+                        target_rows=p.target_rows,
+                        raw_total=0,
+                        raw_ads=[],
+                        source_label="error_fallback",
+                    )
+                else:
+                    filtered = apply_panel_filters(raw_ads, p.filters, trade_type=key.trade_type)
+                    panel_payload = monitor._build_panel_response(
+                        panel_id=p.panel_id,
+                        asset=key.asset,
+                        fiat=key.fiat,
+                        trade_type=key.trade_type,
+                        bank_filter=bank_label,
+                        pay_types=pay_types,
+                        trans_amount_ves=p.filters.amount_ves,
+                        merchant_only=p.filters.merchant_only,
+                        hide_promoted=p.filters.hide_promoted,
+                        max_time_min=p.filters.max_time_min,
+                        sort_by=p.filters.sort_by.upper(),
+                        target_rows=p.target_rows,
+                        raw_total=len(filtered),
+                        raw_ads=filtered,
+                        source_label="binance_bapi",
+                    )
+                panels_by_ws.setdefault(p.websocket, []).append(panel_payload)
+
+        if not panels_by_ws:
+            return
+
+        server_tick_ms = int(time.time() * 1000)
+        send_coros = [
+            self._send_ws_payload(
+                ws_conn,
+                _serialize_ws_message({
+                    "type": "panels_update",
+                    "panels": client_panels,
+                    "server_tick_ms": server_tick_ms,
+                }),
+            )
+            for ws_conn, client_panels in panels_by_ws.items()
+            if client_panels
+        ]
+        if send_coros:
+            failed = await asyncio.gather(*send_coros)
+            for dead in failed:
+                if dead is not None:
+                    self.disconnect(dead)
 
     async def _send_ws_payload(
         self,
