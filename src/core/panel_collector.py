@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import random
 import threading
+import time
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -20,6 +25,52 @@ DEFAULT_TRADE_TYPE = "BUY"
 
 MIN_RESULTS_THRESHOLD: int = int(os.getenv("MIN_RESULTS_THRESHOLD", "5"))
 HIGH_AMOUNT_THRESHOLD: int = int(os.getenv("ESCAPE_TRANS_AMOUNT_THRESHOLD", "500000"))
+
+BAPI_SEARCH_URL = "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search"
+BAPI_HEADERS: dict[str, str] = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Content-Type": "application/json",
+}
+GLOBAL_MAX_CONCURRENCY = 24
+PER_PROXY_MAX_CONCURRENCY = 5
+RATE_LIMIT_BACKOFF_SECONDS: tuple[float, float, float] = (10.0, 30.0, 90.0)
+TIMEOUT_BACKOFF_SECONDS: tuple[float, float, float] = (5.0, 15.0, 45.0)
+HEALTH_CHECK_TIMEOUT_SECONDS = 3.0
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Configuración de una salida HTTP hacia Binance P2P."""
+
+    label: str
+    proxy_url: str | None
+
+
+def parse_proxy_pool(raw_env: str | None = None) -> list[ProxyConfig]:
+    """Parsea P2P_BAPI_PROXY_URLS (ej. 'direct,socks5://warp2:1080,socks5://warp3:1080')."""
+    raw = (os.getenv("P2P_BAPI_PROXY_URLS", "") if raw_env is None else raw_env).strip()
+    if not raw:
+        return [ProxyConfig(label="direct", proxy_url=None)]
+
+    entries: list[ProxyConfig] = []
+    seen_labels: set[str] = set()
+    for idx, chunk in enumerate(raw.split(",")):
+        entry = chunk.strip()
+        if not entry:
+            continue
+        if entry.lower() == "direct":
+            label = "direct"
+            proxy_url: str | None = None
+        else:
+            parsed = urlparse(entry)
+            label = parsed.hostname or f"proxy-{idx + 1}"
+            proxy_url = entry
+        if label in seen_labels:
+            label = f"{label}-{idx + 1}"
+        seen_labels.add(label)
+        entries.append(ProxyConfig(label=label, proxy_url=proxy_url))
+
+    return entries or [ProxyConfig(label="direct", proxy_url=None)]
 
 
 # Nota de iteración 2: si escape_rate > 30%, promover `pay_types` (traducidos vía
@@ -225,14 +276,48 @@ def apply_panel_filters(
 
 
 class PanelCollector:
-    """Singleton asíncrono encargado de recolectar libros P2P deduplicados (Paso 1: ciclo de vida y loop binding)."""
+    """Singleton asíncrono encargado de recolectar libros P2P deduplicados (Paso 2: fetch_deduped y pacing)."""
 
     _instance: PanelCollector | None = None
     _instance_lock = threading.Lock()
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        proxies: list[ProxyConfig] | None = None,
+        transport_factory: Callable[[ProxyConfig], httpx.AsyncBaseTransport] | None = None,
+    ) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
+        self._proxies: list[ProxyConfig] = list(proxies) if proxies is not None else parse_proxy_pool()
+        self._transport_factory = transport_factory
         self._clients: dict[str, httpx.AsyncClient] = {}
+        self._sems: dict[str, asyncio.Semaphore] = {}
+        self._global_sem: asyncio.Semaphore | None = None
+        self._in_flight: dict[str, int] = {p.label: 0 for p in self._proxies}
+        self._cooldowns: dict[str, float] = {p.label: 0.0 for p in self._proxies}
+        self._cooldown_level: dict[str, int] = {p.label: 0 for p in self._proxies}
+        self._needs_health_check: dict[str, bool] = {p.label: False for p in self._proxies}
+        self._health_check_locks: dict[str, asyncio.Lock] = {}
+        self._sf_lock: asyncio.Lock | None = None
+        self._sf_inflight: dict[CanonicalKey, asyncio.Task[list[dict[str, Any]] | None]] = {}
+        self._metrics: dict[str, Any] = {
+            "requests_200": defaultdict(int),
+            "requests_429": defaultdict(int),
+            "requests_403": defaultdict(int),
+            "timeouts": defaultdict(int),
+            "cooldown_remaining_sec": {p.label: 0.0 for p in self._proxies},
+            "in_flight": {p.label: 0 for p in self._proxies},
+            "health_check_success": defaultdict(int),
+            "health_check_fail": defaultdict(int),
+            "unique_keys_per_tick": 0,
+            "total_panels_per_tick": 0,
+            "escape_fetches_per_tick": 0,
+            "escape_cache_hits": 0,
+            "escape_cache_misses": 0,
+            "tick_duration_ms": deque(maxlen=60),
+            "stale_cache_hits": 0,
+            "error_fallback_count": 0,
+        }
 
     @classmethod
     def get_instance(cls) -> PanelCollector:
@@ -256,16 +341,237 @@ class PanelCollector:
         if running_loop is not self._loop:
             raise RuntimeError("PanelCollector initialized on different event loop")
 
+    def _init_loop_resources(self) -> None:
+        """Inicializa clientes AsyncClient, semáforos y locks vinculados al loop activo."""
+        self._global_sem = asyncio.Semaphore(GLOBAL_MAX_CONCURRENCY)
+        self._sf_lock = asyncio.Lock()
+        for p in self._proxies:
+            if p.label not in self._sems:
+                self._sems[p.label] = asyncio.Semaphore(PER_PROXY_MAX_CONCURRENCY)
+            if p.label not in self._health_check_locks:
+                self._health_check_locks[p.label] = asyncio.Lock()
+            if p.label not in self._clients:
+                client_kwargs: dict[str, Any] = {
+                    "timeout": httpx.Timeout(connect=2.5, read=3.5, write=2.5, pool=2.5),
+                    "limits": httpx.Limits(max_connections=16, max_keepalive_connections=8),
+                }
+                if self._transport_factory is not None:
+                    client_kwargs["transport"] = self._transport_factory(p)
+                elif p.proxy_url:
+                    client_kwargs["proxy"] = p.proxy_url
+                self._clients[p.label] = httpx.AsyncClient(**client_kwargs)
+
     async def startup(self) -> None:
-        """Enlaza el colector al event loop actual de FastAPI."""
+        """Enlaza el colector al event loop actual de FastAPI e inicializa AsyncClients."""
         running_loop = asyncio.get_running_loop()
         if self._loop is not None and self._loop is not running_loop:
             raise RuntimeError("PanelCollector initialized on different event loop")
         self._loop = running_loop
+        self._init_loop_resources()
+
+    async def _ensure_ready(self) -> None:
+        running_loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = running_loop
+        elif self._loop is not running_loop:
+            raise RuntimeError("PanelCollector initialized on different event loop")
+        if not self._clients or self._sf_lock is None:
+            self._init_loop_resources()
 
     async def aclose(self) -> None:
         """Cierra todos los AsyncClient activos antes de reset_instance()."""
         for client in list(self._clients.values()):
             await client.aclose()
         self._clients.clear()
+        self._sems.clear()
+        self._health_check_locks.clear()
+        self._sf_inflight.clear()
+        self._global_sem = None
+        self._sf_lock = None
         self._loop = None
+
+    def _sync_dynamic_metrics(self) -> None:
+        now = time.monotonic()
+        self._metrics["cooldown_remaining_sec"] = {
+            p.label: max(0.0, round(self._cooldowns.get(p.label, 0.0) - now, 3))
+            for p in self._proxies
+        }
+        self._metrics["in_flight"] = {
+            p.label: int(self._in_flight.get(p.label, 0))
+            for p in self._proxies
+        }
+
+    def _apply_cooldown(self, proxy_label: str, *, is_timeout: bool) -> None:
+        schedule = TIMEOUT_BACKOFF_SECONDS if is_timeout else RATE_LIMIT_BACKOFF_SECONDS
+        next_level = min(3, self._cooldown_level.get(proxy_label, 0) + 1)
+        self._cooldown_level[proxy_label] = next_level
+        duration = schedule[next_level - 1]
+        self._cooldowns[proxy_label] = time.monotonic() + duration
+        if proxy_label != "direct":
+            self._needs_health_check[proxy_label] = True
+        self._sync_dynamic_metrics()
+
+    async def _run_health_check(self, proxy_label: str) -> bool:
+        """Ejecuta 1 request trivial de re-entry antes de reintegrar warp2/warp3 tras cooldown."""
+        client = self._clients[proxy_label]
+        payload = {
+            "asset": DEFAULT_ASSET,
+            "fiat": DEFAULT_FIAT,
+            "tradeType": DEFAULT_TRADE_TYPE,
+            "page": 1,
+            "rows": 1,
+            "transAmount": 0,
+            "payTypes": [],
+            "countries": [],
+            "publisherType": None,
+        }
+        try:
+            resp = await client.post(
+                BAPI_SEARCH_URL,
+                json=payload,
+                headers=BAPI_HEADERS,
+                timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+            )
+            if resp.status_code == 200:
+                self._needs_health_check[proxy_label] = False
+                self._cooldown_level[proxy_label] = 0
+                self._cooldowns[proxy_label] = 0.0
+                self._metrics["health_check_success"][proxy_label] += 1
+                self._sync_dynamic_metrics()
+                return True
+        except (httpx.TimeoutException, httpx.RequestError):
+            pass
+
+        level = max(1, min(3, self._cooldown_level.get(proxy_label, 1)))
+        duration = RATE_LIMIT_BACKOFF_SECONDS[level - 1]
+        self._cooldowns[proxy_label] = time.monotonic() + duration
+        self._metrics["health_check_fail"][proxy_label] += 1
+        self._sync_dynamic_metrics()
+        return False
+
+    async def _select_healthy_proxy(self) -> str | None:
+        now = time.monotonic()
+        candidates = [
+            p.label
+            for p in self._proxies
+            if self._cooldowns.get(p.label, 0.0) <= now
+        ]
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda lbl: self._in_flight.get(lbl, 0))
+        for lbl in candidates:
+            if lbl != "direct" and self._needs_health_check.get(lbl, False):
+                hc_lock = self._health_check_locks[lbl]
+                async with hc_lock:
+                    if self._cooldowns.get(lbl, 0.0) > time.monotonic():
+                        continue
+                    if self._needs_health_check.get(lbl, False):
+                        healthy = await self._run_health_check(lbl)
+                        if not healthy:
+                            continue
+            return lbl
+        return None
+
+    async def _fetch_one(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
+        assert self._global_sem is not None
+        proxy_label = await self._select_healthy_proxy()
+        if proxy_label is None:
+            self._sync_dynamic_metrics()
+            return None
+
+        client = self._clients[proxy_label]
+        sem = self._sems[proxy_label]
+        payload = {
+            "asset": key.asset,
+            "fiat": key.fiat,
+            "tradeType": key.trade_type,
+            "page": key.page,
+            "rows": key.rows,
+            "transAmount": 0,
+            "payTypes": [],
+            "countries": [],
+            "publisherType": None,
+        }
+
+        resp: httpx.Response | None = None
+        async with self._global_sem, sem:
+            self._in_flight[proxy_label] = self._in_flight.get(proxy_label, 0) + 1
+            self._sync_dynamic_metrics()
+            try:
+                if self._in_flight[proxy_label] > 1:
+                    await asyncio.sleep(random.uniform(0.030, 0.080))
+                resp = await client.post(BAPI_SEARCH_URL, json=payload, headers=BAPI_HEADERS)
+            except (httpx.TimeoutException, httpx.RequestError):
+                self._metrics["timeouts"][proxy_label] += 1
+                self._apply_cooldown(proxy_label, is_timeout=True)
+                return None
+            finally:
+                self._in_flight[proxy_label] = max(0, self._in_flight.get(proxy_label, 1) - 1)
+                self._sync_dynamic_metrics()
+
+        if resp.status_code == 200:
+            self._metrics["requests_200"][proxy_label] += 1
+            self._cooldown_level[proxy_label] = 0
+            self._cooldowns[proxy_label] = 0.0
+            self._sync_dynamic_metrics()
+            try:
+                body = resp.json()
+            except ValueError:
+                return None
+            if isinstance(body, dict) and isinstance(body.get("data"), list):
+                return body["data"]
+            return None
+
+        if resp.status_code == 429:
+            self._metrics["requests_429"][proxy_label] += 1
+            self._apply_cooldown(proxy_label, is_timeout=False)
+            return None
+
+        if resp.status_code == 403:
+            self._metrics["requests_403"][proxy_label] += 1
+            self._apply_cooldown(proxy_label, is_timeout=False)
+            return None
+
+        return None
+
+    async def fetch_deduped(
+        self,
+        keys: Iterable[CanonicalKey],
+    ) -> dict[CanonicalKey, list[dict[str, Any]] | None]:
+        """Obtiene páginas crudas deduplicadas por CanonicalKey con singleflight y pacing por salida."""
+        await self._ensure_ready()
+        assert self._sf_lock is not None
+
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+
+        tasks_by_key: dict[CanonicalKey, asyncio.Task[list[dict[str, Any]] | None]] = {}
+        owned_keys: list[CanonicalKey] = []
+
+        async with self._sf_lock:
+            for key in unique_keys:
+                existing = self._sf_inflight.get(key)
+                if existing is not None and not existing.done():
+                    tasks_by_key[key] = existing
+                else:
+                    task = asyncio.create_task(self._fetch_one(key))
+                    self._sf_inflight[key] = task
+                    tasks_by_key[key] = task
+                    owned_keys.append(key)
+
+        try:
+            task_list = [tasks_by_key[k] for k in unique_keys]
+            raw_results = await asyncio.gather(*task_list, return_exceptions=True)
+        finally:
+            async with self._sf_lock:
+                for key in owned_keys:
+                    t = self._sf_inflight.get(key)
+                    if t is tasks_by_key.get(key) and (t is not None and t.done()):
+                        self._sf_inflight.pop(key, None)
+
+        output: dict[CanonicalKey, list[dict[str, Any]] | None] = {}
+        for key, res in zip(unique_keys, raw_results, strict=True):
+            output[key] = None if isinstance(res, BaseException) else res
+        return output
