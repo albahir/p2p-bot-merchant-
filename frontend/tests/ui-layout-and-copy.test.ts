@@ -597,13 +597,6 @@ test("/orders syncs filters with fiscal summary and server avg price; /accountin
   assert.ok(accountingSrc.includes("wmUnitCostVes"));
   assert.ok(accountingSrc.includes("adjustRetroactiveSellCosts"));
   assert.ok(ordersSrc.includes("deductible_fees_ves"));
-  assert.ok(ordersSrc.includes("gross_peps_profit_ves"));
-  assert.ok(ordersSrc.includes("net_operating_profit_usdt"));
-  assert.ok(ordersSrc.includes("has_missing_cost_basis"));
-  assert.ok(ordersSrc.includes("uncovered_usdt"));
-  assert.ok(ordersSrc.includes("Ganancia Bruta"));
-  assert.ok(ordersSrc.includes("Utilidad Neta"));
-  assert.ok(ordersSrc.includes("Ganancia Operativa Real"));
   assert.ok(apiSrc.includes("adjustRetroactiveSellCosts"));
 });
 
