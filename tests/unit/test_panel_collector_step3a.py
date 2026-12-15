@@ -214,3 +214,164 @@ def test_payload_contract_parity_v1_vs_v2() -> None:
         "source",
     ):
         assert panel1[field_name] == panel2[field_name], f"Mismatch en {field_name}"
+
+
+def test_payload_contract_parity_v1_vs_v2_empty_and_stale() -> None:
+    """Paridad de claves set(v1.keys()) == set(v2.keys()) para panel vacío y caso stale_cache."""
+    empty_bapi = {"code": "000000", "data": [], "total": 0}
+    parsed_empty = BinanceSearchResponse.model_validate(empty_bapi)
+
+    fixture_path = Path("tests/fixtures/bapi_sample_ves.json")
+    fixture_raw = json.loads(fixture_path.read_text(encoding="utf-8"))
+
+    panel_spec = {
+        "panel_id": "parity-empty",
+        "asset": "USDT",
+        "fiat": "VES",
+        "trade_type": "BUY",
+        "bank": "Todos",
+        "amount_ves": 0,
+        "merchant_only": False,
+        "hide_promoted": False,
+        "max_time_min": None,
+        "sort_by": "PRICE",
+        "rows": 10,
+    }
+
+    class _MockV1EmptyClient:
+        def search_p2p_ads(self, **_kwargs: Any) -> BinanceSearchResponse:
+            return parsed_empty
+
+    mode = "empty"
+
+    async def _v2_handler(_req: httpx.Request) -> httpx.Response:
+        if mode == "empty":
+            return httpx.Response(200, json=empty_bapi)
+        if mode == "populate_stale":
+            return httpx.Response(200, json=fixture_raw)
+        return httpx.Response(429, json={"code": "429"})
+
+    async def _run() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        nonlocal mode
+        sm = SpreadMonitor()
+        v1_results = sm.fetch_multi_panels([panel_spec], client=_MockV1EmptyClient())
+        mgr_v1 = ConnectionManager()
+        ws_v1 = _FakeWS()
+        await mgr_v1.connect(ws_v1)  # type: ignore[arg-type]
+        mgr_v1.set_panel_subscription(ws_v1, [panel_spec])  # type: ignore[arg-type]
+
+        class _PrebuiltMonitor:
+            def fetch_multi_panels(self, _specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return v1_results
+
+        await mgr_v1._broadcast_tick_v1(monitor=_PrebuiltMonitor())
+        payload_v1 = json.loads(ws_v1.sent_texts[0])
+
+        collector = PanelCollector(
+            proxies=[ProxyConfig("direct", None)],
+            transport_factory=lambda _p: httpx.MockTransport(_v2_handler),
+        )
+        await collector.startup()
+        try:
+            mgr_v2 = ConnectionManager()
+            ws_v2 = _FakeWS()
+            await mgr_v2.connect(ws_v2)  # type: ignore[arg-type]
+            mgr_v2.set_panel_subscription(ws_v2, [panel_spec])  # type: ignore[arg-type]
+            await mgr_v2._broadcast_tick_v2(collector=collector)
+            payload_v2_empty = json.loads(ws_v2.sent_texts[-1])
+
+            # Poblar stale_cache con >=5 anuncios (sin escape) y luego forzar 429 -> stale_cache
+            mode = "populate_stale"
+            await mgr_v2._broadcast_tick_v2(collector=collector)
+            mode = "fail"
+            await mgr_v2._broadcast_tick_v2(collector=collector)
+            payload_v2_stale = json.loads(ws_v2.sent_texts[-1])
+        finally:
+            await collector.aclose()
+
+        return payload_v1, payload_v2_empty, payload_v2_stale
+
+    p1, p2_empty, p2_stale = asyncio.run(_run())
+    panel1 = p1["panels"][0]
+    panel2_empty = p2_empty["panels"][0]
+    panel2_stale = p2_stale["panels"][0]
+
+    assert set(panel1.keys()) == set(panel2_empty.keys())
+    assert set(panel1.keys()) == set(panel2_stale.keys())
+    assert panel1["ads"] == [] and panel2_empty["ads"] == []
+    assert panel2_stale["source"] == "stale_cache"
+
+
+def test_payload_contract_parity_v1_vs_v2_mixed_promoted() -> None:
+    """Paridad v1 vs v2 cuando hay anuncios is_promoted=True mezclados (hide_promoted=False)."""
+    fixture_path = Path("tests/fixtures/bapi_sample_ves.json")
+    fixture_raw = json.loads(fixture_path.read_text(encoding="utf-8"))
+    # Forzar 2 anuncios promocionados mezclados en el fixture (en item["adv"])
+    if len(fixture_raw.get("data", [])) >= 2:
+        fixture_raw["data"][0]["adv"]["privilegeDesc"] = "Promoted"
+        fixture_raw["data"][0]["adv"]["privilegeType"] = 8
+        fixture_raw["data"][1]["adv"]["privilegeDesc"] = None
+        fixture_raw["data"][1]["adv"]["privilegeType"] = None
+
+    parsed = BinanceSearchResponse.model_validate(fixture_raw)
+
+    panel_spec = {
+        "panel_id": "parity-promo",
+        "asset": "USDT",
+        "fiat": "VES",
+        "trade_type": "SELL",
+        "bank": "Todos",
+        "amount_ves": 0,
+        "merchant_only": False,
+        "hide_promoted": False,
+        "max_time_min": None,
+        "sort_by": "PRICE",
+        "rows": 10,
+    }
+
+    class _MockV1Client:
+        def search_p2p_ads(self, **_kwargs: Any) -> BinanceSearchResponse:
+            return parsed
+
+    async def _v2_handler(_req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=fixture_raw)
+
+    async def _run() -> tuple[dict[str, Any], dict[str, Any]]:
+        sm = SpreadMonitor()
+        v1_results = sm.fetch_multi_panels([panel_spec], client=_MockV1Client())
+        mgr_v1 = ConnectionManager()
+        ws_v1 = _FakeWS()
+        await mgr_v1.connect(ws_v1)  # type: ignore[arg-type]
+        mgr_v1.set_panel_subscription(ws_v1, [panel_spec])  # type: ignore[arg-type]
+
+        class _PrebuiltMonitor:
+            def fetch_multi_panels(self, _specs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                return v1_results
+
+        await mgr_v1._broadcast_tick_v1(monitor=_PrebuiltMonitor())
+        payload_v1 = json.loads(ws_v1.sent_texts[0])
+
+        collector = PanelCollector(
+            proxies=[ProxyConfig("direct", None)],
+            transport_factory=lambda _p: httpx.MockTransport(_v2_handler),
+        )
+        await collector.startup()
+        try:
+            mgr_v2 = ConnectionManager()
+            ws_v2 = _FakeWS()
+            await mgr_v2.connect(ws_v2)  # type: ignore[arg-type]
+            mgr_v2.set_panel_subscription(ws_v2, [panel_spec])  # type: ignore[arg-type]
+            await mgr_v2._broadcast_tick_v2(collector=collector)
+            payload_v2 = json.loads(ws_v2.sent_texts[0])
+        finally:
+            await collector.aclose()
+
+        return payload_v1, payload_v2
+
+    p1, p2 = asyncio.run(_run())
+    panel1 = p1["panels"][0]
+    panel2 = p2["panels"][0]
+    assert set(panel1.keys()) == set(panel2.keys())
+    assert any(ad.get("is_promoted") for ad in panel2["ads"])
+    for field_name in ("ads", "depth_ranks", "best_price", "vwap_price", "source"):
+        assert panel1[field_name] == panel2[field_name], f"Mismatch en {field_name}"

@@ -162,7 +162,7 @@ class ConnectionManager:
         collector.record_tick_duration(elapsed_seconds * 1000.0)
         self._tick_counter += 1
         if self._tick_counter % 10 == 0:
-            snap = collector.get_metrics_snapshot(active_ws_clients=len(self.active_connections))
+            snap = collector.get_metrics_snapshot()
             logger.info(
                 json.dumps({
                     "event": "panel_tick_stats",
@@ -186,12 +186,12 @@ class ConnectionManager:
         panel: PanelSub,
         key: CanonicalKey,
         filtered: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """Ejecuta fetch específico (con escape_cache 10s) cuando la página canónica no alcanza cobertura."""
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Ejecuta fetch específico (con escape_cache 10s). Retorna (ads_filtrados, escape_failed)."""
         ads = await collector.fetch_escape(panel.filters, key)
         if ads is None:
-            return filtered
-        return apply_panel_filters(ads, panel.filters, trade_type=key.trade_type)
+            return filtered, True
+        return apply_panel_filters(ads, panel.filters, trade_type=key.trade_type), False
 
     async def _broadcast_tick_v2(self, collector: PanelCollector | None = None) -> None:
         """Ruta v2 deduplicada por CanonicalKey con stale_cache (60s), escape hatch y fanout filtrado."""
@@ -244,10 +244,19 @@ class ConnectionManager:
                 bank_label = p.filters.bank or "Todos"
                 pay_types = monitor.resolve_binance_pay_types(bank_label)
                 filtered = apply_panel_filters(res.ads, p.filters, trade_type=key.trade_type)
+                escape_failed = False
+                escape_succeeded = False
                 if len(filtered) < MIN_RESULTS_THRESHOLD or p.filters.amount_ves >= HIGH_AMOUNT_THRESHOLD:
-                    filtered = await self._try_escape(active_collector, p, key, filtered)
+                    filtered, escape_failed = await self._try_escape(active_collector, p, key, filtered)
+                    escape_succeeded = not escape_failed
 
-                source_label = "stale_cache" if res.stale else "binance_bapi"
+                if escape_failed and len(filtered) == 0:
+                    source_label = "error_fallback"
+                elif escape_succeeded:
+                    source_label = "binance_bapi"
+                else:
+                    source_label = "stale_cache" if res.stale else "binance_bapi"
+
                 panel_payload = monitor._build_panel_response(
                     panel_id=p.panel_id,
                     asset=key.asset,

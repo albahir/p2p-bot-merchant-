@@ -178,3 +178,97 @@ def test_stale_cache_serves_previous_ads_within_60s_and_falls_back_after_expiry(
             await collector.aclose()
 
     asyncio.run(_run())
+
+
+def test_escape_failed_empty_returns_error_fallback_and_partial_keeps_source() -> None:
+    """Ajuste B: len==0 y escape falla -> error_fallback; 0<len<5 y escape falla -> mantiene source real."""
+
+    async def _run() -> None:
+        async def handler(req: httpx.Request) -> httpx.Response:
+            body = json.loads(req.content.decode("utf-8"))
+            if body.get("transAmount", 0) == 0:
+                # Página general solo tiene Pago Móvil (2 anuncios) y 0 de Banesco
+                return httpx.Response(
+                    200,
+                    json={
+                        "code": "000000",
+                        "data": [
+                            {
+                                "advNo": "pm1",
+                                "price": 100.0,
+                                "min_ves": 1000.0,
+                                "max_ves": 200000.0,
+                                "banks": ["Pago Móvil"],
+                                "is_merchant": True,
+                                "is_promoted": False,
+                                "effective_time_min": 15,
+                                "surplus_usdt": 100.0,
+                                "month_orders": 50,
+                                "finish_rate_pct": 99.0,
+                                "nick_name": "PM1",
+                            },
+                            {
+                                "advNo": "pm2",
+                                "price": 101.0,
+                                "min_ves": 1000.0,
+                                "max_ves": 200000.0,
+                                "banks": ["Pago Móvil"],
+                                "is_merchant": True,
+                                "is_promoted": False,
+                                "effective_time_min": 15,
+                                "surplus_usdt": 100.0,
+                                "month_orders": 50,
+                                "finish_rate_pct": 99.0,
+                                "nick_name": "PM2",
+                            },
+                        ],
+                        "total": 2,
+                    },
+                )
+            return httpx.Response(429, json={"code": "429"})
+
+        collector = PanelCollector(
+            proxies=[ProxyConfig("direct", None)],
+            transport_factory=lambda _p: httpx.MockTransport(handler),
+        )
+        await collector.startup()
+        try:
+            mgr = ConnectionManager()
+            ws = _FakeWS()
+            await mgr.connect(ws)  # type: ignore[arg-type]
+            mgr.set_panel_subscription(
+                ws,  # type: ignore[arg-type]
+                [
+                    {
+                        "panel_id": "p-banesco-empty",
+                        "asset": "USDT",
+                        "fiat": "VES",
+                        "trade_type": "SELL",
+                        "bank": "Banesco",
+                        "amount_ves": 100000,
+                    },
+                    {
+                        "panel_id": "p-pm-partial",
+                        "asset": "USDT",
+                        "fiat": "VES",
+                        "trade_type": "SELL",
+                        "bank": "Pago Móvil",
+                        "amount_ves": 50000,
+                    },
+                ],
+            )
+            await mgr._broadcast_tick_v2(collector=collector)
+            msg = json.loads(ws.sent_texts[-1])
+            by_id = {p["panel_id"]: p for p in msg["panels"]}
+
+            # Caso 1: len == 0 y escape falla por 429/cooldown -> error_fallback
+            assert by_id["p-banesco-empty"]["ads"] == []
+            assert by_id["p-banesco-empty"]["source"] == "error_fallback"
+
+            # Caso 2: 0 < len < 5 y escape falla -> conserva source="binance_bapi" y ads reales
+            assert len(by_id["p-pm-partial"]["ads"]) == 2
+            assert by_id["p-pm-partial"]["source"] == "binance_bapi"
+        finally:
+            await collector.aclose()
+
+    asyncio.run(_run())
