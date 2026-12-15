@@ -161,9 +161,9 @@ def _is_explicit_manual_row(row: AccountingPeriodBalance) -> bool:
         return True
     if getattr(row, "carried_from_period", None):
         return False
-    init_u = float(row.initial_usdt or 0.0)
-    bank_sum = sum(float(v or 0.0) for v in row.initial_banks.values())
-    return init_u > 1e-8 or bank_sum > 0.01
+    # Compatibilidad legacy: una apertura con USDT declarado se considera manual; una fila
+    # con solo saldos bancarios y 0 USDT no debe bloquear la continuidad de lotes PEPS.
+    return float(row.initial_usdt or 0.0) > 1e-8
 
 
 def _adjust_open_lots_to_target(
@@ -406,26 +406,76 @@ def resolve_period_opening(
     if row is not None and _is_explicit_manual_row(row):
         init_u = round(float(row.initial_usdt or 0.0), 4)
         init_cost = round(float(row.initial_usdt_cost_ves or 0.0), 2)
-        if init_cost <= 0.0 and init_u > 0.0 and bcv_day1 > 0.0:
-            init_cost = round(init_u * bcv_day1, 2)
-        init_lots = (
-            [TaxLot(crypto_amount=init_u, total_cost_fiat=init_cost, unit_cost_fiat=(init_cost / init_u))]
-            if init_u > 1e-8
-            else []
-        )
+        carried_from: str | None = None
+        inherited_banks: dict[str, float] = {}
+        source_name = "saved"
+        init_lots: list[TaxLot] = []
+        if init_u > 1e-8:
+            if init_cost <= 0.0 and bcv_day1 > 0.0:
+                init_cost = round(init_u * bcv_day1, 2)
+            init_lots = [
+                TaxLot(crypto_amount=init_u, total_cost_fiat=init_cost, unit_cost_fiat=(init_cost / init_u))
+            ]
+        elif _depth < _max_depth:
+            # Una fila manual con 0 USDT pero con historial previo no debe hacer desaparecer el
+            # inventario PEPS heredado (causa de salidas sin asiento 3.1.02/1.1.05).
+            earliest_ym = _earliest_ym if _earliest_ym is not None else _earliest_user_ym(db, uid)
+            prev_y, prev_m = prev_year_month(year, month)
+            if earliest_ym is not None and (prev_y, prev_m) >= earliest_ym:
+                prev_opening = resolve_period_opening(
+                    db,
+                    user,
+                    prev_y,
+                    prev_m,
+                    cost_method=cost_method,
+                    _depth=_depth + 1,
+                    _max_depth=_max_depth,
+                    _earliest_ym=earliest_ym,
+                )
+                c_usdt, c_banks, c_lots, c_cost, has_prev_activity = compute_period_closing_state(
+                    db,
+                    user,
+                    prev_y,
+                    prev_m,
+                    opening=prev_opening,
+                    cost_method=cost_method,
+                )
+                if has_prev_activity and c_usdt > 1e-8:
+                    init_u = round(c_usdt, 4)
+                    if c_cost <= 0.0 and bcv_day1 > 0.0:
+                        c_cost = round(c_usdt * bcv_day1, 2)
+                        c_lots = [
+                            TaxLot(crypto_amount=c_usdt, total_cost_fiat=c_cost, unit_cost_fiat=(c_cost / c_usdt))
+                        ]
+                    init_cost = round(c_cost, 2)
+                    init_lots = c_lots
+                    inherited_banks = c_banks
+                    carried_from = f"{prev_y:04d}-{prev_m:02d}"
+                    source_name = "carried_over" if not bool(row.is_manual_opening) else "saved"
+        if inherited_banks:
+            manual_bank_overrides = {
+                k: v for k, v in row.initial_banks.items() if float(v or 0.0) > 0.01
+            }
+            effective_banks = {
+                **base_banks,
+                **_canonicalize_bank_map(inherited_banks),
+                **manual_bank_overrides,
+            }
+        else:
+            effective_banks = {**base_banks, **row.initial_banks}
         start_utc, _ = period_vet_bounds_utc(year, month, cutoff_date)
         return ResolvedPeriodOpening(
             period=period,
             year=year,
             month=month,
-            source="saved",
-            carried_from=None,
+            source=source_name,
+            carried_from=carried_from,
             is_closed=bool(row.is_closed),
             is_manual_opening=True,
             cutoff_start_date=cutoff_date,
             initial_usdt=init_u,
             initial_usdt_cost_ves=init_cost,
-            initial_banks={**base_banks, **row.initial_banks},
+            initial_banks=effective_banks,
             initial_lots=init_lots,
             actual_final_usdt=round(float(row.actual_final_usdt), 4) if row.actual_final_usdt is not None else None,
             actual_final_banks=row.actual_final_banks,
@@ -459,6 +509,11 @@ def resolve_period_opening(
             if c_cost_ves <= 0.0 and c_usdt > 0.0 and bcv_day1 > 0.0:
                 c_cost_ves = round(c_usdt * bcv_day1, 2)
                 c_lots = [TaxLot(crypto_amount=c_usdt, total_cost_fiat=c_cost_ves, unit_cost_fiat=(c_cost_ves / c_usdt))]
+            row_bank_overrides = (
+                {k: v for k, v in row.initial_banks.items() if float(v or 0.0) > 0.01}
+                if row is not None
+                else {}
+            )
             return ResolvedPeriodOpening(
                 period=period,
                 year=year,
@@ -470,7 +525,7 @@ def resolve_period_opening(
                 cutoff_start_date=cutoff_date,
                 initial_usdt=round(c_usdt, 4),
                 initial_usdt_cost_ves=round(c_cost_ves, 2),
-                initial_banks={**base_banks, **_canonicalize_bank_map(c_banks)},
+                initial_banks={**base_banks, **_canonicalize_bank_map(c_banks), **row_bank_overrides},
                 initial_lots=c_lots,
                 actual_final_usdt=(
                     round(float(row.actual_final_usdt), 4)
@@ -487,6 +542,21 @@ def resolve_period_opening(
     merged_banks = {**base_banks, **profile_banks}
     start_utc, _ = period_vet_bounds_utc(year, month, cutoff_date)
     if row is not None:
+        row_init_u = round(float(row.initial_usdt or 0.0), 4)
+        row_init_cost = round(float(row.initial_usdt_cost_ves or 0.0), 2)
+        if row_init_cost <= 0.0 and row_init_u > 0.0 and bcv_day1 > 0.0:
+            row_init_cost = round(row_init_u * bcv_day1, 2)
+        row_init_lots = (
+            [
+                TaxLot(
+                    crypto_amount=row_init_u,
+                    total_cost_fiat=row_init_cost,
+                    unit_cost_fiat=(row_init_cost / row_init_u),
+                )
+            ]
+            if row_init_u > 1e-8
+            else []
+        )
         return ResolvedPeriodOpening(
             period=period,
             year=year,
@@ -494,12 +564,12 @@ def resolve_period_opening(
             source="saved",
             carried_from=cast(str | None, getattr(row, "carried_from_period", None)),
             is_closed=bool(row.is_closed),
-            is_manual_opening=False,
+            is_manual_opening=bool(getattr(row, "is_manual_opening", False)),
             cutoff_start_date=cutoff_date,
-            initial_usdt=round(float(row.initial_usdt or 0.0), 4),
-            initial_usdt_cost_ves=round(float(row.initial_usdt_cost_ves or 0.0), 2),
+            initial_usdt=row_init_u,
+            initial_usdt_cost_ves=row_init_cost,
             initial_banks={**merged_banks, **row.initial_banks},
-            initial_lots=[],
+            initial_lots=row_init_lots,
             actual_final_usdt=round(float(row.actual_final_usdt), 4) if row.actual_final_usdt is not None else None,
             actual_final_banks=row.actual_final_banks,
             bcv_day1_rate=round(bcv_day1, 4),

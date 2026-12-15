@@ -1096,7 +1096,18 @@ export default function AccountingPage() {
 
   const netFlowVes =
     (liveBalance?.total_inflows_ves ?? 0) - (liveBalance?.total_outflows_ves ?? 0);
-  const displayedTheoreticalVes = initialVes + netFlowVes;
+  const extraReadOnlyInitialVes = (liveBalance?.bank_breakdown ?? []).reduce(
+    (sum, b) => (userBanks.includes(b.bank_name) ? sum : sum + (Number(b.initial_ves) || 0)),
+    0
+  );
+  const effectiveInitialVes =
+    liveBalance?.total_initial_ves !== undefined && liveBalance?.total_initial_ves !== null
+      ? Number(liveBalance.total_initial_ves)
+      : initialVes + extraReadOnlyInitialVes;
+  const displayedTheoreticalVes =
+    liveBalance?.total_theoretical_ves !== undefined && liveBalance?.total_theoretical_ves !== null
+      ? Number(liveBalance.total_theoretical_ves)
+      : effectiveInitialVes + netFlowVes;
 
   const otherInflowUsdt = liveBalance?.other_inflow_usdt ?? 0;
   const otherOutflowUsdt = liveBalance?.other_outflow_usdt ?? 0;
@@ -1506,7 +1517,7 @@ export default function AccountingPage() {
               {
                 n: "1",
                 label: "Apertura (Bs + USDT)",
-                done: periodConfig?.source === "saved" || initialVes > 0 || initialUsdt > 0,
+                done: periodConfig?.source === "saved" || periodConfig?.source === "carried_over" || Math.abs(effectiveInitialVes) > 0.01 || initialUsdt > 0,
               },
               {
                 n: "2",
@@ -1568,7 +1579,7 @@ export default function AccountingPage() {
                 </div>
                 <div className="text-[10px] font-mono text-slate-400 tabular-nums truncate">
                   Inicial sumado: Bs.{" "}
-                  {initialVes.toLocaleString("es-VE", {
+                  {effectiveInitialVes.toLocaleString("es-VE", {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
                   })}

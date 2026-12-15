@@ -10,11 +10,13 @@ import hashlib
 import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 from sqlalchemy.orm import Session
 
 from src.data.models import (
+    AccountingPeriodBalance,
     BankVoucher,
     JournalEntry,
     Order,
@@ -430,6 +432,10 @@ class AccountingEngine:
         if m_type == "DEPOSIT" and amt > 0.0:
             eff_rate = float(unit_cost_ves or 0.0)
             if eff_rate <= 0.0:
+                mv_cost_col = float(getattr(movement, "unit_cost_ves", 0.0) or 0.0)
+                if mv_cost_col > 0.0:
+                    eff_rate = mv_cost_col
+            if eff_rate <= 0.0:
                 eff_rate = float(extract_wallet_unit_cost_ves(cast(str | None, movement.note)) or 0.0)
             if eff_rate <= 0.0 and bcv_rate_by_date:
                 eff_rate = float(bcv_rate_by_date.get(dt_vet.date(), 0.0) or 0.0)
@@ -501,6 +507,8 @@ class AccountingEngine:
                 },
             ]
         elif m_type == "WITHDRAWAL" and (amt + fee) > 0.0:
+            total_qty = round(amt + fee, 6)
+            merged_bcv_map = dict(bcv_rate_by_date or {})
             if fifo_cost_ves is not None and float(fifo_cost_ves) >= 0.0:
                 cost_ves = round(float(fifo_cost_ves), 2)
             else:
@@ -511,7 +519,7 @@ class AccountingEngine:
                     up_to_utc=mov_naive_utc,
                     fallback_bcv=fallback_bcv_rate,
                 )
-                merged_bcv_map = {**bcv_map, **(bcv_rate_by_date or {})}
+                merged_bcv_map = {**bcv_map, **merged_bcv_map}
                 wm_without = [
                     m
                     for m in wm_list
@@ -532,10 +540,42 @@ class AccountingEngine:
                     wallet_movements=[*wm_without, movement],
                     bcv_rate_by_date=merged_bcv_map or None,
                 )
-                cost_ves = round(max(0.0, fifo_after.withdrawal_cost_total_ves - fifo_before.withdrawal_cost_total_ves), 2)
+                by_item = fifo_after.withdrawal_cost_by_item_id.get(id(movement))
+                if by_item is not None:
+                    cost_ves = round(max(0.0, float(by_item)), 2)
+                else:
+                    cost_ves = round(
+                        max(0.0, fifo_after.withdrawal_cost_total_ves - fifo_before.withdrawal_cost_total_ves),
+                        2,
+                    )
             if cost_ves <= 0.0:
-                return []
-            total_qty = round(amt + fee, 4)
+                # Fallback documentado: si no hay lote PEPS con costo, valorar a costo propio/BCV oficial.
+                fallback_rate = float(getattr(movement, "unit_cost_ves", 0.0) or 0.0)
+                if fallback_rate <= 0.0:
+                    fallback_rate = float(
+                        extract_wallet_unit_cost_ves(cast(str | None, movement.note)) or 0.0
+                    )
+                if fallback_rate <= 0.0:
+                    fallback_rate = float(merged_bcv_map.get(dt_vet.date(), 0.0) or 0.0)
+                if fallback_rate <= 0.0:
+                    try:
+                        day_r = BCVHistoryService(self.db, auto_commit=auto_commit).get_rate_for_date(dt_vet.date())
+                        if day_r and float(day_r) > 0.0:
+                            fallback_rate = float(day_r)
+                    except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                        pass
+                if fallback_rate <= 0.0:
+                    fallback_rate = float(fallback_bcv_rate or 0.0)
+                if total_qty > 0.0 and fallback_rate > 0.0:
+                    cost_ves = round(total_qty * fallback_rate, 2)
+            if cost_ves <= 0.0:
+                logger.error(
+                    "Salida USDT %s sin costo PEPS ni tasa BCV válida; no se asienta en Libro Diario (Fail-closed).",
+                    safe_ref,
+                )
+                raise ValueError(
+                    f"No se pudo valorar la salida USDT {safe_ref} al costo PEPS/BCV; asiento 3.1.02/1.1.05 no generado."
+                )
             contra_code, contra_name, contra_desc = self._resolve_wallet_journal_contra(movement)
             lines = [
                 {
@@ -565,6 +605,68 @@ class AccountingEngine:
             eff_uid=eff_uid,
             auto_commit=auto_commit,
         )
+
+    def backfill_missing_wallet_entries(
+        self,
+        year: int | None = None,
+        month: int | None = None,
+        *,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Genera asientos faltantes de WalletMovement CLASSIFIED sin registro en 1.1.05 (idempotente)."""
+        from src.reporting.period_continuity import period_vet_bounds_utc
+
+        eff_uid = self.user_id
+        q = self.db.query(WalletMovement).filter(WalletMovement.asset == "USDT")
+        if eff_uid is not None:
+            q = q.filter(WalletMovement.user_id == eff_uid)
+        if year is not None and month is not None:
+            row_q = self.db.query(AccountingPeriodBalance).filter(
+                AccountingPeriodBalance.period == f"{year:04d}-{month:02d}"
+            )
+            if eff_uid is not None:
+                row_q = row_q.filter(AccountingPeriodBalance.user_id == eff_uid)
+            period_row = row_q.first()
+            cutoff = cast(date | None, period_row.cutoff_start_date) if period_row is not None else None
+            start_utc, end_utc = period_vet_bounds_utc(year, month, cutoff)
+            q = q.filter(
+                cast(Any, WalletMovement.timestamp) >= start_utc,
+                cast(Any, WalletMovement.timestamp) <= end_utc,
+            )
+        rows = list(q.order_by(WalletMovement.timestamp.asc(), WalletMovement.id.asc()).all())
+        classified = [
+            m
+            for m in rows
+            if str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+            and str(getattr(m, "classification_status", "") or "").strip().upper() == "CLASSIFIED"
+        ]
+        all_refs: list[str] = []
+        for m in classified:
+            all_refs.extend(self._wallet_movement_ref_candidates(m))
+        existing_refs: set[str] = set()
+        if all_refs:
+            je_q = self.db.query(JournalEntry.reference).filter(
+                JournalEntry.reference.in_(all_refs),
+                JournalEntry.account_code == self.ACCOUNT_USDT_ASSET,
+            )
+            for (ref_val,) in _apply_user_scope(self.db, je_q, JournalEntry, eff_uid).all():
+                existing_refs.add(str(ref_val))
+        created_all: list[JournalEntry] = []
+        for m in classified:
+            candidates = self._wallet_movement_ref_candidates(m)
+            if any(c in existing_refs for c in candidates):
+                continue
+            try:
+                created = self.record_wallet_movement(m, auto_commit=False)
+            except ValueError as exc:
+                logger.error("Backfill omitido para movimiento %s: %s", self._wallet_movement_ref(m), exc)
+                continue
+            if created:
+                created_all.extend(created)
+                existing_refs.update(candidates)
+        if created_all and auto_commit:
+            self.db.commit()
+        return created_all
 
     def reverse_wallet_movement_entries(
         self,
@@ -1038,6 +1140,13 @@ class AccountingEngine:
         eff_cogs_ves = 0.0
         eff_sell_fee_ves = 0.0
         eff_fee_matched_ves = 0.0
+        # La compra P2P ingresa al inventario 1.1.05 por el fiat exacto de la orden Binance,
+        # sin recalcular unit_price * crypto_amount (evita micro-diferencias contra el lote FIFO).
+        buy_inventory_cost = float(
+            Decimal(str(getattr(order, "fiat_amount", 0.0) or 0.0)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        )
         if trade_type == "SELL":
             if cost_of_sales_ves is not None and sell_fee_cost_ves is not None:
                 eff_cogs_ves = round(max(0.0, float(cost_of_sales_ves)), 2)
@@ -1093,7 +1202,7 @@ class AccountingEngine:
                 lines.append({
                     "account_code": self.ACCOUNT_USDT_ASSET,
                     "account_name": "Activos Criptográficos - USDT",
-                    "debit": amount_ves,
+                    "debit": buy_inventory_cost,
                     "credit": 0.0,
                     "reference": str(voucher.reference_number or order.order_number),
                     "description": (
@@ -1111,6 +1220,25 @@ class AccountingEngine:
                         f"Reclasificación débito conciliado con Compra P2P - Orden {order.order_number}"
                     ),
                 })
+                reclass_diff = round(buy_inventory_cost - amount_ves, 2)
+                if reclass_diff > 0.0:
+                    lines.append({
+                        "account_code": self.ACCOUNT_BANK_FEE,
+                        "account_name": "Gastos Financieros - Comisiones Bancarias",
+                        "debit": 0.0,
+                        "credit": reclass_diff,
+                        "reference": str(voucher.reference_number or order.order_number),
+                        "description": f"Ajuste por redondeo fiat compra P2P - Orden {order.order_number}",
+                    })
+                elif reclass_diff < 0.0:
+                    lines.append({
+                        "account_code": self.ACCOUNT_BANK_FEE,
+                        "account_name": "Gastos Financieros - Comisiones Bancarias",
+                        "debit": round(abs(reclass_diff), 2),
+                        "credit": 0.0,
+                        "reference": str(voucher.reference_number or order.order_number),
+                        "description": f"Ajuste por redondeo fiat compra P2P - Orden {order.order_number}",
+                    })
                 if bank_fee > 0.0 and not already_has_bank_fee:
                     lines.append({
                         "account_code": self.ACCOUNT_BANK_FEE,
@@ -1172,12 +1300,14 @@ class AccountingEngine:
                         ),
                     })
         elif trade_type == "BUY":
-            # Compra USDT: el costo total pagado por el banco (amount_ves) ingresa al inventario 1.1.05
-            # por los USDT netos recibidos (crypto - fee_crypto). La comisión bancaria va a 5.2.01.
+            # Compra USDT: 1.1.05 se debita por Decimal(str(order.fiat_amount)) exacto (no por
+            # unit_price * amount ni por el redondeo del extracto). La contrapartida 1.1.01 registra
+            # el egreso bancario real y la diferencia (comisión/redondeo) se reconoce en 5.2.01.
+            bank_outflow = round(amount_ves + bank_fee, 2)
             lines.append({
                 "account_code": self.ACCOUNT_USDT_ASSET,
                 "account_name": "Activos Criptográficos - USDT",
-                "debit": amount_ves,
+                "debit": buy_inventory_cost,
                 "credit": 0.0,
                 "reference": str(voucher.reference_number or order.order_number),
                 "description": (
@@ -1186,21 +1316,35 @@ class AccountingEngine:
                 ),
             })
 
-            if bank_fee > 0.0:
+            bank_fee_or_diff = round(bank_outflow - buy_inventory_cost, 2)
+            if bank_fee_or_diff > 0.0:
                 lines.append({
                     "account_code": self.ACCOUNT_BANK_FEE,
                     "account_name": "Gastos Financieros - Comisiones Bancarias",
-                    "debit": bank_fee,
+                    "debit": bank_fee_or_diff,
                     "credit": 0.0,
                     "reference": str(voucher.reference_number),
-                    "description": f"Comisión bancaria débito P2P - Ref {voucher.reference_number}",
+                    "description": (
+                        f"Comisión bancaria / ajuste de redondeo débito P2P - Ref {voucher.reference_number}"
+                    ),
+                })
+            elif bank_fee_or_diff < 0.0:
+                lines.append({
+                    "account_code": self.ACCOUNT_BANK_FEE,
+                    "account_name": "Gastos Financieros - Comisiones Bancarias",
+                    "debit": 0.0,
+                    "credit": round(abs(bank_fee_or_diff), 2),
+                    "reference": str(voucher.reference_number),
+                    "description": (
+                        f"Ajuste de redondeo a favor en compra P2P - Ref {voucher.reference_number}"
+                    ),
                 })
 
             lines.append({
                 "account_code": self.ACCOUNT_BANCO_VES,
                 "account_name": f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}",
                 "debit": 0.0,
-                "credit": round(amount_ves + bank_fee, 2),
+                "credit": bank_outflow,
                 "reference": str(voucher.reference_number or order.order_number),
                 "description": (
                     f"Egreso bancario compra P2P - Ref {voucher.reference_number} "
@@ -1978,11 +2122,14 @@ class AccountingEngine:
                     theoretical_ves=b_theo,
                 )
             )
-            tot_init_ves += stats["initial"]
-            tot_inflows_ves += stats["inflows"]
-            tot_outflows_ves += stats["outflows"]
+            tot_init_ves += round(stats["initial"], 2)
+            tot_inflows_ves += round(stats["inflows"], 2)
+            tot_outflows_ves += round(stats["outflows"], 2)
 
-        tot_theo_ves = round(tot_init_ves + tot_inflows_ves - tot_outflows_ves, 2)
+        tot_init_ves = round(tot_init_ves, 2)
+        tot_inflows_ves = round(tot_inflows_ves, 2)
+        tot_outflows_ves = round(tot_outflows_ves, 2)
+        tot_theo_ves = round(sum(item.theoretical_ves for item in bank_items), 2)
 
         return LiveBalanceSummary(
             year=year,
@@ -2000,4 +2147,3 @@ class AccountingEngine:
             other_outflow_usdt=round(other_outflow_usdt, 2),
             p2p_fee_usdt=round(p2p_crypto_fees, 4),
         )
-
