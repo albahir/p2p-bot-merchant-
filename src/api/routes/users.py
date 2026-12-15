@@ -1,21 +1,32 @@
 """Rutas de gestión de usuarios, roles RBAC y control de acceso por parte de administradores."""
 
+import json
 import logging
 import re
 import secrets
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from config.settings import Settings
-from src.api.deps import get_db, get_settings, invalidate_user_auth_cache, require_admin
+from src.api.deps import (
+    get_current_user,
+    get_db,
+    get_settings,
+    invalidate_user_auth_cache,
+    require_admin,
+)
 from src.api.schemas.auth import (
     AuthorizeTelegramRequest,
     PositioningAlertsUpdateRequest,
     RoleUpdateRequest,
     StatusUpdateRequest,
     UpdateUserSheetRequest,
+    UserBoardPrefsPayload,
+    UserBoardPrefsResponse,
     UserPublicResponse,
 )
 from src.data.models import User
@@ -278,3 +289,51 @@ def update_user_positioning_alerts(
     db.refresh(user)
     invalidate_user_auth_cache(user_id)
     return _to_public_response(user, settings, db=db)
+
+
+@router.get("/me/board-prefs", response_model=UserBoardPrefsResponse)
+def get_my_board_prefs(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> UserBoardPrefsResponse:
+    """Retorna los paneles y preferencias del tablero P2P guardados para el usuario autenticado."""
+    user = db.query(User).filter(User.id == current_user.id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Usuario no encontrado.",
+        )
+
+    raw_json = str(user.p2p_board_prefs_json or "").strip()
+    if not raw_json:
+        return UserBoardPrefsResponse(has_saved_prefs=False)
+
+    try:
+        parsed = json.loads(raw_json)
+        if not isinstance(parsed, dict):
+            return UserBoardPrefsResponse(has_saved_prefs=False)
+        return UserBoardPrefsResponse.model_validate({**parsed, "has_saved_prefs": True})
+    except (ValueError, TypeError, ValidationError):
+        return UserBoardPrefsResponse(has_saved_prefs=False)
+
+
+@router.put("/me/board-prefs", response_model=UserBoardPrefsResponse)
+def update_my_board_prefs(
+    req: UserBoardPrefsPayload,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(get_current_user)],
+) -> UserBoardPrefsResponse:
+    """Guarda en BD los paneles, filtros y preferencias del tablero P2P del usuario autenticado."""
+    user = db.query(User).filter(User.id == current_user.id).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Usuario no encontrado.",
+        )
+
+    now_iso = datetime.now(UTC).isoformat()
+    payload_dict = req.model_dump()
+    payload_dict["updated_at"] = now_iso
+    user.p2p_board_prefs_json = json.dumps(payload_dict, ensure_ascii=False)  # type: ignore[assignment]
+    db.commit()
+    return UserBoardPrefsResponse(has_saved_prefs=True, **payload_dict)

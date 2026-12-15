@@ -1187,3 +1187,21 @@ def test_oversized_pixel_bomb_image_rejected_fail_closed():
     importer = BankStatementImporter()
     with pytest.raises(ValueError, match="Dimensiones de imagen fuera del límite de seguridad"):
         importer.parse_bytes(file_bytes=buf.getvalue(), filename="bomba.png")
+
+
+def test_statement_classifies_pago_movil_vs_transferencia_by_data_signature():
+    """El extracto debe distinguir PAGO_MOVIL vs TRANSFERENCIA por firma de datos (teléfono vs cuenta 20 dígitos/titular)."""
+    csv_data = (
+        b"BANCO DE VENEZUELA\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"10/12/2026;111222;DEBITO ENVIADO BDV 0414-9876543;1.000,00;0,00;9.000,00\n"
+        b"10/12/2026;111223;A LA CUENTA DE MARIA PEREZ ***8921;2.000,00;0,00;7.000,00\n"
+        b"10/12/2026;111224;CARGO CTA 01340001111234567890;500,00;0,00;6.500,00\n"
+    )
+    importer = BankStatementImporter()
+    preview = importer.parse_bytes(file_bytes=csv_data, filename="bdv_firmas.csv")
+
+    assert preview.total_rows == 3
+    assert preview.rows[0].payment_method == "PAGO_MOVIL"
+    assert preview.rows[1].payment_method == "TRANSFERENCIA"
+    assert preview.rows[2].payment_method == "TRANSFERENCIA"

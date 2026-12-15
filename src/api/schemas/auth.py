@@ -1,9 +1,11 @@
 """Modelos de datos Pydantic para autenticación, roles y Telegram SSO."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from src.reporting.islr_calculator import is_user_spe_qualified
 
 
 class LoginRequest(BaseModel):
@@ -75,6 +77,7 @@ class RecoveryProfileUpdateRequest(BaseModel):
     """Actualización de datos de respaldo y recuperación para usuarios existentes."""
     full_name: str | None = Field(default=None, max_length=120)
     tax_id: str | None = Field(default=None, max_length=30)
+    spe_qualified: bool | None = Field(default=None, description="Calificación tributaria SPE explícita (None=auto por RIF, True=SPE, False=Ordinario)")
     telegram_id: str | None = Field(default=None, max_length=30)
     email: str | None = Field(default=None, max_length=150)
     email_verification_token: str | None = Field(default=None)
@@ -118,6 +121,8 @@ class UserPublicResponse(BaseModel):
     username: str
     full_name: str | None = None
     tax_id: str | None = None
+    spe_qualified: bool | None = None
+    is_special_taxpayer: bool = False
     email: str | None = None
     email_verified: bool = False
     role: str
@@ -174,6 +179,11 @@ class UserPublicResponse(BaseModel):
             "username": getattr(data, "username", ""),
             "full_name": full_name_val,
             "tax_id": getattr(data, "tax_id", None),
+            "spe_qualified": getattr(data, "spe_qualified", None),
+            "is_special_taxpayer": is_user_spe_qualified(
+                tax_id=getattr(data, "tax_id", None),
+                spe_qualified=getattr(data, "spe_qualified", None),
+            ),
             "email": email_val,
             "email_verified": bool(getattr(data, "email_verified", False)),
             "role": getattr(data, "role", "INVITADO"),
@@ -239,3 +249,63 @@ class AuthorizeTelegramRequest(BaseModel):
 class UpdateUserSheetRequest(BaseModel):
     """Solicitud de administrador para vincular/editar la hoja Google Sheets de un operador."""
     google_sheet_id: str | None = Field(default=None, max_length=255)
+
+
+class BoardPanelPrefItem(BaseModel):
+    """Configuración individual persistida de un panel del Libro de Anuncios P2P."""
+    id: str = Field(..., min_length=1, max_length=64)
+    tradeType: Literal["BUY", "SELL"] = "BUY"
+    asset: Literal["USDT", "USDC"] = "USDT"
+    fiat: Literal["VES"] = "VES"
+    bank: str = Field(default="Todos", min_length=1, max_length=80)
+    amountVes: float | None = Field(default=None, ge=0, le=10_000_000_000)
+    merchantOnly: bool = False
+    hidePromoted: bool = False
+    maxTimeMin: int | None = Field(default=None, ge=1, le=180)
+    sortBy: Literal["PRICE", "ORDERS", "COMPLETION"] = "PRICE"
+    rows: int = Field(default=10, ge=1, le=20)
+    alertsEnabled: bool = True
+
+    @field_validator("bank", mode="before")
+    @classmethod
+    def _clean_bank(cls, value: object) -> str:
+        clean = str(value or "").strip()
+        return clean[:80] if clean else "Todos"
+
+
+class UserBoardPrefsPayload(BaseModel):
+    """Preferencias completas del tablero multi-panel P2P sincronizadas por usuario."""
+    panels: list[BoardPanelPrefItem] = Field(default_factory=list, max_length=16)
+    layout_rows: Literal[1, 2] = 1
+    is_clean_view: bool = False
+    refresh_rate_ms: Literal[0, 2000] = 2000
+    goal_rank: Literal[1, 2, 3, 5] = 1
+    hud_open: bool = True
+    sound_enabled: bool = True
+    followed_nicks: list[str] = Field(default_factory=list, max_length=25)
+
+    @field_validator("followed_nicks", mode="before")
+    @classmethod
+    def _clean_followed_nicks(cls, value: object) -> list[str]:
+        if not isinstance(value, list):
+            return []
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            nick = str(item or "").strip()[:80]
+            if not nick:
+                continue
+            low = nick.lower()
+            if low in seen:
+                continue
+            seen.add(low)
+            cleaned.append(nick)
+            if len(cleaned) >= 25:
+                break
+        return cleaned
+
+
+class UserBoardPrefsResponse(UserBoardPrefsPayload):
+    """Respuesta del estado sincronizado de preferencias del tablero P2P."""
+    has_saved_prefs: bool = False
+    updated_at: str | None = None

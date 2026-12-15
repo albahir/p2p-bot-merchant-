@@ -208,3 +208,144 @@ def parse_monetary_amount(raw_val: Any) -> float:
         return round(float(s), 2)
     except ValueError:
         return 0.0
+
+
+PAGO_MOVIL_KEYWORDS: tuple[str, ...] = (
+    "PAGO MOVIL",
+    "PAGOMOVIL",
+    "T-PAGO",
+    "TPAGO",
+    "CREDITO INMEDIATO",
+    "PAPM",
+    "P.NAT",
+    "P.JUR",
+    "C2P",
+    "P2C",
+    "P2P MOVIL",
+    "DINERO RAPIDO",
+    "PAGOMOVILBDV",
+    "BANCAMIGA MOVIL",
+)
+
+_TRANSFERENCIA_KEYWORDS: tuple[str, ...] = (
+    "TRANSFERENCIA",
+    "TRANSF.",
+    "TRANSF ",
+    "TRASPASO",
+    "ABONO A CUENTA",
+    "A LA CUENTA",
+    "DESDE LA CUENTA",
+    "CUENTA DESTINO",
+    "CUENTA CORRIENTE",
+    "CUENTA DE AHORRO",
+    "CTA CORRIENTE",
+    "CTA AHORRO",
+    "CARGO CTA",
+    "A TERCEROS",
+    "MISMO BANCO",
+    "OTROS BANCOS",
+)
+
+_BANK_ACCOUNT_20_RE = re.compile(r"(?<!\d)01\d{2}[-\s]?\d{4}[-\s]?\d{2}[-\s]?\d{10}(?!\d)")
+_MASKED_ACCOUNT_RE = re.compile(r"(?:\*{2,4}|X{2,4})\d{4}(?!\d)", re.IGNORECASE)
+_VE_MOBILE_PHONE_RE = re.compile(
+    r"(?<!\d)(?:\+?58[-\s]?)?0?4(?:1[246]|2[246])[-\s*]?(?:\d{3,4}[-\s*]?\d{3,4}|\*{2,5}[-\s*]?\d{2,4}|\d{7})(?!\d)"
+)
+
+
+def classify_venezuelan_payment_method(
+    *,
+    raw_method: str | None = None,
+    concept: str | None = None,
+    sender_phone: str | None = None,
+    destination_account: str | None = None,
+    counterparty_name: str | None = None,
+) -> str:
+    """Clasifica PAGO_MOVIL vs TRANSFERENCIA combinando método reportado y firma de datos extraídos."""
+    raw_norm = normalize_text(raw_method)
+    concept_norm = normalize_text(concept)
+
+    acct_clean = re.sub(r"[\s\-]", "", str(destination_account or ""))
+    has_explicit_account = bool(acct_clean and (len(acct_clean) >= 10 or "*" in acct_clean or "X" in acct_clean.upper()))
+    has_account_in_concept = bool(
+        _BANK_ACCOUNT_20_RE.search(concept_norm)
+        or _MASKED_ACCOUNT_RE.search(concept_norm)
+        or any(
+            k in concept_norm
+            for k in (
+                "A LA CUENTA DE",
+                "DESDE LA CUENTA",
+                "CUENTA DESTINO",
+                "CUENTA CORRIENTE",
+                "CUENTA DE AHORRO",
+                "CARGO CTA",
+                "ABONO A CUENTA",
+            )
+        )
+    )
+    has_bank_account = has_explicit_account or has_account_in_concept
+
+    concept_without_ccc = _BANK_ACCOUNT_20_RE.sub(" ", concept_norm)
+    phone_norm = normalize_phone(sender_phone)
+    has_explicit_phone = bool(
+        (phone_norm != "N/A" and phone_norm.startswith("04"))
+        or (sender_phone and _VE_MOBILE_PHONE_RE.search(str(sender_phone)))
+    )
+    has_phone_in_concept = bool(_VE_MOBILE_PHONE_RE.search(concept_without_ccc))
+    has_mobile_phone = has_explicit_phone or has_phone_in_concept
+
+    has_pm_kw = any(k in concept_norm for k in PAGO_MOVIL_KEYWORDS) or bool(re.search(r"\bP/M\b", concept_norm))
+    has_trf_kw = any(k in concept_norm for k in _TRANSFERENCIA_KEYWORDS)
+
+    if has_pm_kw and not (has_bank_account and has_trf_kw and not has_mobile_phone):
+        return "PAGO_MOVIL"
+    if has_mobile_phone and not has_bank_account:
+        return "PAGO_MOVIL"
+    if (has_bank_account or has_trf_kw) and not has_mobile_phone and not has_pm_kw:
+        return "TRANSFERENCIA"
+
+    if any(tok in raw_norm for tok in ("TRANSF", "TRASPASO", "CUENTA")):
+        return "TRANSFERENCIA"
+    if any(tok in raw_norm for tok in ("PAGO_MOVIL", "PAGO MOVIL", "PAGOMOVIL", "MOVIL", "TPAGO", "T-PAGO", "C2P", "P2C")):
+        return "PAGO_MOVIL"
+
+    if has_mobile_phone:
+        return "PAGO_MOVIL"
+    if has_bank_account or counterparty_name:
+        return "TRANSFERENCIA"
+    return "TRANSFERENCIA"
+
+
+def infer_venezuelan_bank_fee(
+    *,
+    amount_ves: float,
+    explicit_fee_ves: float | None,
+    payment_method: str,
+    movement_type: str,
+    bank_name: str | None = None,
+    destination_bank: str | None = None,
+) -> float:
+    """Evalúa comisión bancaria si no viene explícita: Pago Móvil siempre 0.30%; Transferencia 0.30% interbancaria / 0% mismo banco."""
+    if explicit_fee_ves is not None and float(explicit_fee_ves) > 0.0:
+        return round(float(explicit_fee_ves), 2)
+    if normalize_text(movement_type) != "DEBIT" or float(amount_ves or 0.0) <= 0.0:
+        return 0.0
+
+    raw_pm = normalize_text(payment_method)
+    if raw_pm == "INTERBANK":
+        return round(float(amount_ves) * 0.003, 2)
+
+    norm_method = classify_venezuelan_payment_method(raw_method=payment_method)
+    if norm_method == "PAGO_MOVIL":
+        return round(float(amount_ves) * 0.003, 2)
+
+    src_bank = normalize_bank_name(bank_name)
+    dst_bank = normalize_bank_name(destination_bank)
+    if (
+        destination_bank
+        and src_bank != "BANCO DESCONOCIDO"
+        and dst_bank != "BANCO DESCONOCIDO"
+        and dst_bank != src_bank
+    ):
+        return round(float(amount_ves) * 0.003, 2)
+    return 0.0

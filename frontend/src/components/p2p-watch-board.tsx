@@ -10,8 +10,11 @@ import {
   OrderbookAd,
   PanelOrderbookResult,
   PanelQueryRequestItem,
+  UserBoardPrefsPayload,
   getBatchOrderbookPanels,
   getCurrentUser,
+  getMyBoardPrefs,
+  saveMyBoardPrefs,
   updateRecoveryProfile,
 } from "@/lib/api";
 import { computeBookFlowSummary, dedupeCanonicalBanks } from "@/lib/matrix-utils";
@@ -256,7 +259,16 @@ export function P2PWatchBoard({
   const [followedNicks, setFollowedNicks] = useState<string[]>([]);
   const [highlightedPanelId, setHighlightedPanelId] = useState<string | null>(null);
 
+  const { user: telemetryUser } = useTelemetry();
+  const sessionUser = telemetryUser ?? getCurrentUser();
+  const authUserId = sessionUser?.id ?? null;
+  const canUsePositioningAlerts = Boolean(
+    sessionUser?.role === "ADMIN" || sessionUser?.can_use_positioning_alerts
+  );
+
   const hydratedRef = useRef<boolean>(false);
+  const remoteSyncReadyRef = useRef<boolean>(false);
+  const lastSavedRemoteJsonRef = useRef<string>("");
   const lastSoundAtRef = useRef<number>(0);
   const lastSoundSigRef = useRef<string | null>(null);
   const wasLiveRef = useRef<boolean>(false);
@@ -401,6 +413,186 @@ export function P2PWatchBoard({
       // Ignorar errores de almacenamiento
     }
   }, [layoutRows, isCleanView]);
+
+  // Cargar paneles y filtros guardados del usuario desde la BD (si cambia de laptop/navegador se conservan)
+  useEffect(() => {
+    if (!isHydrated || !authUserId || typeof window === "undefined") {
+      remoteSyncReadyRef.current = false;
+      lastSavedRemoteJsonRef.current = "";
+      return;
+    }
+    const token = window.localStorage.getItem("p2p_token");
+    if (!token) {
+      remoteSyncReadyRef.current = false;
+      return;
+    }
+
+    let cancelled = false;
+    remoteSyncReadyRef.current = false;
+
+    const serializePrefs = (p: {
+      panels: P2PWatchPanelConfig[];
+      layoutRows: P2PBoardLayoutRows;
+      isCleanView: boolean;
+      refreshRateMs: number;
+      goalRank: PositioningGoalRank;
+      hudOpen: boolean;
+      soundEnabled: boolean;
+      followedNicks: string[];
+    }): UserBoardPrefsPayload => ({
+      panels: p.panels.slice(0, MAX_P2P_PANELS).map((item) => ({
+        id: item.id,
+        tradeType: item.tradeType,
+        asset: item.asset,
+        fiat: item.fiat,
+        bank: item.bank || "Todos",
+        amountVes: item.amountVes ?? null,
+        merchantOnly: Boolean(item.merchantOnly),
+        hidePromoted: Boolean(item.hidePromoted),
+        maxTimeMin: item.maxTimeMin ?? null,
+        sortBy: item.sortBy,
+        rows: item.rows,
+        alertsEnabled: item.alertsEnabled !== false,
+      })),
+      layout_rows: p.layoutRows === 2 ? 2 : 1,
+      is_clean_view: Boolean(p.isCleanView),
+      refresh_rate_ms: p.refreshRateMs <= 0 ? 0 : 2000,
+      goal_rank: p.goalRank,
+      hud_open: Boolean(p.hudOpen),
+      sound_enabled: Boolean(p.soundEnabled),
+      followed_nicks: p.followedNicks,
+    });
+
+    void getMyBoardPrefs(true)
+      .then((remote) => {
+        if (cancelled) return;
+        if (remote.has_saved_prefs && Array.isArray(remote.panels) && remote.panels.length > 0) {
+          const nextPanels = sanitizeStoredP2PPanels(JSON.stringify(remote.panels));
+          const nextLayout: P2PBoardLayoutRows = remote.layout_rows === 2 ? 2 : 1;
+          const nextClean = Boolean(remote.is_clean_view);
+          const nextRefresh = remote.refresh_rate_ms <= 0 ? 0 : DEFAULT_P2P_REFRESH_MS;
+          const nextGoal: PositioningGoalRank =
+            remote.goal_rank === 2 || remote.goal_rank === 3 || remote.goal_rank === 5
+              ? remote.goal_rank
+              : 1;
+          const nextHudOpen = Boolean(remote.hud_open);
+          const nextSound = Boolean(remote.sound_enabled);
+          const nextFollowed = sanitizeFollowedMerchants(remote.followed_nicks || []);
+
+          const syncedPayload = serializePrefs({
+            panels: nextPanels,
+            layoutRows: nextLayout,
+            isCleanView: nextClean,
+            refreshRateMs: nextRefresh,
+            goalRank: nextGoal,
+            hudOpen: nextHudOpen,
+            soundEnabled: nextSound,
+            followedNicks: nextFollowed,
+          });
+          lastSavedRemoteJsonRef.current = JSON.stringify(syncedPayload);
+          remoteSyncReadyRef.current = true;
+
+          setPanels(nextPanels);
+          setDebouncedPanels(nextPanels);
+          setLayoutRows(nextLayout);
+          setIsCleanView(nextClean);
+          setRefreshRateMs(nextRefresh);
+          setGoalRank(nextGoal);
+          setHudOpen(nextHudOpen);
+          setSoundEnabled(nextSound);
+          setFollowedNicks(nextFollowed);
+          return;
+        }
+
+        // Primera vez del usuario: migrar automáticamente los filtros actuales de su laptop a BD
+        remoteSyncReadyRef.current = true;
+        const initialPayload = serializePrefs({
+          panels: panelsRef.current,
+          layoutRows,
+          isCleanView,
+          refreshRateMs,
+          goalRank,
+          hudOpen,
+          soundEnabled,
+          followedNicks,
+        });
+        const initialJson = JSON.stringify(initialPayload);
+        void saveMyBoardPrefs(initialPayload)
+          .then(() => {
+            if (!cancelled) {
+              lastSavedRemoteJsonRef.current = initialJson;
+            }
+          })
+          .catch(() => null);
+      })
+      .catch(() => {
+        // Mantener remoteSyncReadyRef=false ante error transitorio para no sobrescribir filtros de BD con defaults
+      });
+
+    return () => {
+      cancelled = true;
+    };
+    // Solo recargar desde servidor al hidratar o cambiar de cuenta autenticada
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isHydrated, authUserId]);
+
+  // Sincronizar cambios del tablero hacia BD con debounce (1.2s)
+  useEffect(() => {
+    if (!isHydrated || !authUserId || !remoteSyncReadyRef.current || typeof window === "undefined") {
+      return;
+    }
+    const token = window.localStorage.getItem("p2p_token");
+    if (!token) return;
+
+    const payload: UserBoardPrefsPayload = {
+      panels: panels.slice(0, MAX_P2P_PANELS).map((item) => ({
+        id: item.id,
+        tradeType: item.tradeType,
+        asset: item.asset,
+        fiat: item.fiat,
+        bank: item.bank || "Todos",
+        amountVes: item.amountVes ?? null,
+        merchantOnly: Boolean(item.merchantOnly),
+        hidePromoted: Boolean(item.hidePromoted),
+        maxTimeMin: item.maxTimeMin ?? null,
+        sortBy: item.sortBy,
+        rows: item.rows,
+        alertsEnabled: item.alertsEnabled !== false,
+      })),
+      layout_rows: layoutRows === 2 ? 2 : 1,
+      is_clean_view: Boolean(isCleanView),
+      refresh_rate_ms: refreshRateMs <= 0 ? 0 : 2000,
+      goal_rank: goalRank,
+      hud_open: Boolean(hudOpen),
+      sound_enabled: Boolean(soundEnabled),
+      followed_nicks: followedNicks,
+    };
+    const nextJson = JSON.stringify(payload);
+    if (nextJson === lastSavedRemoteJsonRef.current) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      void saveMyBoardPrefs(payload)
+        .then(() => {
+          lastSavedRemoteJsonRef.current = nextJson;
+        })
+        .catch(() => null);
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    isHydrated,
+    authUserId,
+    panels,
+    layoutRows,
+    isCleanView,
+    refreshRateMs,
+    goalRank,
+    hudOpen,
+    soundEnabled,
+    followedNicks,
+  ]);
 
   // Mantener índice móvil dentro de límites al cerrar paneles
   useEffect(() => {
@@ -828,11 +1020,6 @@ export function P2PWatchBoard({
     [followedNicks]
   );
   const cleanMerchantNick = ownNicks.length > 0 ? ownNicks[0].toLowerCase() : "";
-  const { user: telemetryUser } = useTelemetry();
-  const sessionUser = telemetryUser ?? getCurrentUser();
-  const canUsePositioningAlerts = Boolean(
-    sessionUser?.role === "ADMIN" || sessionUser?.can_use_positioning_alerts
-  );
 
   useEffect(() => {
     if (!hydratedRef.current || typeof window === "undefined") return;

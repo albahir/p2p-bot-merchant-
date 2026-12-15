@@ -12,6 +12,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    Numeric,
     String,
     Text,
     UniqueConstraint,
@@ -110,6 +111,10 @@ class WalletMovement(Base):
     address = Column(String(128), nullable=True)
     note = Column(String(255), nullable=True)
     status = Column(String(30), nullable=False)         # Success, Completed
+    classification_status = Column(String(20), default="CLASSIFIED", nullable=False)  # PENDING, CLASSIFIED
+    fiscal_category = Column(String(40), nullable=True)  # OWN_TRANSFER, CAPITAL_CONTRIBUTION, DIRECT_INCOME, BUSINESS_EXPENSE, THIRD_PARTY_PAYMENT, OWNER_DRAW
+    igtf_applicable = Column(Boolean, default=False, nullable=False)
+    unit_cost_ves = Column(Numeric(18, 8), nullable=True)
     timestamp = Column(DateTime, nullable=False)
     created_at = Column(DateTime, default=lambda: datetime.now(UTC), nullable=False)
 
@@ -229,6 +234,7 @@ class User(Base):
     password_hash = Column(String(255), nullable=False)
     full_name = Column(String(120), nullable=True)  # Nombre completo o razón comercial del operador
     tax_id = Column(String(30), nullable=True)  # Cédula de Identidad o RIF venezolano (V-/E-/J-/G-/P-)
+    spe_qualified = Column(Boolean, nullable=True, default=None)  # None=auto por RIF, True=SPE, False=Ordinario
     email = Column(String(150), unique=True, index=True, nullable=True)  # Correo de recuperación y contacto
     email_verified = Column(Boolean, default=False, nullable=False)  # Correo verificado mediante OTP SMTP
     telegram_id = Column(String(50), unique=True, index=True, nullable=True)
@@ -240,6 +246,7 @@ class User(Base):
     google_auth_type = Column(String(30), default="SERVICE_ACCOUNT", nullable=False)  # SERVICE_ACCOUNT | OAUTH2
     preferred_banks_json = Column(Text, nullable=True)  # Lista JSON de bancos con los que opera el usuario
     bank_balances_json = Column(Text, nullable=True)  # Mapa JSON {banco: saldo_inicial_ves} del operador
+    p2p_board_prefs_json = Column(Text, nullable=True)  # Preferencias JSON de paneles/filtros del tablero P2P del usuario
     security_question = Column(String(200), nullable=True)  # Pregunta secreta de recuperación de perfil
     security_answer_hash = Column(String(255), nullable=True)  # Hash PBKDF2-HMAC-SHA256 de la respuesta secreta
     recovery_key_hash = Column(String(255), nullable=True)  # Hash PBKDF2 de Llave Maestra de respaldo (single-use)

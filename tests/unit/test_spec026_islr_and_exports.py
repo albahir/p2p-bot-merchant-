@@ -507,8 +507,14 @@ def test_binance_pay_deposits_withdrawals_sync_and_spot_permission_fallback(monk
 
     from config.settings import Settings
     from src.api.routes import accounting as acct_mod
-    from src.api.routes.accounting import SyncBinancePayRequest, sync_binance_pay_movements
+    from src.api.routes.accounting import (
+        ClassifyWalletMovementRequest,
+        SyncBinancePayRequest,
+        classify_wallet_movement,
+        sync_binance_pay_movements,
+    )
     from src.core.binance_client import BinanceAuthError
+    from src.data.models import WalletMovement
 
     acct_mod._BINANCE_PAY_SYNC_COOLDOWN.clear()
     db = _make_db()
@@ -585,8 +591,23 @@ def test_binance_pay_deposits_withdrawals_sync_and_spot_permission_fallback(monk
         assert res.pay_count == 1
         assert res.deposits_count == 1
         assert res.withdrawals_count == 1
+        assert res.pending_classification_count == 3
 
-        # Verificar saldo en vivo incluye +125 entradas (25 Pay + 100 Dep) y -41 salidas (40 + 1 fee)
+        # Mientras estén PENDING no deben contaminar el saldo contable definitivo
+        live_pending = AccountingEngine(db, user_id=int(user.id)).get_live_theoretical_balance(year=2026, month=11)
+        assert live_pending.other_inflow_usdt == pytest.approx(0.0, abs=0.01)
+
+        # Clasificar los 3 movimientos (PENDING -> CLASSIFIED) y verificar saldo en vivo (+125 entradas, -41 salidas)
+        monkeypatch.setattr("src.reporting.bcv_history_service.BCVHistoryService.get_rate_for_date", lambda *a, **kw: 900.0)
+        pending_rows = db.query(WalletMovement).filter(WalletMovement.user_id == user.id).order_by(WalletMovement.id.asc()).all()
+        for pm in pending_rows:
+            classify_wallet_movement(
+                movement_id=int(pm.id),
+                payload=ClassifyWalletMovementRequest(fiscal_category="OWN_TRANSFER"),
+                db=db,
+                current_user=user,
+            )
+
         live = AccountingEngine(db, user_id=int(user.id)).get_live_theoretical_balance(year=2026, month=11)
         assert live.other_inflow_usdt == pytest.approx(125.0, abs=0.01)
         assert live.other_outflow_usdt == pytest.approx(41.0, abs=0.01)

@@ -1,8 +1,9 @@
 """Rutas de gestión, sincronización y descarga de órdenes de Binance P2P."""
 
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from config.settings import Settings
@@ -14,11 +15,27 @@ from src.api.schemas.orders import (
     SyncOrdersResponse,
 )
 from src.core.binance_history_syncer import BinanceHistorySyncer
-from src.data.models import User
-from src.data.repositories import OrderRepository, parse_vet_date_bounds
+from src.data.models import BankVoucher, Order, User
+from src.data.repositories import OrderRepository, _apply_user_scope, parse_vet_date_bounds
 from src.security.file_guards import MAX_ORDERS_UPLOAD_BYTES, read_upload_bounded
 
 router = APIRouter(prefix="/api/orders", tags=["Órdenes P2P"])
+
+
+def _compute_effective_unit_price(o: Order) -> float:
+    """Precio efectivo real por USDT incorporando la comisión cobrada directamente por Binance."""
+    crypto = float(getattr(o, "crypto_amount", 0.0) or 0.0)
+    fiat = float(getattr(o, "fiat_amount", 0.0) or 0.0)
+    fee_crypto = max(0.0, float(getattr(o, "fee_crypto", 0.0) or 0.0))
+    unit_px = float(getattr(o, "unit_price", 0.0) or 0.0)
+    if fiat <= 0.0 or crypto <= 0.0:
+        return round(unit_px, 4)
+    trade_type = str(getattr(o, "trade_type", "") or "").upper()
+    if trade_type == "BUY" and fee_crypto > 0.0 and crypto > fee_crypto:
+        return round(fiat / (crypto - fee_crypto), 4)
+    if trade_type == "SELL" and fee_crypto > 0.0:
+        return round(fiat / (crypto + fee_crypto), 4)
+    return round(unit_px if unit_px > 0.0 else (fiat / crypto), 4)
 
 
 
@@ -79,6 +96,38 @@ def list_orders(
         max_amount=max_amount,
     )
 
+    page_order_nums = [str(o.order_number) for o in items if getattr(o, "order_number", None)]
+    bank_stats_by_order: dict[str, tuple[bool, float]] = {}
+    if page_order_nums:
+        vq: Any = (
+            db.query(
+                BankVoucher.associated_order_number,
+                func.coalesce(func.sum(BankVoucher.bank_fee_ves), 0.0),
+                func.count(BankVoucher.id),
+            )
+            .filter(
+                BankVoucher.verification_status == "MATCHED",
+                BankVoucher.associated_order_number.in_(page_order_nums),
+            )
+            .group_by(BankVoucher.associated_order_number)
+        )
+        vq = _apply_user_scope(db, vq, BankVoucher, uid)
+        for ord_num, fee_sum, v_cnt in vq.all():
+            if ord_num:
+                bank_stats_by_order[str(ord_num)] = (
+                    int(v_cnt or 0) > 0,
+                    round(float(fee_sum or 0.0), 2),
+                )
+
+    enriched_items: list[OrderItemResponse] = []
+    for o in items:
+        item_res = OrderItemResponse.model_validate(o)
+        b_recon, b_fee = bank_stats_by_order.get(str(o.order_number), (False, 0.0))
+        item_res.effective_unit_price = _compute_effective_unit_price(o)
+        item_res.bank_reconciled = b_recon
+        item_res.bank_fee_ves = b_fee
+        enriched_items.append(item_res)
+
     return OrderListResponse(
         total=total,
         page=page,
@@ -87,7 +136,7 @@ def list_orders(
         filtered_volume_usdt=vol_usdt,
         filtered_volume_ves=vol_ves,
         filtered_avg_unit_price=avg_px,
-        items=[OrderItemResponse.model_validate(o) for o in items],
+        items=enriched_items,
     )
 
 

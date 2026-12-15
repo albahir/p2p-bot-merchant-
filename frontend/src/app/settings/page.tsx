@@ -112,6 +112,7 @@ export default function SettingsSecurityPage() {
   const [recEmailVerifiedToken, setRecEmailVerifiedToken] = useState<string>("");
   const [editingRecEmail, setEditingRecEmail] = useState<boolean>(false);
   const [editingRecTax, setEditingRecTax] = useState<boolean>(false);
+  const [recSpeQualified, setRecSpeQualified] = useState<"AUTO" | "ORDINARY" | "SPE">("AUTO");
   const [editingRecTelegram, setEditingRecTelegram] = useState<boolean>(false);
   const [recTelegramId, setRecTelegramId] = useState<string>("");
   const [tgOtpSent, setTgOtpSent] = useState<boolean>(false);
@@ -165,6 +166,13 @@ export default function SettingsSecurityPage() {
         setCurrentUser(myProfile);
         setRecFullName(myProfile.full_name || "");
         setRecBinanceNickname(myProfile.binance_nickname || "");
+        setRecSpeQualified(
+          myProfile.spe_qualified === true
+            ? "SPE"
+            : myProfile.spe_qualified === false
+            ? "ORDINARY"
+            : "AUTO"
+        );
         if (myProfile.tax_id) {
           const match = myProfile.tax_id.match(/^([VEJGP])-(.+)$/i);
           if (match) {
@@ -544,6 +552,7 @@ export default function SettingsSecurityPage() {
         full_name?: string;
         binance_nickname?: string;
         tax_id?: string;
+        spe_qualified?: boolean | null;
         telegram_id?: string;
         email?: string;
         email_verification_token?: string;
@@ -553,6 +562,17 @@ export default function SettingsSecurityPage() {
       } = {
         regenerate_recovery_key: regenerateKey,
       };
+
+      const prevSpe: "AUTO" | "ORDINARY" | "SPE" =
+        currentUser?.spe_qualified === true
+          ? "SPE"
+          : currentUser?.spe_qualified === false
+          ? "ORDINARY"
+          : "AUTO";
+      if (recSpeQualified !== prevSpe) {
+        payload.spe_qualified =
+          recSpeQualified === "SPE" ? true : recSpeQualified === "ORDINARY" ? false : null;
+      }
 
       if (trimmedName && trimmedName !== prevName) {
         payload.full_name = trimmedName;
@@ -587,6 +607,13 @@ export default function SettingsSecurityPage() {
 
       const res = await updateRecoveryProfile(payload);
       setCurrentUser(res.user);
+      setRecSpeQualified(
+        res.user.spe_qualified === true
+          ? "SPE"
+          : res.user.spe_qualified === false
+          ? "ORDINARY"
+          : "AUTO"
+      );
       setEditingRecEmail(!res.user.email);
       setEditingRecTax(!res.user.tax_id);
       setEditingRecTelegram(!res.user.telegram_id);
@@ -1334,6 +1361,39 @@ export default function SettingsSecurityPage() {
                   />
                 </div>
               )}
+            </div>
+
+            <div>
+              <label
+                htmlFor="rec-spe-qualified"
+                className="block text-[10px] font-mono uppercase text-slate-400 mb-1"
+              >
+                Condición SENIAT (IGTF 3% / SPE)
+              </label>
+              <select
+                id="rec-spe-qualified"
+                value={recSpeQualified}
+                onChange={(e) =>
+                  setRecSpeQualified(e.target.value as "AUTO" | "ORDINARY" | "SPE")
+                }
+                className="w-full px-3 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-xs font-mono text-white cursor-pointer"
+              >
+                <option value="AUTO" className="bg-[#141920] text-white">
+                  Automático por RIF (V/E/P = Ordinario · J/G = SPE)
+                </option>
+                <option value="ORDINARY" className="bg-[#141920] text-white">
+                  Contribuyente Ordinario (0% IGTF · exento)
+                </option>
+                <option value="SPE" className="bg-[#141920] text-white">
+                  Sujeto Pasivo Especial / SPE (3% IGTF + 1% anticipo)
+                </option>
+              </select>
+              <p className="text-[10px] font-mono text-slate-400 mt-1">
+                {recSpeQualified === "SPE" ||
+                (recSpeQualified === "AUTO" && (recTaxPrefix === "J" || recTaxPrefix === "G"))
+                  ? "Régimen activo: SPE (habilita selector 3% IGTF y anticipo quincenal 1%)."
+                  : "Régimen activo: Contribuyente Ordinario (IGTF 0%, sin selector 3%)."}
+              </p>
             </div>
 
             <div>

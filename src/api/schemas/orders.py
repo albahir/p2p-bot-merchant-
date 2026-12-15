@@ -24,6 +24,9 @@ class OrderItemResponse(BaseModel):
     counterparty_name: str | None = None
     payment_method: str | None = None
     created_at: datetime
+    effective_unit_price: float = 0.0
+    bank_reconciled: bool = False
+    bank_fee_ves: float = 0.0
 
 
 class OrderListResponse(BaseModel):

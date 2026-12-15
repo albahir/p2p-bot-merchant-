@@ -421,6 +421,73 @@ class SpeBiweeklyMetrics:
     igtf_unvalued_count: int = 0
 
 
+WALLET_DEPOSIT_CATEGORIES: tuple[str, ...] = ("OWN_TRANSFER", "CAPITAL_CONTRIBUTION", "DIRECT_INCOME")
+WALLET_WITHDRAWAL_CATEGORIES: tuple[str, ...] = (
+    "OWN_TRANSFER",
+    "BUSINESS_EXPENSE",
+    "THIRD_PARTY_PAYMENT",
+    "OWNER_DRAW",
+)
+WALLET_ALL_CATEGORIES: tuple[str, ...] = tuple(
+    dict.fromkeys([*WALLET_DEPOSIT_CATEGORIES, *WALLET_WITHDRAWAL_CATEGORIES])
+)
+
+
+def is_user_spe_qualified(tax_id: str | None = None, spe_qualified: bool | None = None) -> bool:
+    """Determina si el contribuyente califica como Sujeto Pasivo Especial (SPE) o Contribuyente Ordinario."""
+    if spe_qualified is not None:
+        return bool(spe_qualified)
+    taxpayer_type, _ = classify_taxpayer_from_rif(tax_id)
+    return taxpayer_type == "JURIDICA"
+
+
+def is_wallet_movement_pending(movement: Any) -> bool:
+    """Retorna True si el movimiento sincronizado aún está pendiente por clasificación fiscal."""
+    return str(getattr(movement, "classification_status", "") or "CLASSIFIED").strip().upper() == "PENDING"
+
+
+def enforce_wallet_igtf_rule(
+    fiscal_category: str,
+    requested_igtf: bool | None,
+    *,
+    is_spe: bool,
+) -> bool:
+    """Aplica regla IGTF 3% server-side: 0% forzoso para Ordinarios y movimientos propios o retiros personales."""
+    if not is_spe:
+        return False
+    cat = (fiscal_category or "").strip().upper()
+    if cat in ("OWN_TRANSFER", "CAPITAL_CONTRIBUTION", "OWNER_DRAW"):
+        return False
+    if cat in ("THIRD_PARTY_PAYMENT", "BUSINESS_EXPENSE"):
+        return True if requested_igtf is None else bool(requested_igtf)
+    if cat == "DIRECT_INCOME":
+        return bool(requested_igtf) if requested_igtf is not None else False
+    return False
+
+
+def resolve_wallet_igtf_taxable(
+    movement: Any,
+    *,
+    spe_advance_applicable: bool | None = None,
+) -> bool:
+    """Determina si un movimiento USDT confirmado integra base gravable IGTF 3% (Decreto 4.972)."""
+    if is_wallet_movement_pending(movement):
+        return False
+    status_val = str(getattr(movement, "status", "COMPLETED") or "COMPLETED").strip().upper()
+    if status_val not in ("COMPLETED", "SUCCESS"):
+        return False
+    if spe_advance_applicable is False:
+        return False
+    fiscal_cat = str(getattr(movement, "fiscal_category", "") or "").strip().upper()
+    if fiscal_cat:
+        if fiscal_cat in ("OWN_TRANSFER", "CAPITAL_CONTRIBUTION", "OWNER_DRAW"):
+            return False
+        return bool(getattr(movement, "igtf_applicable", False))
+    if bool(getattr(movement, "igtf_applicable", False)):
+        return True
+    return extract_wallet_transfer_scope(getattr(movement, "note", None)) == "THIRD_PARTY_PAYMENT"
+
+
 def extract_wallet_transfer_scope(note: str | None) -> str:
     """Identifica si un movimiento no-P2P está etiquetado como traspaso propio o pago a tercero (IGTF 3%)."""
     text = (note or "").upper()
@@ -437,7 +504,7 @@ def extract_wallet_transfer_scope(note: str | None) -> str:
 
 _COST_VES_TAG_RE = re.compile(r"\[COST_VES:\s*([0-9]+(?:\.[0-9]+)?)\s*\]", re.IGNORECASE)
 _SCOPE_TAG_RE = re.compile(
-    r"\[(?:THIRD_PARTY_PAYMENT|SELF_TRANSFER|Tercero(?:\s*·\s*IGTF\s*3%)?|Propio(?:\s*·\s*Exento\s*IGTF)?)\]",
+    r"\[(?:THIRD_PARTY_PAYMENT|SELF_TRANSFER|Tercero(?:\s*·\s*IGTF\s*3%)?|Propio(?:\s*·\s*Exento\s*IGTF)?|Retiro\s+Personal\s+3\.1\.02|Ingreso\s+Directo\s+4\.1\.01|Gasto\s+Negocio\s*·\s*0%\s*IGTF|Pago\s+Tercero\s+Exento)\]",
     re.IGNORECASE,
 )
 
@@ -460,14 +527,33 @@ def build_wallet_movement_note(
     raw_note: str | None,
     transfer_scope: str = "UNCLASSIFIED",
     unit_cost_ves: float | None = None,
+    fiscal_category: str | None = None,
+    igtf_applicable: bool | None = None,
 ) -> str | None:
-    """Compone la nota persistida preservando prefijo IGTF y costo unitario real para traspasos propios."""
+    """Compone la nota persistida preservando prefijo IGTF/categoría y costo unitario real para traspasos propios."""
     cleaned = _COST_VES_TAG_RE.sub("", raw_note or "")
     cleaned = _SCOPE_TAG_RE.sub("", cleaned)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
     tags: list[str] = []
-    if transfer_scope == "THIRD_PARTY_PAYMENT":
-        tags.append("[Tercero · IGTF 3%]")
+    cat_norm = (fiscal_category or "").strip().upper()
+    if cat_norm:
+        if igtf_applicable:
+            tags.append("[Tercero · IGTF 3%]")
+        elif cat_norm in ("OWN_TRANSFER", "CAPITAL_CONTRIBUTION"):
+            tags.append("[Propio · Exento IGTF]")
+        elif cat_norm == "OWNER_DRAW":
+            tags.append("[Retiro Personal 3.1.02]")
+        elif cat_norm == "DIRECT_INCOME":
+            tags.append("[Ingreso Directo 4.1.01]")
+        elif cat_norm == "BUSINESS_EXPENSE":
+            tags.append("[Gasto Negocio · 0% IGTF]")
+        elif cat_norm == "THIRD_PARTY_PAYMENT":
+            tags.append("[Pago Tercero Exento]")
+    elif transfer_scope == "THIRD_PARTY_PAYMENT":
+        if igtf_applicable is False:
+            tags.append("[Pago Tercero Exento]")
+        else:
+            tags.append("[Tercero · IGTF 3%]")
     elif transfer_scope == "SELF_TRANSFER":
         tags.append("[Propio · Exento IGTF]")
     if unit_cost_ves is not None and float(unit_cost_ves) > 0.0:
@@ -527,6 +613,9 @@ def compute_spe_biweekly_metrics(
     q1_adv = _d2(q1_gross_q * Decimal("0.01"))
     q2_adv = _d2(q2_gross_q * Decimal("0.01"))
 
+    taxpayer_type, form_code = classify_taxpayer_from_rif(tax_id)
+    spe_advance_applicable = (taxpayer_type == "JURIDICA") if spe_qualified is None else spe_qualified
+
     bcv_dec = Decimal(str(max(0.0, float(bcv_rate or 0.0))))
     igtf_usdt = Decimal("0.0000")
     igtf_ves_accum = Decimal("0.00")
@@ -534,10 +623,7 @@ def compute_spe_biweekly_metrics(
     for m in wallet_movements or []:
         if str(getattr(m, "asset", "") or "").upper() != "USDT":
             continue
-        if str(getattr(m, "status", "") or "").upper() not in ("COMPLETED", "SUCCESS"):
-            continue
-        scope = extract_wallet_transfer_scope(getattr(m, "note", None))
-        if scope != "THIRD_PARTY_PAYMENT":
+        if not resolve_wallet_igtf_taxable(m, spe_advance_applicable=spe_advance_applicable):
             continue
         amt_u = Decimal(str(float(getattr(m, "amount", 0.0) or 0.0)))
         igtf_usdt += amt_u
@@ -562,8 +648,6 @@ def compute_spe_biweekly_metrics(
 
     igtf_ves = _d2(igtf_ves_accum)
 
-    taxpayer_type, form_code = classify_taxpayer_from_rif(tax_id)
-    spe_advance_applicable = (taxpayer_type == "JURIDICA") if spe_qualified is None else spe_qualified
     eff_q1 = float(q1_adv) if spe_advance_applicable else 0.0
     eff_q2 = float(q2_adv) if spe_advance_applicable else 0.0
     eff_adv_total = float(_d2(Decimal(str(eff_q1)) + Decimal(str(eff_q2))))

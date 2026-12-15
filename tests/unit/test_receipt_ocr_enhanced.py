@@ -173,3 +173,102 @@ def test_process_and_save_voucher_with_enhanced_fields():
         assert saved.sender_phone == "0412-9988776"
         assert saved.bank_fee_ves == 4.5
         assert saved.total_debited_ves == 1504.5
+
+
+def test_ocr_classifies_pago_movil_from_phone_and_applies_same_bank_fee():
+    """Pago Móvil con teléfono detectado cobra 0.30% incluso en el mismo banco si no trae comisión impresa."""
+    pool = AIKeyPool(["test_key_1"])
+    ocr = BankReceiptOCR(key_pool=pool)
+
+    mock_llm_json = {
+        "bank_name": "Banesco",
+        "destination_bank": "Banesco",
+        "reference_number": "0134112233",
+        "amount_ves": 1000.0,
+        "bank_fee_ves": 0.0,
+        "sender_cedula": "V-12345678",
+        "sender_phone": "0414-7654321",
+        "concept": "Envío inmediato Banesco",
+        "date_time": "2026-12-10 10:15:00",
+        "payment_method": "",
+        "movement_type": "DEBIT",
+    }
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": json.dumps(mock_llm_json)}]}}]
+    }
+
+    with patch.object(ocr._client, "post", return_value=mock_resp):
+        dummy_img = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"
+        result = ocr.extract_from_image(dummy_img, mime_type="image/jpeg")
+
+        assert result.payment_method == "PAGO_MOVIL"
+        assert result.bank_fee_ves == 3.0
+
+
+def test_ocr_classifies_transferencia_from_account_and_zero_fee_same_bank_alias():
+    """Transferencia con cuenta destino (20 dígitos) y mismo banco (BDV = Banco de Venezuela) cobra 0%."""
+    pool = AIKeyPool(["test_key_1"])
+    ocr = BankReceiptOCR(key_pool=pool)
+
+    mock_llm_json = {
+        "bank_name": "BDV",
+        "destination_bank": "Banco de Venezuela",
+        "destination_account": "0102-0123-45-0000123456",
+        "reference_number": "0102998877",
+        "amount_ves": 2000.0,
+        "bank_fee_ves": 0.0,
+        "sender_name": "MARIA PEREZ",
+        "concept": "Operación a cuenta terceros",
+        "date_time": "2026-12-10 11:00:00",
+        "payment_method": "PAGO_MOVIL",
+        "movement_type": "DEBIT",
+    }
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": json.dumps(mock_llm_json)}]}}]
+    }
+
+    with patch.object(ocr._client, "post", return_value=mock_resp):
+        dummy_img = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"
+        result = ocr.extract_from_image(dummy_img, mime_type="image/jpeg")
+
+        assert result.payment_method == "TRANSFERENCIA"
+        assert result.bank_fee_ves == 0.0
+
+
+def test_ocr_interbank_transferencia_applies_030_fee_when_missing():
+    """Transferencia interbancaria sin comisión explícita evalúa 0.30% y normaliza el nombre del método."""
+    pool = AIKeyPool(["test_key_1"])
+    ocr = BankReceiptOCR(key_pool=pool)
+
+    mock_llm_json = {
+        "bank_name": "Banco de Venezuela",
+        "destination_bank": "Banesco",
+        "destination_account": "0134-0001-11-1234567890",
+        "reference_number": "0102445566",
+        "amount_ves": 2000.0,
+        "bank_fee_ves": 0.0,
+        "sender_name": "PEDRO GOMEZ",
+        "concept": "Transferencia otros bancos",
+        "date_time": "2026-12-10 12:00:00",
+        "payment_method": "Transferencia Bancaria",
+        "movement_type": "DEBIT",
+    }
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "candidates": [{"content": {"parts": [{"text": json.dumps(mock_llm_json)}]}}]
+    }
+
+    with patch.object(ocr._client, "post", return_value=mock_resp):
+        dummy_img = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00"
+        result = ocr.extract_from_image(dummy_img, mime_type="image/jpeg")
+
+        assert result.payment_method == "TRANSFERENCIA"
+        assert result.bank_fee_ves == 6.0

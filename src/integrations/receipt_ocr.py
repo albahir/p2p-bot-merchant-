@@ -19,6 +19,10 @@ from sqlalchemy.orm import Session
 from src.data.models import BankVoucher, Order
 from src.data.repositories import BankVoucherRepository, OrderRepository
 from src.integrations.ai_assistant import AIKeyPool
+from src.reporting.normalizers import (
+    classify_venezuelan_payment_method,
+    infer_venezuelan_bank_fee,
+)
 
 logger = logging.getLogger("bank_receipt_ocr")
 
@@ -27,15 +31,16 @@ Analiza la imagen adjunta y extrae la información en un formato JSON estricto c
 {
   "bank_name": "Nombre oficial del banco emisor u origen (ej. Banco de Venezuela, Banesco, Mercantil)",
   "destination_bank": "Nombre oficial del banco destino si aparece (ej. Banesco, Banco de Venezuela)",
+  "destination_account": "Número de cuenta bancaria destino (20 dígitos o enmascarada ****1234) si es Transferencia; null si es Pago Móvil",
   "reference_number": "Número de referencia bancaria o número de confirmación",
   "amount_ves": 0.0,
   "bank_fee_ves": 0.0,
   "sender_cedula": "Cédula o RIF del emisor si aparece (ej. V-12345678 o V12345678)",
   "sender_name": "Nombre del emisor o titular si aparece",
-  "sender_phone": "Teléfono del emisor o receptor si aparece (ej. 0414-1234567)",
+  "sender_phone": "Teléfono móvil del emisor o receptor si aparece (ej. 0414-1234567); null si es Transferencia sin teléfono",
   "concept": "Concepto, motivo o descripción de la transferencia o pago móvil",
   "date_time": "Fecha y hora del pago (ej. YYYY-MM-DD HH:MM:SS)",
-  "payment_method": "PAGO_MOVIL o TRANSFERENCIA",
+  "payment_method": "PAGO_MOVIL (si muestra teléfono 04xx, código banco/C2P o Pago Móvil sin cuenta de 20 dígitos) o TRANSFERENCIA (si muestra número de cuenta origen/destino, titular de cuenta o Transferencia)",
   "movement_type": "DEBIT (si es envío/débito) o CREDIT (si es recepción/crédito)"
 }
 Si algún dato no aparece claramente en el comprobante, déjalo como null o cadena vacía. Solo responde con el bloque JSON."""
@@ -58,6 +63,7 @@ class ReceiptExtractionResult:
     raw_text: str | None = None
     is_valid: bool = False
     error_message: str | None = None
+    destination_account: str | None = None
 
 
 class BankReceiptOCR:
@@ -145,22 +151,30 @@ class BankReceiptOCR:
                             bank_name = str(parsed.get("bank_name") or "Banco Desconocido").strip()
                             dest_bank_raw = parsed.get("destination_bank")
                             destination_bank = str(dest_bank_raw).strip() if dest_bank_raw else None
+                            dest_acct_raw = parsed.get("destination_account") or parsed.get("account_number")
+                            destination_account = str(dest_acct_raw).strip() if dest_acct_raw else None
                             concept = str(parsed.get("concept") or "").strip() or None
                             phone_raw = parsed.get("sender_phone") or parsed.get("phone_number")
                             sender_phone = str(phone_raw).strip() if phone_raw else None
-                            payment_method = str(parsed.get("payment_method") or "PAGO_MOVIL").upper()
                             movement_type = str(parsed.get("movement_type") or "DEBIT").upper()
+                            payment_method = classify_venezuelan_payment_method(
+                                raw_method=parsed.get("payment_method"),
+                                concept=concept,
+                                sender_phone=sender_phone,
+                                destination_account=destination_account,
+                                counterparty_name=parsed.get("sender_name"),
+                            )
 
                             fee_raw = parsed.get("bank_fee_ves")
-                            bank_fee = float(fee_raw) if fee_raw is not None else 0.0
-
-                            if bank_fee <= 0.0 and movement_type == "DEBIT" and amount_ves > 0:
-                                if destination_bank and destination_bank.lower() != bank_name.lower():
-                                    bank_fee = round(amount_ves * 0.003, 2)
-                                else:
-                                    bank_fee = 0.0
-                            elif movement_type == "CREDIT":
-                                bank_fee = 0.0
+                            explicit_fee = float(fee_raw) if fee_raw is not None else 0.0
+                            bank_fee = infer_venezuelan_bank_fee(
+                                amount_ves=amount_ves,
+                                explicit_fee_ves=explicit_fee,
+                                payment_method=payment_method,
+                                movement_type=movement_type,
+                                bank_name=bank_name,
+                                destination_bank=destination_bank,
+                            )
 
                             return ReceiptExtractionResult(
                                 bank_name=bank_name,
@@ -177,6 +191,7 @@ class BankReceiptOCR:
                                 movement_type=movement_type,
                                 raw_text=raw_text,
                                 is_valid=bool(ref_num and amount_ves > 0),
+                                destination_account=destination_account,
                             )
 
                     elif resp.status_code in (429, 403, 503):

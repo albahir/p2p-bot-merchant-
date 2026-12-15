@@ -12,7 +12,12 @@ from typing import Any, cast
 
 from src.data.models import BankVoucher, JournalEntry, Order
 from src.reporting.accounting_engine import LedgerSummary
-from src.reporting.islr_calculator import build_seniat_casillas, compute_islr_estimation
+from src.reporting.islr_calculator import (
+    build_seniat_casillas,
+    compute_islr_estimation,
+    is_user_spe_qualified,
+    is_wallet_movement_pending,
+)
 from src.reporting.tax_engine import TaxLot, TradeResult, compute_kardex_wallet_and_inventory_costs
 
 VET_TZ = timezone(timedelta(hours=-4))
@@ -86,9 +91,11 @@ class PDFReporter:
         cost_method: str = "FIFO",
         bcv_rate_by_date: dict[date, float] | None = None,
         prior_lots: list[TaxLot] | None = None,
+        spe_qualified: bool | None = None,
     ) -> str:
         """Construye un informe contable PDF 1.4 multipágina estructurado sin truncar asientos."""
         now_vet = datetime.now(VET_TZ).strftime("%Y-%m-%d %H:%M:%S VET")
+        _ = is_user_spe_qualified(self.rif, spe_qualified)
         results = tax_results or []
         order_list = orders or []
         period_label = period or (metadata.get("period") if metadata else None) or "Mes en curso"
@@ -245,7 +252,16 @@ class PDFReporter:
         usdt_orders = [
             o for o in completed_orders if str(getattr(o, "asset", "USDT") or "USDT").upper() == "USDT"
         ]
-        ingresos = round(sum(float(r.total_revenue_fiat) for r in results), 2)
+        ingresos_p2p = round(sum(float(r.total_revenue_fiat) for r in results), 2)
+        ingresos_directos = round(
+            sum(
+                float(e.credit) - float(e.debit)
+                for e in journal_entries
+                if str(e.account_code) == "4.1.01" and not getattr(e, "order_number", None) and not getattr(e, "voucher_id", None)
+            ),
+            2,
+        )
+        ingresos = round(ingresos_p2p + max(0.0, ingresos_directos), 2)
         costo_peps = round(sum(float(r.acquisition_cost_fiat) for r in results), 2)
         utilidad_bruta = round(ingresos - costo_peps, 2)
         comisiones_bin = round(sum(float(r.fee_fiat) for r in results), 2)
@@ -264,7 +280,11 @@ class PDFReporter:
                 2,
             )
         comisiones_bco = round(sum(float(e.debit) for e in journal_entries if e.account_code == "5.2.01"), 2)
-        neto_islr = round(utilidad_bruta - comisiones_bin - comisiones_bco, 2)
+        gastos_op_cripto = round(
+            sum(float(e.debit) - float(e.credit) for e in journal_entries if str(e.account_code) == "5.2.03"),
+            2,
+        )
+        neto_islr = round(utilidad_bruta - comisiones_bin - comisiones_bco - max(0.0, gastos_op_cripto), 2)
 
         draw_section_title(f"1. ESTADO DE RESULTADOS FISCAL (LISLR ART. 1, 4 Y 27 - METODO {cost_label})")
         er_headers = [
@@ -294,7 +314,7 @@ class PDFReporter:
         islr_est = compute_islr_estimation(
             gross_revenue_ves=ingresos,
             cost_of_sales_ves=costo_peps,
-            deductible_expenses_ves=comisiones_bin + comisiones_bco,
+            deductible_expenses_ves=comisiones_bin + comisiones_bco + max(0.0, gastos_op_cripto),
             tax_id=self.rif,
         )
         y -= 6.0
@@ -350,6 +370,7 @@ class PDFReporter:
             for m in (wallet_movements or [])
             if str(getattr(m, "asset", "") or "").upper() == "USDT"
             and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+            and not is_wallet_movement_pending(m)
         ]
         otros_ing_usdt_dec = sum(
             (Decimal(str(float(m.amount or 0.0))) for m in wm_usdt_tmp if str(m.movement_type or "").upper() == "DEPOSIT"),
@@ -486,10 +507,14 @@ class PDFReporter:
             0.0,
             round(sum(float(e.credit) - float(e.debit) for e in journal_entries if str(e.account_code) == "2.1.09"), 2),
         )
+        retiros_socio_3102 = round(
+            sum(float(e.debit) - float(e.credit) for e in journal_entries if str(e.account_code) == "3.1.02"),
+            2,
+        )
         total_activo = round(efectivo_bancos + inv_final_ves, 2)
         capital_inicial = round(float(initial_ves or 0.0) + init_usdt_cost, 2)
-        ajuste_conciliacion = round(total_activo - pasivo_pendiente - capital_inicial - neto_islr, 2)
-        total_pasivo_patrimonio = round(pasivo_pendiente + capital_inicial + neto_islr + ajuste_conciliacion, 2)
+        ajuste_conciliacion = round(total_activo - pasivo_pendiente - (capital_inicial - retiros_socio_3102) - neto_islr, 2)
+        total_pasivo_patrimonio = round(pasivo_pendiente + (capital_inicial - retiros_socio_3102) + neto_islr + ajuste_conciliacion, 2)
 
         y -= 10.0
         draw_section_title("2. ESTADO DE SITUACION FINANCIERA (BALANCE GENERAL - BA VEN-NIF 12)")

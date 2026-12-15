@@ -4,11 +4,14 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
 import { BankLogo } from "@/components/bank-logo";
+import { StatementImportModal } from "@/components/statement-import-modal";
 import {
   FiscalSummary,
   OrderItem,
   OrderListResponse,
   OrderSortBy,
+  StatementCommitResponse,
+  StatementPreviewResponse,
   User,
   VENEZUELAN_BANK_CATALOG,
   downloadOrdersExport,
@@ -16,6 +19,8 @@ import {
   getCurrentUser,
   getFiscalSummary,
   getOrders,
+  previewBankStatement,
+  reconcileOrphanVouchers,
   syncOrders,
   uploadOrdersFile,
 } from "@/lib/api";
@@ -23,7 +28,7 @@ import {
 type CostMethod = "FIFO" | "AVERAGE";
 type TradeFilter = "ALL" | "BUY" | "SELL";
 type StatusFilter = "COMPLETED" | "ALL" | "CANCELLED";
-type DatePreset = "ALL" | "TODAY" | "7D" | "30D" | "MONTH";
+type DatePreset = "ALL" | "TODAY" | "7D" | "30D" | "90D" | "180D" | "MONTH";
 
 const SYNC_WINDOWS = [
   { label: "7d", days: 7 },
@@ -77,12 +82,21 @@ function getVetDatePresetRange(preset: DatePreset): { from: string; to: string }
     const start = new Date(now.getTime() - 29 * 24 * 60 * 60 * 1000);
     return { from: formatVetDate(start), to: todayStr };
   }
+  if (preset === "90D") {
+    const start = new Date(now.getTime() - 89 * 24 * 60 * 60 * 1000);
+    return { from: formatVetDate(start), to: todayStr };
+  }
+  if (preset === "180D") {
+    const start = new Date(now.getTime() - 179 * 24 * 60 * 60 * 1000);
+    return { from: formatVetDate(start), to: todayStr };
+  }
   // MONTH: desde el día 1 del mes actual en hora VET (UTC-4)
   return { from: `${todayStr.slice(0, 7)}-01`, to: todayStr };
 }
 
 export default function OrdersPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const statementInputRef = useRef<HTMLInputElement>(null);
   const syncInFlightRef = useRef<boolean>(false);
   const initialUser = typeof window !== "undefined" ? getCurrentUser() : null;
   const initialOrdersRes =
@@ -124,6 +138,11 @@ export default function OrdersPage() {
   const [liveSyncing, setLiveSyncing] = useState<boolean>(false);
   const [lastLiveSyncAt, setLastLiveSyncAt] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [uploadingStatement, setUploadingStatement] = useState<boolean>(false);
+  const [statementProgress, setStatementProgress] = useState<string | null>(null);
+  const [statementPreview, setStatementPreview] = useState<StatementPreviewResponse | null>(null);
+  const [statementSourceFile, setStatementSourceFile] = useState<File | null>(null);
+  const [reconcilingBank, setReconcilingBank] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -361,13 +380,40 @@ export default function OrdersPage() {
         null,
         true
       );
+      const matchedPreset: DatePreset | null =
+        syncDays === 7
+          ? "7D"
+          : syncDays === 30
+          ? "30D"
+          : syncDays === 90
+          ? "90D"
+          : syncDays === 180
+          ? "180D"
+          : null;
+      const targetRange = matchedPreset ? getVetDatePresetRange(matchedPreset) : null;
+      const syncMsg =
+        res?.message ||
+        `Sincronización oficial Binance (${syncDays} días) completada.`;
       setFeedback({
         type: "success",
-        text:
-          res?.message ||
-          `Sincronización oficial Binance (${syncDays} días) completada.`,
+        text: matchedPreset
+          ? `${syncMsg} Vista calculada para los últimos ${syncDays} días.`
+          : syncMsg,
       });
-      await loadOrdersAndSummary({ fresh: true });
+      if (
+        matchedPreset &&
+        targetRange &&
+        (datePreset !== matchedPreset ||
+          dateFrom !== targetRange.from ||
+          dateTo !== targetRange.to)
+      ) {
+        setPage(1);
+        setDatePreset(matchedPreset);
+        setDateFrom(targetRange.from);
+        setDateTo(targetRange.to);
+      } else {
+        await loadOrdersAndSummary({ fresh: true });
+      }
     } catch (err: any) {
       setFeedback({
         type: "error",
@@ -403,6 +449,66 @@ export default function OrdersPage() {
     } finally {
       setIsUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  }
+
+  async function handleUploadBankStatement(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      setFeedback({
+        type: "error",
+        text: "El estado de cuenta supera el límite de 50 MB.",
+      });
+      if (statementInputRef.current) statementInputRef.current.value = "";
+      return;
+    }
+    setFeedback(null);
+    setUploadingStatement(true);
+    setStatementProgress("Leyendo estado de cuenta...");
+    try {
+      const previewRes = await previewBankStatement(file, {
+        onProgress: (p) => {
+          if (p.pagesTotal > 1 && p.pagesDone > 0) {
+            setStatementProgress(`${p.stage}: ${p.pagesDone}/${p.pagesTotal}`);
+          } else {
+            setStatementProgress(`${p.stage}...`);
+          }
+        },
+      });
+      setStatementSourceFile(file);
+      setStatementPreview(previewRes);
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo leer el estado de cuenta bancario.",
+      });
+    } finally {
+      setUploadingStatement(false);
+      setStatementProgress(null);
+      if (statementInputRef.current) statementInputRef.current.value = "";
+    }
+  }
+
+  async function handleAutoReconcileOrders() {
+    setFeedback(null);
+    setReconcilingBank(true);
+    try {
+      const res = await reconcileOrphanVouchers(48);
+      setFeedback({
+        type: "success",
+        text:
+          res?.message ||
+          `Auto-conciliación completada: ${res?.reconciled_count ?? 0} comprobante(s) vinculados.`,
+      });
+      await loadOrdersAndSummary({ fresh: true });
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "Error auto-conciliando comprobantes bancarios.",
+      });
+    } finally {
+      setReconcilingBank(false);
     }
   }
 
@@ -559,28 +665,78 @@ export default function OrdersPage() {
         <section className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3">
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
             <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
-              <span className="truncate">Ganancia ({costMethod === "AVERAGE" ? "Prom." : "PEPS"})</span>
+              <span className="truncate">Ganancia Bruta ({costMethod === "AVERAGE" ? "Prom." : "PEPS"})</span>
               <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-tertiary shrink-0">
                 trending_up
               </span>
             </div>
             <div
               className={`mt-1.5 sm:mt-2 text-base sm:text-xl font-mono font-bold tabular-nums truncate ${
-                (fiscalSummary?.net_profit_ves ?? 0) >= 0
+                (fiscalSummary?.gross_peps_profit_ves ?? 0) >= 0
                   ? "text-tertiary"
                   : "text-error"
               }`}
             >
               {fiscalSummary
-                ? `Bs. ${fiscalSummary.net_profit_ves.toLocaleString("es-VE", {
+                ? `Bs. ${(fiscalSummary.gross_peps_profit_ves ?? 0).toLocaleString("es-VE", {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
                   })}`
                 : "Bs. 0,00"}
             </div>
-            <div className="mt-0.5 sm:mt-1 text-[10px] sm:text-[11px] font-mono text-slate-400 tabular-nums truncate">
-              ≈ ${(fiscalSummary?.net_profit_usd ?? 0).toFixed(2)} USD BCV
+            <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] sm:text-[11px] font-mono tabular-nums">
+              <span className="text-slate-400">Utilidad Neta:</span>
+              <span
+                className={
+                  (fiscalSummary?.net_profit_ves ?? 0) >= 0
+                    ? "text-emerald-300 font-semibold"
+                    : "text-error font-semibold"
+                }
+              >
+                Bs.{" "}
+                {(fiscalSummary?.net_profit_ves ?? 0).toLocaleString("es-VE", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })}
+              </span>
+              <span className="text-slate-500">
+                (≈ ${(fiscalSummary?.net_profit_usd ?? 0).toFixed(2)} USD BCV)
+              </span>
             </div>
+            <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[10px] sm:text-[11px] font-mono tabular-nums">
+              <span className="text-slate-400">Ganancia Operativa Real:</span>
+              <span
+                className={
+                  (fiscalSummary?.net_operating_profit_usdt ?? 0) >= 0
+                    ? "text-tertiary font-semibold"
+                    : "text-error font-semibold"
+                }
+              >
+                {(fiscalSummary?.net_operating_profit_usdt ?? 0) >= 0 ? "+" : ""}
+                {(fiscalSummary?.net_operating_profit_usdt ?? 0).toLocaleString("es-VE", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 4,
+                })}{" "}
+                USDT
+              </span>
+            </div>
+            {(fiscalSummary?.orders_count ?? 0) > 0 && (
+              <div
+                className={`mt-1 text-[9px] sm:text-[10px] font-mono tabular-nums truncate ${
+                  (fiscalSummary?.reconciled_orders_count ?? 0) === 0
+                    ? "text-amber-300/90"
+                    : (fiscalSummary?.reconciled_orders_count ?? 0) < (fiscalSummary?.orders_count ?? 0)
+                    ? "text-slate-300"
+                    : "text-tertiary"
+                }`}
+              >
+                {(fiscalSummary?.reconciled_orders_count ?? 0) === 0
+                  ? "Solo Binance neto · Sin conciliación bancaria"
+                  : (fiscalSummary?.reconciled_orders_count ?? 0) < (fiscalSummary?.orders_count ?? 0)
+                  ? `Banco conciliado: ${fiscalSummary?.reconciled_orders_count}/${fiscalSummary?.orders_count} órdenes`
+                  : `Banco 100% conciliado (${fiscalSummary?.orders_count}/${fiscalSummary?.orders_count})`}
+              </div>
+            )}
           </div>
 
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
@@ -628,9 +784,21 @@ export default function OrdersPage() {
                 maximumFractionDigits: 2,
               })}
             </div>
+            <div className="mt-0.5 text-[9px] sm:text-[10px] font-mono text-slate-400 tabular-nums truncate">
+              Binance vta: Bs.{" "}
+              {(fiscalSummary?.sell_exchange_fees_ves ?? fiscalSummary?.exchange_fees_ves ?? 0).toLocaleString("es-VE", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}{" "}
+              · Banco: Bs.{" "}
+              {(fiscalSummary?.bank_fees_ves ?? 0).toLocaleString("es-VE", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
+            </div>
             {(fiscalSummary?.informative_cost_fees_ves ?? 0) > 0 && (
               <div className="mt-0.5 text-[9px] sm:text-[10px] font-mono text-slate-500 tabular-nums truncate">
-                Costo/Red (inf.): Bs.{" "}
+                Binance compra / red (en precio): Bs.{" "}
                 {(fiscalSummary?.informative_cost_fees_ves ?? 0).toLocaleString("es-VE", {
                   minimumFractionDigits: 2,
                   maximumFractionDigits: 2,
@@ -731,7 +899,7 @@ export default function OrdersPage() {
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   disabled={isUploading}
-                  className="col-span-2 sm:col-span-1 px-3 py-2 sm:py-1.5 rounded-lg bg-surface-container border border-[#1e2430] hover:border-primary-container/50 text-xs font-mono text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                  className="px-3 py-2 sm:py-1.5 rounded-lg bg-surface-container border border-[#1e2430] hover:border-primary-container/50 text-xs font-mono text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
                 >
                   <span className="material-symbols-outlined text-[16px] text-primary">
                     upload_file
@@ -741,6 +909,44 @@ export default function OrdersPage() {
                     <span className="hidden sm:inline">{isUploading ? "Importando..." : "Importar (.csv / .xlsx)"}</span>
                   </span>
                 </button>
+
+                {/* Importación directa de Estado de Cuenta Bancario para cargar comisiones reales */}
+                <input
+                  ref={statementInputRef}
+                  type="file"
+                  accept=".csv,.xlsx,.xls,.pdf,.png,.jpg,.jpeg,.webp"
+                  onChange={handleUploadBankStatement}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => statementInputRef.current?.click()}
+                  disabled={uploadingStatement}
+                  title="Sube tu estado de cuenta bancario (PDF, CSV, Excel o imagen) para cruzar transferencias y sumar las comisiones reales del banco a las órdenes de este período"
+                  className="px-3 py-2 sm:py-1.5 rounded-lg bg-secondary/15 border border-secondary/35 hover:bg-secondary/25 text-xs font-mono font-semibold text-secondary flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[16px]">account_balance</span>
+                  <span>
+                    {uploadingStatement
+                      ? statementProgress || "Leyendo banco..."
+                      : "Conciliar banco (.pdf/.csv)"}
+                  </span>
+                </button>
+
+                {(fiscalSummary?.unreconciled_orders_count ?? 0) > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleAutoReconcileOrders}
+                    disabled={reconcilingBank}
+                    title="Cruza automáticamente comprobantes bancarios ya subidos contra las órdenes pendientes del rango (±48h)"
+                    className="col-span-2 sm:col-span-1 px-2.5 py-2 sm:py-1.5 rounded-lg bg-surface-container border border-[#242c3b] hover:border-tertiary/40 text-xs font-mono text-slate-300 hover:text-white flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer"
+                  >
+                    <span className="material-symbols-outlined text-[15px] text-tertiary">
+                      link
+                    </span>
+                    <span>{reconcilingBank ? "Conciliando..." : "Auto-conciliar"}</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -920,13 +1126,15 @@ export default function OrdersPage() {
               <span className="text-[10px] font-mono uppercase tracking-wider text-slate-400">
                 Período (VET)
               </span>
-              <div className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] flex items-center text-[11px] font-mono">
+              <div className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] flex flex-wrap items-center text-[11px] font-mono">
                 {(
                   [
                     { id: "ALL", label: "Todo" },
                     { id: "TODAY", label: "Hoy" },
                     { id: "7D", label: "7d" },
                     { id: "30D", label: "30d" },
+                    { id: "90D", label: "90d" },
+                    { id: "180D", label: "180d" },
                     { id: "MONTH", label: "Mes" },
                   ] as const
                 ).map((p) => (
@@ -1048,6 +1256,33 @@ export default function OrdersPage() {
           </div>
         </section>
 
+        {(fiscalSummary?.has_missing_cost_basis || (fiscalSummary?.inventory_warnings?.length ?? 0) > 0) && (
+          <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 flex items-start gap-2">
+            <span className="material-symbols-outlined text-[16px] text-amber-400 shrink-0 mt-0.5">
+              warning
+            </span>
+            <div className="space-y-0.5">
+              <div className="font-semibold">
+                {fiscalSummary?.has_missing_cost_basis
+                  ? `${(fiscalSummary.uncovered_usdt ?? 0).toLocaleString("es-VE", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 4,
+                    })} USDT vendidos sin costo base (excluidos de la Ganancia Bruta PEPS)`
+                  : `Inventario previo incompleto en ${fiscalSummary?.inventory_warnings?.length} venta(s)`}
+                :
+              </div>
+              <div className="text-amber-200/80">
+                {fiscalSummary?.inventory_warnings?.[0] ? `${fiscalSummary.inventory_warnings[0]} ` : ""}
+                Importa tu historial CSV (365d+) desde Binance Web o configura tu saldo inicial en{" "}
+                <Link href="/accounting" className="underline text-amber-300">
+                  Contabilidad
+                </Link>{" "}
+                para completar la cola PEPS.
+              </div>
+            </div>
+          </div>
+        )}
+
         {statusFilter !== "COMPLETED" && (
           <div className="px-3.5 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-[11px] text-slate-400 flex items-center gap-2">
             <span className="material-symbols-outlined text-[15px] text-secondary shrink-0">info</span>
@@ -1135,6 +1370,13 @@ export default function OrdersPage() {
                         <div className="text-[10px] text-slate-400">
                           @ Bs. {o.unit_price.toFixed(2)}
                         </div>
+                        {o.fee_crypto > 0 &&
+                          o.effective_unit_price &&
+                          Math.abs(o.effective_unit_price - o.unit_price) > 0.005 && (
+                            <div className="text-[9px] text-primary">
+                              Efec. Bs. {o.effective_unit_price.toFixed(2)}
+                            </div>
+                          )}
                       </div>
                       <div>
                         <div className="text-[9px] text-slate-500 uppercase">Total VES</div>
@@ -1155,6 +1397,15 @@ export default function OrdersPage() {
                           {o.fee_crypto > 0
                             ? `${o.fee_crypto.toFixed(3)} ${o.asset}`
                             : `Bs. ${o.fee_fiat.toFixed(2)}`}
+                        </div>
+                        <div
+                          className={`text-[9px] mt-0.5 ${
+                            o.bank_reconciled ? "text-tertiary" : "text-slate-500"
+                          }`}
+                        >
+                          {o.bank_reconciled
+                            ? `Banco: Bs. ${(o.bank_fee_ves ?? 0).toFixed(2)}`
+                            : "Banco: sin conciliar"}
                         </div>
                       </div>
                     </div>
@@ -1234,7 +1485,14 @@ export default function OrdersPage() {
                           {o.crypto_amount.toFixed(2)} {o.asset}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
-                          Bs. {o.unit_price.toFixed(2)}
+                          <div>Bs. {o.unit_price.toFixed(2)}</div>
+                          {o.fee_crypto > 0 &&
+                            o.effective_unit_price &&
+                            Math.abs(o.effective_unit_price - o.unit_price) > 0.005 && (
+                              <div className="text-[10px] text-primary">
+                                Efec. Bs. {o.effective_unit_price.toFixed(2)}
+                              </div>
+                            )}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-white font-semibold">
                           Bs.{" "}
@@ -1247,9 +1505,20 @@ export default function OrdersPage() {
                           {o.bcv_rate > 0 ? `Bs. ${o.bcv_rate.toFixed(2)}` : "--"}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
-                          {o.fee_crypto > 0
-                            ? `${o.fee_crypto.toFixed(3)} USDT`
-                            : `Bs. ${o.fee_fiat.toFixed(2)}`}
+                          <div>
+                            {o.fee_crypto > 0
+                              ? `${o.fee_crypto.toFixed(3)} USDT`
+                              : `Bs. ${o.fee_fiat.toFixed(2)}`}
+                          </div>
+                          <div
+                            className={`text-[10px] ${
+                              o.bank_reconciled ? "text-tertiary" : "text-slate-500"
+                            }`}
+                          >
+                            {o.bank_reconciled
+                              ? `Banco: Bs. ${(o.bank_fee_ves ?? 0).toFixed(2)}`
+                              : "Sin conciliar"}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-right">
                           <span
@@ -1304,6 +1573,27 @@ export default function OrdersPage() {
           </div>
         </section>
       </div>
+
+      <StatementImportModal
+        isOpen={Boolean(statementPreview)}
+        preview={statementPreview}
+        sourceFile={statementSourceFile}
+        onClose={() => {
+          setStatementPreview(null);
+          setStatementSourceFile(null);
+        }}
+        onPreviewUpdated={(updated) => setStatementPreview(updated)}
+        onCommitted={async (res: StatementCommitResponse) => {
+          setStatementPreview(null);
+          setStatementSourceFile(null);
+          setFeedback({
+            type: "success",
+            text: `Estado bancario (${res.bank_name}) conciliado: ${res.matched_orders} orden(es) Binance vinculada(s) y ${res.bank_fees_recorded} comisión(es) cargada(s) a tus ganancias.`,
+          });
+          await loadOrdersAndSummary({ fresh: true });
+        }}
+        onError={(msg) => setFeedback({ type: "error", text: msg })}
+      />
     </AppShell>
   );
 }

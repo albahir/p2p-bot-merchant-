@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from datetime import UTC, date, datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
@@ -43,9 +44,18 @@ from src.reporting.accounting_engine import AccountingEngine
 from src.reporting.bcv_history_service import BCVHistoryService
 from src.reporting.excel_reporter import ExcelReporter
 from src.reporting.islr_calculator import (
+    WALLET_DEPOSIT_CATEGORIES,
+    WALLET_WITHDRAWAL_CATEGORIES,
     build_wallet_movement_note,
+    enforce_wallet_igtf_rule,
     extract_wallet_transfer_scope,
     extract_wallet_unit_cost_ves,
+    is_user_spe_qualified,
+    is_wallet_movement_pending,
+)
+from src.reporting.normalizers import (
+    classify_venezuelan_payment_method,
+    infer_venezuelan_bank_fee,
 )
 from src.reporting.pdf_reporter import PDFReporter
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
@@ -134,6 +144,7 @@ class PeriodConfigResponse(BaseModel):
     actual_final_banks: dict[str, float] | None = None
     bcv_day1_rate: float = 0.0
     orders_count_in_period: int = 0
+    pending_classification_count: int = 0
 
 
 class PeriodConfigUpdateRequest(BaseModel):
@@ -253,6 +264,11 @@ def get_period_config(
     if uid is not None:
         orders_q = orders_q.filter(Order.user_id == uid)
     orders_count = orders_q.count()
+    pending_count = WalletMovementRepository(db, user_id=uid).count_pending_in_period(
+        start_date=start_utc,
+        end_date=end_utc,
+        user_id=uid,
+    )
 
     user_prefs = list(getattr(current_user, "preferred_banks", []) or [])
     base_banks: dict[str, float] = {b: 0.0 for b in user_prefs}
@@ -275,6 +291,7 @@ def get_period_config(
             actual_final_banks=row.actual_final_banks,
             bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
             orders_count_in_period=orders_count,
+            pending_classification_count=pending_count,
         )
 
     # Arrastre automático desde el mes inmediatamente anterior
@@ -300,6 +317,7 @@ def get_period_config(
             actual_final_banks=None,
             bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
             orders_count_in_period=orders_count,
+            pending_classification_count=pending_count,
         )
 
     prev_snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == prev_period)
@@ -325,6 +343,7 @@ def get_period_config(
             actual_final_banks=None,
             bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
             orders_count_in_period=orders_count,
+            pending_classification_count=pending_count,
         )
 
     # Mes 1: fallback al perfil de bancos del usuario
@@ -345,6 +364,7 @@ def get_period_config(
         actual_final_banks=None,
         bcv_day1_rate=round(float(bcv_day1 or 0.0), 4),
         orders_count_in_period=orders_count,
+        pending_classification_count=pending_count,
     )
 
 
@@ -369,6 +389,30 @@ def save_period_config(
     )
 
     row = _get_period_balance_row(db, uid, period)
+    if payload.mark_closed is True:
+        eff_cutoff_for_close = (
+            clean_cutoff
+            if "cutoff_start_date" in payload.model_fields_set
+            else (cast(date | None, row.cutoff_start_date) if row is not None else None)
+        )
+        close_start_utc, close_end_utc = _period_vet_bounds_utc(
+            payload.year,
+            payload.month,
+            eff_cutoff_for_close,
+        )
+        pending_count = WalletMovementRepository(db, user_id=uid).count_pending_in_period(
+            start_date=close_start_utc,
+            end_date=close_end_utc,
+            user_id=uid,
+        )
+        if pending_count > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"No se puede cerrar el período {period}: hay {pending_count} movimiento(s) cripto "
+                    "pendiente(s) por clasificar fiscalmente."
+                ),
+            )
     if row is None:
         row = AccountingPeriodBalance(
             user_id=uid,
@@ -823,7 +867,7 @@ def _build_accounting_export_context(
 
     all_orders = order_repo.list_completed(user_id=uid)
     period_orders = [o for o in all_orders if _in_period_bounds(cast(datetime | None, o.created_at))]
-    wallet_movements = wallet_repo.list_by_period(start_date=start_dt, end_date=end_dt, user_id=uid)
+    wallet_movements = wallet_repo.list_completed(start_date=start_dt, end_date=end_dt, user_id=uid)
 
     bcv_vals = [float(o.bcv_rate) for o in period_orders if float(o.bcv_rate or 0.0) > 0]
     bcv_rate = bcv_vals[-1] if bcv_vals else (period_cfg.bcv_day1_rate if period_cfg.bcv_day1_rate > 0 else None)
@@ -888,7 +932,7 @@ def _build_accounting_export_context(
             bcv_rate_by_date=bcv_map or None,
         )
     else:
-        all_wm = wallet_repo.list_by_period(start_date=datetime(2020, 1, 1), end_date=end_dt, user_id=uid)
+        all_wm = wallet_repo.list_completed(start_date=datetime(2020, 1, 1), end_date=end_dt, user_id=uid)
         for m in all_wm:
             if not getattr(m, "timestamp", None):
                 continue
@@ -993,6 +1037,7 @@ def export_accounting_excel(
         tcmv_rate=ctx["tcmv_rate"],
         bcv_rate_by_date=ctx.get("bcv_rate_by_date"),
         prior_lots=ctx.get("prior_lots"),
+        spe_qualified=getattr(current_user, "spe_qualified", None),
     )
 
     return FileResponse(
@@ -1037,6 +1082,7 @@ def export_accounting_pdf(
         cost_method=ctx["cost_method"],
         bcv_rate_by_date=ctx.get("bcv_rate_by_date"),
         prior_lots=ctx.get("prior_lots"),
+        spe_qualified=getattr(current_user, "spe_qualified", None),
     )
 
     return FileResponse(
@@ -1159,7 +1205,17 @@ def create_manual_voucher(
         )
 
     mov_type = payload.movement_type.strip().upper()
-    pay_method = payload.payment_method.strip().upper() or "PAGO_MOVIL"
+    raw_pay_method = payload.payment_method.strip().upper() or "PAGO_MOVIL"
+    pay_method = (
+        "INTERBANK"
+        if raw_pay_method == "INTERBANK"
+        else classify_venezuelan_payment_method(
+            raw_method=raw_pay_method,
+            concept=payload.concept,
+            sender_phone=getattr(payload, "sender_phone", None),
+            counterparty_name=payload.sender_name,
+        )
+    )
     amount = round(float(payload.amount_ves), 2)
     action_kind = payload.action
 
@@ -1170,13 +1226,15 @@ def create_manual_voucher(
         fee_ves = round(float(payload.bank_fee_ves or 0.0), 2)
     elif payload.bank_fee_ves is not None:
         fee_ves = round(float(payload.bank_fee_ves), 2)
-    elif mov_type == "DEBIT" and (
-        pay_method in ("PAGO_MOVIL", "INTERBANK")
-        or (payload.destination_bank and payload.destination_bank.strip().lower() != payload.bank_name.strip().lower())
-    ):
-        fee_ves = round(amount * 0.003, 2)
     else:
-        fee_ves = 0.0
+        fee_ves = infer_venezuelan_bank_fee(
+            amount_ves=amount,
+            explicit_fee_ves=None,
+            payment_method=pay_method,
+            movement_type=mov_type,
+            bank_name=payload.bank_name,
+            destination_bank=payload.destination_bank,
+        )
 
     total_debited = (
         amount
@@ -1680,6 +1738,16 @@ _BINANCE_PAY_SYNC_COOLDOWN: dict[int, float] = {}
 _BINANCE_PAY_COOLDOWN_SECONDS = 60.0
 
 
+WalletFiscalCategory = Literal[
+    "OWN_TRANSFER",
+    "CAPITAL_CONTRIBUTION",
+    "DIRECT_INCOME",
+    "BUSINESS_EXPENSE",
+    "THIRD_PARTY_PAYMENT",
+    "OWNER_DRAW",
+]
+
+
 class WalletMovementItemResponse(BaseModel):
     id: int
     movement_type: Literal["DEPOSIT", "WITHDRAWAL"]
@@ -1692,6 +1760,9 @@ class WalletMovementItemResponse(BaseModel):
     txid: str | None = None
     status: str
     date_vet: str
+    classification_status: Literal["PENDING", "CLASSIFIED"] = "CLASSIFIED"
+    fiscal_category: WalletFiscalCategory | None = None
+    igtf_applicable: bool = False
     transfer_scope: Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"] = "UNCLASSIFIED"
     unit_cost_ves: float | None = None
 
@@ -1706,7 +1777,16 @@ class CreateWalletMovementRequest(BaseModel):
     note: str | None = Field(default=None, max_length=255)
     date_vet: str | None = Field(default=None, description="Fecha VET YYYY-MM-DD (por defecto hoy VET)")
     transfer_scope: Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"] = "UNCLASSIFIED"
+    fiscal_category: WalletFiscalCategory | None = None
+    igtf_applicable: bool | None = None
     unit_cost_ves: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0)
+
+
+class ClassifyWalletMovementRequest(BaseModel):
+    fiscal_category: WalletFiscalCategory
+    igtf_applicable: bool | None = None
+    unit_cost_ves: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0)
+    note: str | None = Field(default=None, max_length=255)
 
 
 class SyncBinancePayRequest(BaseModel):
@@ -1726,6 +1806,7 @@ class SyncBinancePayResponse(BaseModel):
     pay_out_count: int = 0
     deposits_count: int = 0
     withdrawals_count: int = 0
+    pending_classification_count: int = 0
     warnings: list[str] = Field(default_factory=list)
 
 
@@ -1737,9 +1818,30 @@ def _serialize_wallet_movement(m: WalletMovement) -> WalletMovementItemResponse:
     m_type_raw = str(m.movement_type or "DEPOSIT").upper()
     m_type: Literal["DEPOSIT", "WITHDRAWAL"] = "WITHDRAWAL" if m_type_raw == "WITHDRAWAL" else "DEPOSIT"
     raw_note = str(m.note) if m.note else None
-    scope = cast(
-        Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"],
-        extract_wallet_transfer_scope(raw_note),
+    cls_status_raw = str(getattr(m, "classification_status", None) or "CLASSIFIED").strip().upper()
+    cls_status: Literal["PENDING", "CLASSIFIED"] = "PENDING" if cls_status_raw == "PENDING" else "CLASSIFIED"
+    raw_cat = str(getattr(m, "fiscal_category", None) or "").strip().upper() or None
+    fiscal_cat = cast(WalletFiscalCategory | None, raw_cat)
+    igtf_flag = bool(getattr(m, "igtf_applicable", False))
+    if cls_status == "PENDING":
+        scope: Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"] = "UNCLASSIFIED"
+    elif fiscal_cat is not None:
+        if fiscal_cat in ("OWN_TRANSFER", "CAPITAL_CONTRIBUTION"):
+            scope = "SELF_TRANSFER"
+        elif igtf_flag or fiscal_cat == "THIRD_PARTY_PAYMENT":
+            scope = "THIRD_PARTY_PAYMENT"
+        else:
+            scope = "UNCLASSIFIED"
+    else:
+        scope = cast(
+            Literal["UNCLASSIFIED", "SELF_TRANSFER", "THIRD_PARTY_PAYMENT"],
+            extract_wallet_transfer_scope(raw_note),
+        )
+    col_unit_cost = getattr(m, "unit_cost_ves", None)
+    eff_unit_cost = (
+        float(col_unit_cost)
+        if (col_unit_cost is not None and float(col_unit_cost) > 0.0)
+        else extract_wallet_unit_cost_ves(raw_note)
     )
     return WalletMovementItemResponse(
         id=int(cast(int, m.id)),
@@ -1753,8 +1855,11 @@ def _serialize_wallet_movement(m: WalletMovement) -> WalletMovementItemResponse:
         txid=str(m.txid) if m.txid else None,
         status=str(m.status or "COMPLETED"),
         date_vet=vet_str,
+        classification_status=cls_status,
+        fiscal_category=fiscal_cat,
+        igtf_applicable=igtf_flag,
         transfer_scope=scope,
-        unit_cost_ves=extract_wallet_unit_cost_ves(raw_note),
+        unit_cost_ves=eff_unit_cost,
     )
 
 
@@ -1797,10 +1902,47 @@ def create_wallet_movement(
     else:
         ts_utc = datetime.now(UTC).replace(tzinfo=None)
 
+    if payload.fiscal_category is not None:
+        valid_cats = WALLET_DEPOSIT_CATEGORIES if payload.movement_type == "DEPOSIT" else WALLET_WITHDRAWAL_CATEGORIES
+        if payload.fiscal_category not in valid_cats:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Categoría fiscal '{payload.fiscal_category}' inválida para movimiento {payload.movement_type}.",
+            )
+        eff_category: str = payload.fiscal_category
+    elif payload.movement_type == "DEPOSIT":
+        eff_category = "OWN_TRANSFER"
+    elif payload.transfer_scope == "THIRD_PARTY_PAYMENT":
+        eff_category = "THIRD_PARTY_PAYMENT"
+    else:
+        eff_category = "OWN_TRANSFER"
+
+    user_is_spe = is_user_spe_qualified(
+        tax_id=getattr(current_user, "tax_id", None),
+        spe_qualified=getattr(current_user, "spe_qualified", None),
+    )
+    req_igtf = (
+        payload.igtf_applicable
+        if payload.igtf_applicable is not None
+        else (
+            payload.transfer_scope == "THIRD_PARTY_PAYMENT"
+            or eff_category in ("THIRD_PARTY_PAYMENT", "BUSINESS_EXPENSE")
+        )
+    )
+    resolved_igtf = enforce_wallet_igtf_rule(eff_category, req_igtf, is_spe=user_is_spe)
+    unit_cost_val = (
+        float(payload.unit_cost_ves)
+        if (payload.movement_type == "DEPOSIT" and payload.unit_cost_ves is not None and float(payload.unit_cost_ves) > 0.0)
+        else None
+    )
+    unit_cost_dec = Decimal(str(round(unit_cost_val, 8))) if unit_cost_val is not None else None
+
     combined_note = build_wallet_movement_note(
         payload.note,
         transfer_scope=payload.transfer_scope,
-        unit_cost_ves=payload.unit_cost_ves,
+        unit_cost_ves=unit_cost_val,
+        fiscal_category=eff_category,
+        igtf_applicable=resolved_igtf,
     )
 
     txid = f"u{uid or 0}:MAN:{uuid.uuid4().hex[:16]}"
@@ -1815,6 +1957,10 @@ def create_wallet_movement(
         address=(payload.counterparty or "").strip()[:128] or None,
         note=combined_note,
         status="COMPLETED",
+        classification_status="CLASSIFIED",
+        fiscal_category=eff_category,
+        igtf_applicable=resolved_igtf,
+        unit_cost_ves=unit_cost_dec,
         timestamp=ts_utc,
     )
     repo = WalletMovementRepository(db, user_id=uid)
@@ -1827,7 +1973,7 @@ def create_wallet_movement(
     try:
         saved = repo.create(mov, auto_commit=False)
         db.flush()
-        eng.record_wallet_movement(saved, unit_cost_ves=payload.unit_cost_ves, auto_commit=False)
+        eng.record_wallet_movement(saved, unit_cost_ves=unit_cost_val, auto_commit=False)
         db.flush()
         eng.reconcile_retroactive_sell_adjustments(dt_vet_saved.year, dt_vet_saved.month, auto_commit=False)
         db.commit()
@@ -1836,6 +1982,101 @@ def create_wallet_movement(
         db.rollback()
         raise
     return _serialize_wallet_movement(saved)
+
+
+@router.patch("/wallet-movements/{movement_id}/classify", response_model=WalletMovementItemResponse)
+def classify_wallet_movement(
+    movement_id: int,
+    payload: ClassifyWalletMovementRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+) -> WalletMovementItemResponse:
+    """Clasifica fiscalmente un movimiento cripto PENDING y lo asienta en el Libro Diario SHA-256."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    repo = WalletMovementRepository(db, user_id=uid)
+    row = repo.get_by_id(movement_id, user_id=uid)
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Movimiento de billetera no encontrado.",
+        )
+
+    if not is_wallet_movement_pending(row):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Este movimiento ya fue clasificado y asentado en el Libro Diario SHA-256; "
+                "no puede editarse directamente."
+            ),
+        )
+
+    m_type = str(row.movement_type or "DEPOSIT").upper()
+    valid_cats = WALLET_DEPOSIT_CATEGORIES if m_type == "DEPOSIT" else WALLET_WITHDRAWAL_CATEGORIES
+    if payload.fiscal_category not in valid_cats:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"La categoría '{payload.fiscal_category}' no es válida para movimientos de tipo {m_type}.",
+        )
+
+    vet_tz = timezone(timedelta(hours=-4))
+    raw_ts = cast(datetime | None, row.timestamp) or datetime.now(UTC)
+    dt_vet = (raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts).astimezone(vet_tz)
+    period_str = f"{dt_vet.year:04d}-{dt_vet.month:02d}"
+    period_row = _get_period_balance_row(db, uid, period_str)
+    snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == period_str)
+    if uid is not None:
+        snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == uid)
+    if (period_row is not None and bool(period_row.is_closed)) or snap_q.first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"El período fiscal {period_str} está cerrado; no se pueden clasificar movimientos en él.",
+        )
+
+    user_is_spe = is_user_spe_qualified(
+        tax_id=getattr(current_user, "tax_id", None),
+        spe_qualified=getattr(current_user, "spe_qualified", None),
+    )
+    resolved_igtf = enforce_wallet_igtf_rule(
+        payload.fiscal_category,
+        payload.igtf_applicable,
+        is_spe=user_is_spe,
+    )
+    unit_cost_val = (
+        float(payload.unit_cost_ves)
+        if (m_type == "DEPOSIT" and payload.unit_cost_ves is not None and float(payload.unit_cost_ves) > 0.0)
+        else None
+    )
+    unit_cost_dec = Decimal(str(round(unit_cost_val, 8))) if unit_cost_val is not None else None
+
+    base_note = payload.note.strip() if (payload.note and payload.note.strip()) else (str(row.note) if row.note else None)
+    row_obj: Any = row
+    row_obj.classification_status = "CLASSIFIED"
+    row_obj.fiscal_category = payload.fiscal_category
+    row_obj.igtf_applicable = resolved_igtf
+    row_obj.unit_cost_ves = unit_cost_dec
+    row_obj.note = build_wallet_movement_note(
+        base_note,
+        unit_cost_ves=unit_cost_val,
+        fiscal_category=payload.fiscal_category,
+        igtf_applicable=resolved_igtf,
+    )
+
+    eng = AccountingEngine(db=db, user_id=uid)
+    try:
+        BCVHistoryService(db).seed_historical_rates_if_missing()
+    except (RuntimeError, ValueError, OSError):
+        pass
+    try:
+        db.flush()
+        eng.record_wallet_movement(row, unit_cost_ves=unit_cost_val, auto_commit=False)
+        db.flush()
+        eng.reconcile_retroactive_sell_adjustments(dt_vet.year, dt_vet.month, auto_commit=False)
+        db.commit()
+        db.refresh(row)
+    except Exception:
+        db.rollback()
+        raise
+    return _serialize_wallet_movement(row)
 
 
 @router.post("/adjust-retroactive-costs")
@@ -2009,7 +2250,6 @@ def sync_binance_pay_movements(
 
     repo = WalletMovementRepository(db, user_id=uid or None)
     inserted = 0
-    inserted_movs: list[WalletMovement] = []
     existing = 0
     pay_in_count = 0
     pay_out_count = 0
@@ -2112,10 +2352,13 @@ def sync_binance_pay_movements(
             address=counterparty[:128] or None,
             note=note_str[:255],
             status="COMPLETED",
+            classification_status="PENDING",
+            fiscal_category=None,
+            igtf_applicable=False,
+            unit_cost_ves=None,
             timestamp=ts_utc,
         )
-        saved_pay = repo.create(mov, auto_commit=False)
-        inserted_movs.append(saved_pay)
+        repo.create(mov, auto_commit=False)
         inserted += 1
         if mov_type == "DEPOSIT":
             pay_in_count += 1
@@ -2164,10 +2407,13 @@ def sync_binance_pay_movements(
             address=addr,
             note=f"Depósito Binance ({net_name})"[:255],
             status="COMPLETED",
+            classification_status="PENDING",
+            fiscal_category=None,
+            igtf_applicable=False,
+            unit_cost_ves=None,
             timestamp=ts_utc,
         )
-        saved_pay = repo.create(mov, auto_commit=False)
-        inserted_movs.append(saved_pay)
+        repo.create(mov, auto_commit=False)
         inserted += 1
         deposits_count += 1
 
@@ -2213,40 +2459,36 @@ def sync_binance_pay_movements(
             address=addr,
             note=f"Salida / Retiro Binance ({net_name})"[:255],
             status="COMPLETED",
+            classification_status="PENDING",
+            fiscal_category=None,
+            igtf_applicable=False,
+            unit_cost_ves=None,
             timestamp=ts_utc,
         )
-        saved_pay = repo.create(mov, auto_commit=False)
-        inserted_movs.append(saved_pay)
+        repo.create(mov, auto_commit=False)
         inserted += 1
         withdrawals_count += 1
 
-    eng = AccountingEngine(db=db, user_id=uid or None)
     try:
-        db.flush()
-        period_movs = repo.list_by_period(start_date=start_dt, end_date=end_dt, user_id=uid or None)
-        seen_mov_ids = {int(m.id) for m in period_movs if getattr(m, "id", None) is not None}
-        all_to_post = list(period_movs) + [
-            m for m in inserted_movs if getattr(m, "id", None) not in seen_mov_ids
-        ]
-        for m_ins in sorted(
-            all_to_post, key=lambda x: cast(datetime, x.timestamp or datetime.now(UTC))
-        ):
-            eng.record_wallet_movement(m_ins, auto_commit=False)
-            db.flush()
-        eng.reconcile_retroactive_sell_adjustments(payload.year, payload.month, auto_commit=False)
         db.commit()
     except Exception:
         db.rollback()
         raise
 
+    pending_count = repo.count_pending_in_period(
+        start_date=start_dt,
+        end_date=end_dt,
+        user_id=uid or None,
+    )
+
     pay_count = pay_in_count + pay_out_count
     total_fetched = len(raw_items) + len(raw_deposits) + len(raw_withdrawals)
     if total_fetched > 0:
         msg_str = (
-            f"Binance sincronizado: {inserted} nuevo(s) "
+            f"Binance sincronizado: {inserted} nuevo(s) en bandeja PENDING "
             f"(Pay entrada: {pay_in_count}, Pay salida: {pay_out_count}, "
             f"Depósitos: {deposits_count}, Salidas/Retiros: {withdrawals_count}), "
-            f"{existing} ya registrado(s)."
+            f"{existing} ya registrado(s). Pendientes por clasificar: {pending_count}."
         )
         if sync_warnings:
             msg_str += f" · Advertencias: {' · '.join(sync_warnings)}"
@@ -2266,5 +2508,6 @@ def sync_binance_pay_movements(
         pay_out_count=pay_out_count,
         deposits_count=deposits_count,
         withdrawals_count=withdrawals_count,
+        pending_classification_count=pending_count,
         warnings=sync_warnings,
     )
