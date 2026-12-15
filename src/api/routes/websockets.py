@@ -11,6 +11,8 @@ from typing import Any
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from src.core.panel_collector import CanonicalKey, PanelSub, build_panel_sub_from_spec
+
 logger = logging.getLogger("api_websockets")
 
 router = APIRouter(tags=["WebSockets"])
@@ -96,6 +98,15 @@ class ConnectionManager:
             self.panel_subscriptions[websocket] = sanitized
         else:
             self.panel_subscriptions.pop(websocket, None)
+
+    def collect_active_subscribers(self) -> dict[CanonicalKey, list[PanelSub]]:
+        """Agrupa todas las suscripciones de paneles activas por su CanonicalKey mínima."""
+        grouped: dict[CanonicalKey, list[PanelSub]] = {}
+        for ws_conn, specs in list(self.panel_subscriptions.items()):
+            for spec in specs:
+                sub = build_panel_sub_from_spec(spec, ws_conn)
+                grouped.setdefault(sub.canonical_key, []).append(sub)
+        return grouped
 
     def is_panel_broadcaster_running(self) -> bool:
         """Indica si el bucle periódico de difusión de paneles está activo."""
