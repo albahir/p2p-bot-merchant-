@@ -2,11 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+import httpx
+
 if TYPE_CHECKING:
     from fastapi import WebSocket
+
+# TODO iteración 2: leer del spec cuando se soporten múltiples pares
+DEFAULT_ASSET = "USDT"
+DEFAULT_FIAT = "VES"
+DEFAULT_TRADE_TYPE = "BUY"
+
+MIN_RESULTS_THRESHOLD: int = int(os.getenv("MIN_RESULTS_THRESHOLD", "5"))
+HIGH_AMOUNT_THRESHOLD: int = int(os.getenv("ESCAPE_TRANS_AMOUNT_THRESHOLD", "500000"))
 
 
 # Nota de iteración 2: si escape_rate > 30%, promover `pay_types` (traducidos vía
@@ -96,10 +109,10 @@ def _ad_matches_bank(ad_banks: Any, target_bank: str | None) -> bool:
 
 def build_panel_sub_from_spec(spec: dict[str, Any], websocket: WebSocket) -> PanelSub:
     """Construye PanelSub (CanonicalKey mínima + PanelFilters) desde una suscripción WS actual."""
-    asset = str(spec.get("asset") or "USDT").strip().upper() or "USDT"
-    fiat = str(spec.get("fiat") or "VES").strip().upper() or "VES"
-    raw_side = str(spec.get("trade_type") or "BUY").strip().upper()
-    trade_type = "SELL" if raw_side == "SELL" else "BUY"
+    asset = str(spec.get("asset") or DEFAULT_ASSET).strip().upper() or DEFAULT_ASSET
+    fiat = str(spec.get("fiat") or DEFAULT_FIAT).strip().upper() or DEFAULT_FIAT
+    raw_side = str(spec.get("trade_type") or DEFAULT_TRADE_TYPE).strip().upper()
+    trade_type = "SELL" if raw_side == "SELL" else DEFAULT_TRADE_TYPE
 
     raw_rows = int(spec.get("rows") or 10)
     safe_rows = max(1, min(raw_rows, 20))
@@ -127,13 +140,7 @@ def build_panel_sub_from_spec(spec: dict[str, Any], websocket: WebSocket) -> Pan
     sort_by = str(spec.get("sort_by") or "price").strip().lower() or "price"
     panel_id = str(spec.get("panel_id") or "").strip() or "panel-1"
 
-    filters_strict = bool(
-        amount_ves > 0.0
-        or norm_bank is not None
-        or merchant_only
-        or hide_promoted
-        or max_time_min is not None
-    )
+    filters_strict = (norm_bank is not None) or merchant_only or (max_time_min is not None)
 
     return PanelSub(
         panel_id=panel_id,
@@ -215,3 +222,50 @@ def apply_panel_filters(
         filtered = [*promo, *organic]
 
     return filtered
+
+
+class PanelCollector:
+    """Singleton asíncrono encargado de recolectar libros P2P deduplicados (Paso 1: ciclo de vida y loop binding)."""
+
+    _instance: PanelCollector | None = None
+    _instance_lock = threading.Lock()
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._clients: dict[str, httpx.AsyncClient] = {}
+
+    @classmethod
+    def get_instance(cls) -> PanelCollector:
+        """Retorna la instancia singleton del colector."""
+        if cls._instance is None:
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = cls()
+        return cls._instance
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        """Restablece la instancia singleton (solo para tests)."""
+        with cls._instance_lock:
+            cls._instance = None
+
+    def _assert_same_loop(self) -> None:
+        running_loop = asyncio.get_running_loop()
+        if self._loop is None:
+            raise RuntimeError("PanelCollector must be started before lazy initialization")
+        if running_loop is not self._loop:
+            raise RuntimeError("PanelCollector initialized on different event loop")
+
+    async def startup(self) -> None:
+        """Enlaza el colector al event loop actual de FastAPI."""
+        running_loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not running_loop:
+            raise RuntimeError("PanelCollector initialized on different event loop")
+        self._loop = running_loop
+
+    async def aclose(self) -> None:
+        """Cierra todos los AsyncClient activos antes de reset_instance()."""
+        for client in list(self._clients.values()):
+            await client.aclose()
+        self._clients.clear()
+        self._loop = None
