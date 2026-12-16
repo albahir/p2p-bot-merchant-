@@ -215,6 +215,8 @@ _BANK_FEE_KEYWORDS: tuple[str, ...] = (
     "IVA COMISION",
     "PORTES",
     "EMISION EDO",
+    "EMISION DE ESTADO",
+    "EMISION ESTADO",
 )
 _COMIS_ABBREV_RE = re.compile(r"\bCOMIS[.,]?\b")
 
@@ -594,6 +596,7 @@ def _is_personal_or_non_p2p_expense(concept: str) -> bool:
         "COMPRA POS",
         "COMPRA EN PUNTO",
         "TARJETA DE DEBITO",
+        "TARJETA DE DEB",
         "PUNTO DE VENTA",
         "CANAL SMS",
         "USO DEL CANAL",
@@ -602,9 +605,13 @@ def _is_personal_or_non_p2p_expense(concept: str) -> bool:
         "PAGO DE SERVICIO",
         "PAGO SERVICIO",
         "PAGO CANTV",
-        "RECARGA MOVISTAR",
-        "RECARGA DIGITEL",
-        "RECARGA MOVILNET",
+        "CANTV",
+        "MOVISTAR",
+        "DIGITEL",
+        "MOVILNET",
+        "PREPAGO",
+        "POSPAGO",
+        "INTERCABLE",
         "RETIRO CAJERO",
         "DISPENSACION CAJERO",
         "RETIRO ATM",
@@ -860,7 +867,11 @@ def _is_noise_or_footer_line(text: str) -> bool:
     upper = normalize_text(text)
     if not upper:
         return True
-    if any(upper.startswith(nk) or f" {nk}" in upper for nk in _NOISE_LINE_KEYWORDS):
+    if (
+        "EMISION DE ESTADO" not in upper
+        and "EMISION ESTADO" not in upper
+        and any(upper.startswith(nk) or f" {nk}" in upper for nk in _NOISE_LINE_KEYWORDS)
+    ):
         return True
     if re.match(r"^(?:PAGINA|PAGE|HOJA)\s*:?\s*\d+\s*(?:/|DE|OF)?\s*\d*$", upper):
         return True
@@ -4023,7 +4034,18 @@ class BankStatementImporter:
 
             if r.movement_type == "DEBIT" and _is_personal_or_non_p2p_expense(r.concept):
                 r.suggested_action = "IGNORE"
-                r.notes = "Gasto personal / consumo no P2P (tarjeta de débito/canal SMS/servicio)"
+                r.notes = "Gasto personal / consumo no P2P (tarjeta de débito/canal SMS/servicio/telecom)"
+                ignore_count += 1
+                continue
+
+            upper_concept = normalize_text(r.concept)
+            if r.movement_type == "CREDIT" and (
+                upper_concept in ("INTERESES", "ABONO DE INTERESES", "ABONO INTERESES")
+                or "ABONO DE INTERESES" in upper_concept
+                or "INTERESES DEVENGADOS" in upper_concept
+            ):
+                r.suggested_action = "IGNORE"
+                r.notes = "Intereses bancarios abonados (no P2P)"
                 ignore_count += 1
                 continue
 
