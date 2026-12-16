@@ -327,6 +327,9 @@ def save_period_config(
                     "pendiente(s) por clasificar fiscalmente."
                 ),
             )
+        # Antes de sellar el período, garantizar que todo WalletMovement CLASSIFIED tenga su
+        # asiento 1.1.05 (el cierre debe cuadrar contra la apertura arrastrada del mes siguiente).
+        AccountingEngine(db=db, user_id=uid).backfill_missing_wallet_entries()
     has_nonzero_opening = bool(
         float(payload.initial_usdt or 0.0) > 1e-8 or sum(clean_init_banks.values()) > 0.01
     )
@@ -537,7 +540,7 @@ def get_live_balance(
 
     eff_usdt = float(initial_usdt) if initial_usdt is not None else float(period_cfg.initial_usdt or 0.0)
 
-    explicit_banks: dict[str, float] = {}
+    explicit_overrides: dict[str, float] = {}
     if isinstance(bank_balances_json, str) and bank_balances_json.strip():
         try:
             parsed = json.loads(bank_balances_json)
@@ -545,49 +548,57 @@ def get_live_balance(
                 for raw_k, raw_v in parsed.items():
                     canon = SpreadMonitor.canonical_user_bank_name(str(raw_k))
                     if canon:
-                        explicit_banks[canon] = round(
-                            explicit_banks.get(canon, 0.0) + max(0.0, float(raw_v or 0.0)),
+                        explicit_overrides[canon] = round(
+                            explicit_overrides.get(canon, 0.0) + max(0.0, float(raw_v or 0.0)),
                             2,
                         )
         except (ValueError, TypeError):
-            explicit_banks = {}
+            explicit_overrides = {}
 
-    if not explicit_banks and period_cfg.initial_banks:
+    # La apertura efectiva del período (arrastrada o manual, incluyendo bancos en solo lectura
+    # como BDV) siempre forma parte del saldo bancario; los parámetros explícitos del cliente
+    # solo sobreescriben los bancos que envían, nunca eliminan los demás.
+    effective_banks: dict[str, float] = {}
+    if period_cfg.initial_banks:
         for b_name, b_val in period_cfg.initial_banks.items():
             canon = SpreadMonitor.canonical_user_bank_name(b_name)
             if canon:
-                explicit_banks[canon] = round(
-                    explicit_banks.get(canon, 0.0) + max(0.0, float(b_val or 0.0)),
+                effective_banks[canon] = round(
+                    effective_banks.get(canon, 0.0) + max(0.0, float(b_val or 0.0)),
                     2,
                 )
+    for canon, val in explicit_overrides.items():
+        effective_banks[canon] = round(val, 2)
 
-    eff_ves = (
-        float(initial_ves)
-        if isinstance(initial_ves, (int, float)) and float(initial_ves) > 0.0
-        else round(sum(explicit_banks.values()), 2)
-    )
-
-    if not explicit_banks and current_user is not None:
+    if not effective_banks and current_user is not None:
         user_prefs = getattr(current_user, "preferred_banks", []) or []
         user_bals = getattr(current_user, "bank_initial_balances", {}) or {}
         for b_name in user_prefs:
             canon = SpreadMonitor.canonical_user_bank_name(b_name)
-            if canon and canon not in explicit_banks:
-                explicit_banks[canon] = 0.0
+            if canon and canon not in effective_banks:
+                effective_banks[canon] = 0.0
         for b_name, b_val in user_bals.items():
             canon = SpreadMonitor.canonical_user_bank_name(b_name)
             if canon:
-                explicit_banks[canon] = round(float(b_val or 0.0), 2)
-        if explicit_banks and eff_ves > 0.0 and sum(explicit_banks.values()) == 0.0:
-            first_bank = next(iter(explicit_banks.keys()))
-            explicit_banks[first_bank] = round(float(eff_ves), 2)
+                effective_banks[canon] = round(float(b_val or 0.0), 2)
+
+    eff_ves_param = (
+        round(float(initial_ves), 2)
+        if isinstance(initial_ves, (int, float)) and float(initial_ves) > 0.0
+        else 0.0
+    )
+    if effective_banks and round(sum(effective_banks.values()), 2) <= 0.0 and eff_ves_param > 0.0:
+        first_bank = next(iter(effective_banks.keys()))
+        effective_banks[first_bank] = eff_ves_param
+    effective_banks = {k: round(max(0.0, float(v or 0.0)), 2) for k, v in effective_banks.items()}
+    eff_ves = round(sum(effective_banks.values()), 2) if effective_banks else eff_ves_param
 
     init_cfg: dict[str, Any] = {
         "crypto_usdt": eff_usdt,
         "total_ves": eff_ves,
     }
-    if explicit_banks:
-        init_cfg["banks"] = explicit_banks
+    if effective_banks:
+        init_cfg["banks"] = effective_banks
 
     summary = engine.get_live_theoretical_balance(
         year=year,
@@ -1120,9 +1131,11 @@ def reconcile_orphan_vouchers_endpoint(
     uid = int(current_user.id) if current_user and current_user.id is not None else None
     ocr = BankReceiptOCR()
     count = ocr.reconcile_orphan_vouchers(db=db, tolerance_hours=tolerance_hours, user_id=uid)
+    wallet_entries = AccountingEngine(db=db, user_id=uid).backfill_missing_wallet_entries()
     return {
         "status": "SUCCESS",
         "reconciled_count": count,
+        "wallet_entries_created": len(wallet_entries),
         "message": f"Se auto-conciliaron {count} comprobantes huérfanos exitosamente.",
     }
 
@@ -2056,8 +2069,41 @@ def adjust_retroactive_sell_costs(
     """Emite asientos append-only de ajuste (6.1.01/5.1.02 <-> 1.1.05) ante cargas retroactivas."""
     uid = int(current_user.id) if current_user and current_user.id is not None else None
     eng = AccountingEngine(db=db, user_id=uid)
+    wallet_entries = eng.backfill_missing_wallet_entries(year=year, month=month)
     created = eng.reconcile_retroactive_sell_adjustments(year, month)
-    return {"adjusted_entries": len(created), "year": year, "month": month}
+    return {
+        "adjusted_entries": len(created),
+        "wallet_entries_created": len(wallet_entries),
+        "year": year,
+        "month": month,
+    }
+
+
+@router.post("/wallet-movements/sync-entries", include_in_schema=False)
+@router.post("/wallet-movements/backfill-entries")
+def backfill_wallet_entries_endpoint(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    year: Annotated[int | None, Query(ge=2020, le=2100)] = None,
+    month: Annotated[int | None, Query(ge=1, le=12)] = None,
+) -> dict[str, Any]:
+    """Sincroniza (idempotente) asientos 1.1.05 faltantes de movimientos USDT ya clasificados."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    scoped_year = year if (year is not None and month is not None) else None
+    scoped_month = month if scoped_year is not None else None
+    eng = AccountingEngine(db=db, user_id=uid)
+    created = eng.backfill_missing_wallet_entries(year=scoped_year, month=scoped_month)
+    return {
+        "success": True,
+        "journal_entries_created": len(created),
+        "entries_created": len(created),
+        "movements_synced": len(created) // 2,
+        "message": (
+            f"Se sincronizaron {len(created)} asiento(s) pendientes de movimientos USDT clasificados."
+            if created
+            else "No había movimientos USDT clasificados sin asiento en el Libro Diario."
+        ),
+    }
 
 
 @router.delete("/wallet-movements/{movement_id}")
