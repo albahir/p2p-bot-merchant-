@@ -36,6 +36,7 @@ import {
   getCurrentUser,
   getFiscalSnapshot,
   getFiscalSummary,
+  importBinanceConvertFile,
   getJournalEntries,
   getLedgerSummaries,
   getLiveBalance,
@@ -843,6 +844,29 @@ export default function AccountingPage() {
       bank_initial_balances: nextBals,
     });
   }
+
+  const convertFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importingConvert, setImportingConvert] = useState<boolean>(false);
+
+  const handleImportConvertFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setImportingConvert(true);
+    try {
+      const res = await importBinanceConvertFile(file);
+      setFeedback({
+        type: "success",
+        text: `Binance Convert importado: ${res.imported_conversions} conversiones nuevas (${res.skipped_duplicates} duplicadas omitidas).`,
+      });
+      await loadAccountingData();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Error importando archivo de Binance Convert.";
+      setFeedback({ type: "error", text: msg });
+    } finally {
+      setImportingConvert(false);
+    }
+  };
 
   const loadAccountingData = useCallback(
     async (cutoffOverride?: string) => {
@@ -1864,6 +1888,21 @@ export default function AccountingPage() {
                 >
                   <span className="material-symbols-outlined text-[13px]">swap_horiz</span>
                   <span>Convertir Cripto</span>
+                </button>
+                <input
+                  ref={convertFileInputRef}
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  onChange={handleImportConvertFile}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  disabled={importingConvert}
+                  onClick={() => convertFileInputRef.current?.click()}
+                  className="w-full py-2 px-3 rounded-lg bg-sky-500/15 border border-sky-500/40 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 disabled:opacity-50 transition-colors flex items-center justify-center gap-1.5"
+                >
+                  <span>{importingConvert ? "Importando Convert..." : "Importar Convert (.csv/.xlsx)"}</span>
                 </button>
               </div>
             </div>
@@ -4073,6 +4112,7 @@ export default function AccountingPage() {
         })()}
 
         <StatementImportModal
+        configuredUserBanks={userBanks}
           isOpen={Boolean(statementPreview)}
           preview={statementPreview}
           sourceFile={statementSourceFile}

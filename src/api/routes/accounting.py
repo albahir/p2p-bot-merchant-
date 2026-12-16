@@ -1,8 +1,11 @@
 """Rutas de API REST para el Sistema Contable P2P y Reconciliación Bancaria (SPEC-017)."""
 
 import calendar
+import csv
+import io
 import json
 import os
+import re
 import secrets
 import tempfile
 import threading
@@ -2846,3 +2849,194 @@ def convert_crypto_movement(
         historical_cost_ves=historical_cost_ves,
         implied_unit_cost_ves=implied_unit_cost_ves,
     )
+
+
+@router.post("/wallet-movements/import-convert")
+async def import_binance_convert_file(
+    file: Annotated[UploadFile, File()],
+    db: Annotated[Session, Depends(get_db)] = None,  # type: ignore[assignment]
+    current_user: Annotated[User, Depends(require_trader)] = None,  # type: ignore[assignment]
+) -> dict[str, int]:
+    """Importa historial de Binance Convert (.csv / .xlsx) con deduplicación contra API y arrastre FIFO."""
+    from src.reporting.tax_engine import _build_unified_timeline
+
+    uid: int = int(cast(Any, current_user.id)) if current_user is not None else 1
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="El archivo está vacío.")
+
+    filename = (file.filename or "").lower()
+    rows_dicts: list[dict[str, str]] = []
+
+    if filename.endswith((".xlsx", ".xls")):
+        try:
+            import openpyxl
+
+            wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True)
+            ws = wb.active
+            if ws is None:
+                raise HTTPException(status_code=400, detail="La hoja Excel está vacía.")
+            all_vals = list(ws.iter_rows(values_only=True))
+            if not all_vals:
+                raise HTTPException(status_code=400, detail="La hoja Excel está vacía.")
+            headers = [str(h or "").strip() for h in all_vals[0]]
+            for r in all_vals[1:]:
+                if not any(r):
+                    continue
+                rows_dicts.append({headers[i]: str(r[i] or "").strip() for i in range(min(len(headers), len(r)))})
+        except HTTPException:
+            raise
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=f"No se pudo leer el Excel de Convert: {exc}") from exc
+    else:
+        decoded = raw_bytes.decode("utf-8-sig", errors="replace")
+        reader = csv.DictReader(io.StringIO(decoded))
+        for r in reader:
+            rows_dicts.append({str(k or "").strip(): str(v or "").strip() for k, v in r.items()})
+
+    if not rows_dicts:
+        raise HTTPException(status_code=400, detail="No se encontraron filas de conversiones en el archivo.")
+
+    def _parse_amt_asset(cell: str) -> tuple[float, str]:
+        m = re.match(r"^([0-9.,]+)\s*([A-Za-z0-9]+)$", cell.strip())
+        if not m:
+            return 0.0, ""
+        num_str = m.group(1).replace(",", "")
+        try:
+            return float(num_str), m.group(2).upper()
+        except ValueError:
+            return 0.0, ""
+
+    def _parse_dt(cell: str) -> datetime | None:
+        clean = cell.strip()
+        for fmt in ("%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M"):
+            try:
+                return datetime.strptime(clean, fmt)
+            except ValueError:
+                continue
+        return None
+
+    repo = WalletMovementRepository(db, user_id=uid)
+    eng = AccountingEngine(db, user_id=uid)
+    imported_pairs = 0
+    skipped_duplicates = 0
+    skipped_invalid = 0
+
+    for idx, r in enumerate(rows_dicts):
+        status_val = (r.get("Estado") or r.get("Status") or "").upper()
+        if status_val and status_val not in ("SUCCESSFUL", "SUCCESS", "COMPLETED", "EXITOSO"):
+            skipped_invalid += 1
+            continue
+
+        sell_raw = r.get("Vender") or r.get("Sell") or r.get("From") or ""
+        buy_raw = r.get("Comprar") or r.get("Buy") or r.get("To") or ""
+        time_raw = r.get("Hora") or r.get("Date(UTC)") or r.get("Time") or r.get("Fecha actualizada") or ""
+
+        from_amt, from_asset = _parse_amt_asset(sell_raw)
+        to_amt, to_asset = _parse_amt_asset(buy_raw)
+        ts_conv = _parse_dt(time_raw)
+
+        if from_amt <= 0 or to_amt <= 0 or not from_asset or not to_asset or from_asset == to_asset or ts_conv is None:
+            skipped_invalid += 1
+            continue
+
+        win_start = ts_conv - timedelta(seconds=120)
+        win_end = ts_conv + timedelta(seconds=120)
+        existing_candidates = (
+            db.query(WalletMovement)
+            .filter(
+                WalletMovement.user_id == uid,
+                WalletMovement.network == "BINANCE_CONVERT",
+                WalletMovement.movement_type == "WITHDRAWAL",
+                WalletMovement.asset == from_asset,
+                cast(Any, WalletMovement.timestamp) >= win_start,
+                cast(Any, WalletMovement.timestamp) <= win_end,
+            )
+            .all()
+        )
+        if any(abs(float(c.amount or 0.0) - from_amt) <= max(1e-4, from_amt * 1e-4) for c in existing_candidates):
+            skipped_duplicates += 1
+            continue
+
+        prior_orders = OrderRepository(db, user_id=uid).list_completed(end_date=ts_conv, user_id=uid)
+        prior_movs = repo.list_by_period(end_date=ts_conv, user_id=uid)
+        fifo_cost_total_ves = 0.0
+        rem_to_consume = from_amt
+        for _ev_dt, _prio, _idx, ev_kind, ev_obj in _build_unified_timeline(prior_orders, prior_movs):
+            if ev_kind == "ORDER":
+                o_asset = str(getattr(ev_obj, "asset", "USDT") or "USDT").upper()
+                if o_asset != from_asset:
+                    continue
+                t_type = str(getattr(ev_obj, "trade_type", "") or "").upper()
+                c_amt = float(getattr(ev_obj, "crypto_amount", 0.0) or 0.0)
+                f_amt = float(getattr(ev_obj, "fiat_amount", 0.0) or 0.0)
+                if t_type == "BUY" and c_amt > 0 and rem_to_consume > 1e-8:
+                    take = min(rem_to_consume, c_amt)
+                    fifo_cost_total_ves += take * (f_amt / c_amt)
+                    rem_to_consume -= take
+            elif ev_kind == "MOVEMENT":
+                m_asset = str(getattr(ev_obj, "asset", "USDT") or "USDT").upper()
+                if m_asset != from_asset:
+                    continue
+                m_type = str(getattr(ev_obj, "movement_type", "") or "").upper()
+                m_amt = float(getattr(ev_obj, "amount", 0.0) or 0.0)
+                u_cost = float(getattr(ev_obj, "unit_cost_ves", 0.0) or 0.0)
+                if m_type == "DEPOSIT" and m_amt > 0 and u_cost > 0 and rem_to_consume > 1e-8:
+                    take = min(rem_to_consume, m_amt)
+                    fifo_cost_total_ves += take * u_cost
+                    rem_to_consume -= take
+
+        if fifo_cost_total_ves <= 0.0:
+            bcv_conv = BCVHistoryService(db).get_rate_for_date(ts_conv.date()) or 0.0
+            fifo_cost_total_ves = from_amt * float(bcv_conv)
+
+        src_unit_ves = round(fifo_cost_total_ves / from_amt, 8)
+        dst_unit_ves = round(fifo_cost_total_ves / to_amt, 8)
+        tag_id = f"CSV-{ts_conv.strftime('%Y%m%d%H%M%S')}-{idx}"
+
+        m_out = WalletMovement(
+            user_id=uid,
+            movement_type="WITHDRAWAL",
+            asset=from_asset,
+            amount=round(from_amt, 8),
+            fee=0.0,
+            network="BINANCE_CONVERT",
+            txid=f"CONVERT:{tag_id}:OUT",
+            address=f"CONVERT->{to_asset}",
+            note=f"Conversión Binance Convert (CSV) {from_amt:g} {from_asset} -> {to_amt:g} {to_asset}",
+            status="Completed",
+            classification_status="CLASSIFIED",
+            fiscal_category="OWN_TRANSFER",
+            igtf_applicable=False,
+            unit_cost_ves=src_unit_ves,
+            timestamp=ts_conv,
+        )
+        m_in = WalletMovement(
+            user_id=uid,
+            movement_type="DEPOSIT",
+            asset=to_asset,
+            amount=round(to_amt, 8),
+            fee=0.0,
+            network="BINANCE_CONVERT",
+            txid=f"CONVERT:{tag_id}:IN",
+            address=f"CONVERT<-{from_asset}",
+            note=f"Conversión Binance Convert (CSV) {from_amt:g} {from_asset} -> {to_amt:g} {to_asset}",
+            status="Completed",
+            classification_status="CLASSIFIED",
+            fiscal_category="OWN_TRANSFER",
+            igtf_applicable=False,
+            unit_cost_ves=dst_unit_ves,
+            timestamp=ts_conv,
+        )
+        db.add_all([m_out, m_in])
+        db.flush()
+        eng.record_wallet_movement(m_out, unit_cost_ves=src_unit_ves, fifo_cost_ves=fifo_cost_total_ves)
+        eng.record_wallet_movement(m_in, unit_cost_ves=dst_unit_ves)
+        imported_pairs += 1
+
+    db.commit()
+    return {
+        "imported_conversions": imported_pairs,
+        "skipped_duplicates": skipped_duplicates,
+        "skipped_invalid": skipped_invalid,
+    }

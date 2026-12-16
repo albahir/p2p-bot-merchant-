@@ -89,6 +89,23 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
   const expandBtnRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
+    if (typeof window === "undefined") return;
+    const key = `p2p_scroll_restore_${window.location.pathname}`;
+    const saved = sessionStorage.getItem(key);
+    if (saved) {
+      const y = Number(saved);
+      if (!Number.isNaN(y) && y > 0) {
+        requestAnimationFrame(() => window.scrollTo({ top: y, behavior: "instant" as ScrollBehavior }));
+      }
+    }
+    const onScroll = () => {
+      sessionStorage.setItem(key, String(window.scrollY));
+    };
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
+
+  useEffect(() => {
     try {
       if (localStorage.getItem("p2p_sidebar_collapsed") === "1") {
         setSidebarCollapsed(true);
