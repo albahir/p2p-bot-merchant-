@@ -83,6 +83,8 @@ GLOBAL_BAPI_CASCADE_THRESHOLD: int = 3
 REF_RATE_TTL_SECONDS: float = 30.0
 _RAW_BAPI_CONC = int(os.getenv("P2P_BAPI_MAX_CONCURRENCY", "24") or "24")
 MAX_BAPI_UPSTREAM_CONCURRENCY: int = max(4, min(32, _RAW_BAPI_CONC))
+MAX_BAPI_CONCURRENCY_PER_IP: int = max(1, min(6, int(os.getenv("P2P_BAPI_MAX_PER_IP", "3") or "3")))
+BAPI_QUEUE_WAIT_TIMEOUT_SECONDS: float = max(0.5, float(os.getenv("P2P_BAPI_QUEUE_TIMEOUT_SEC", "3.5") or "3.5"))
 ALLOWED_P2P_ASSETS: frozenset[str] = frozenset({"USDT", "USDC", "BTC", "FDUSD", "BNB", "ETH"})
 ALLOWED_P2P_FIATS: frozenset[str] = frozenset({"VES", "USD", "COP", "ARS", "PEN", "BRL"})
 
@@ -151,8 +153,17 @@ def _get_shared_bapi_executor() -> ThreadPoolExecutor:
 
 
 _SHARED_PROXY_CLIENTS: dict[str, BinanceP2PClient] = {}
+_PROXY_IP_SEMAPHORES: dict[str, threading.BoundedSemaphore] = {}
+_PROXY_INFLIGHT_COUNTS: dict[str, int] = {}
 _PROXY_RR_COUNTER: int = 0
 _PROXY_COOLDOWN_UNTIL: dict[str, float] = {}
+
+def _get_proxy_semaphore_locked(norm_proxy: str) -> threading.BoundedSemaphore:
+    sem = _PROXY_IP_SEMAPHORES.get(norm_proxy)
+    if sem is None:
+        sem = threading.BoundedSemaphore(MAX_BAPI_CONCURRENCY_PER_IP)
+        _PROXY_IP_SEMAPHORES[norm_proxy] = sem
+    return sem
 
 
 def _normalize_proxy_entry(proxy_entry: str) -> str:
@@ -168,26 +179,27 @@ def _mark_proxy_rate_limited(proxy_url: str | None, cooldown_seconds: float = PR
 
 
 def _select_proxy_round_robin_locked(pool: list[str], now_ts: float) -> str:
-    """Selecciona la siguiente salida sana en Round-Robin estricto (evita salidas en cooldown)."""
+    """Selecciona la salida sana con menor carga en vuelo (Least-Loaded + Round-Robin)."""
     global _PROXY_RR_COUNTER
     total = len(pool)
     start_idx = _PROXY_RR_COUNTER % total
     _PROXY_RR_COUNTER += 1
 
-    best_norm = _normalize_proxy_entry(pool[start_idx])
-    best_until = _PROXY_COOLDOWN_UNTIL.get(best_norm, 0.0)
-    if now_ts >= best_until:
-        return best_norm
-
-    for offset in range(1, total):
+    healthy: list[tuple[int, int, str]] = []
+    fb_norm = _normalize_proxy_entry(pool[start_idx])
+    fb_until = _PROXY_COOLDOWN_UNTIL.get(fb_norm, 0.0)
+    for offset in range(total):
         cand_norm = _normalize_proxy_entry(pool[(start_idx + offset) % total])
         cand_until = _PROXY_COOLDOWN_UNTIL.get(cand_norm, 0.0)
         if now_ts >= cand_until:
-            return cand_norm
-        if cand_until < best_until:
-            best_norm = cand_norm
-            best_until = cand_until
-    return best_norm
+            healthy.append((_PROXY_INFLIGHT_COUNTS.get(cand_norm, 0), offset, cand_norm))
+        elif cand_until < fb_until:
+            fb_norm = cand_norm
+            fb_until = cand_until
+    if healthy:
+        healthy.sort(key=lambda x: (x[0], x[1]))
+        return healthy[0][2]
+    return fb_norm
 
 
 def _get_shared_public_binance_client(route_key: tuple[Any, ...] | None = None) -> BinanceP2PClient:
@@ -339,6 +351,8 @@ def reset_panel_runtime_state() -> None:
         for proxy_client in list(_SHARED_PROXY_CLIENTS.values()):
             proxy_client.close()
         _SHARED_PROXY_CLIENTS.clear()
+        _PROXY_IP_SEMAPHORES.clear()
+        _PROXY_INFLIGHT_COUNTS.clear()
         _PROXY_COOLDOWN_UNTIL.clear()
         _PROXY_RR_COUNTER = 0
 
@@ -1760,7 +1774,17 @@ class SpreadMonitor:
         source_label = "binance_bapi"
         trans_arg: float | None = trans_amount_ves if trans_amount_ves > 0 else None
 
+        norm_route = (getattr(active_client, "proxy_url", None) or "").strip()
+        with _SHARED_CLIENT_LOCK:
+            ip_sem = _get_proxy_semaphore_locked(norm_route)
+            _PROXY_INFLIGHT_COUNTS[norm_route] = _PROXY_INFLIGHT_COUNTS.get(norm_route, 0) + 1
+        acquired_ip = False
         try:
+            import random
+            time.sleep(random.uniform(0.02, 0.11))
+            acquired_ip = ip_sem.acquire(timeout=BAPI_QUEUE_WAIT_TIMEOUT_SECONDS)
+            if not acquired_ip:
+                raise BinanceTransientError(f"Cola llena para {norm_route or 'direct'}")
             with _BAPI_UPSTREAM_SEM:
                 resp = _search_ads_fast(
                     active_client,
@@ -1789,10 +1813,21 @@ class SpreadMonitor:
                     _mark_proxy_rate_limited(getattr(active_client, "proxy_url", None))
                     _trip_bapi_breaker(e, breaker_key=breaker_key)
                 elif isinstance(e, httpx.RequestError):
-                    _mark_proxy_rate_limited(getattr(active_client, "proxy_url", None))
+                    _mark_proxy_rate_limited(
+                        getattr(active_client, "proxy_url", None),
+                        cooldown_seconds=max(PROXY_ROUTE_COOLDOWN_SECONDS, 45.0),
+                    )
             logger.warning(f"Fallo consultando panel P2P ({asset}/{fiat} {trade_type}): {e}")
             source_label = "error_fallback"
         finally:
+            if acquired_ip:
+                ip_sem.release()
+            with _SHARED_CLIENT_LOCK:
+                cur_inf = _PROXY_INFLIGHT_COUNTS.get(norm_route, 0)
+                if cur_inf <= 1:
+                    _PROXY_INFLIGHT_COUNTS.pop(norm_route, None)
+                else:
+                    _PROXY_INFLIGHT_COUNTS[norm_route] = cur_inf - 1
             payload = (raw_total, ads, source_label)
             if should_cache:
                 with _PANEL_CACHE_LOCK:
