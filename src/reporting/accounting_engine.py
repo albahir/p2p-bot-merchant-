@@ -358,12 +358,6 @@ class AccountingEngine:
                     "Préstamos y Financiamientos por Pagar",
                     "Préstamo recibido para capital de trabajo cripto",
                 )
-            if cat == "LOAN_RECEIVED":
-                return (
-                    "2.1.04",
-                    "Préstamos y Financiamientos por Pagar",
-                    "Préstamo recibido para capital de trabajo cripto",
-                )
             if cat == "CAPITAL_CONTRIBUTION":
                 return (
                     "3.1.01",
@@ -374,12 +368,6 @@ class AccountingEngine:
                 "3.1.01",
                 "Capital Social / Aportes Cripto Propios",
                 "Contrapartida traspaso/aporte cripto propio",
-            )
-        if cat == "LOAN_REPAYMENT":
-            return (
-                "2.1.04",
-                "Préstamos y Financiamientos por Pagar",
-                "Devolución / pago de préstamo de capital de trabajo",
             )
         if cat == "LOAN_REPAYMENT":
             return (
