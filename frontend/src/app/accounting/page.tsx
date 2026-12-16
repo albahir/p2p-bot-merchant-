@@ -31,6 +31,7 @@ import {
   downloadAccountingPdf,
   getAccountingPeriodConfig,
   getCachedApiResponse,
+  getCachedApiResponseByPrefix,
   getCachedUserBanks,
   getCurrentUser,
   getFiscalSnapshot,
@@ -266,16 +267,8 @@ export default function AccountingPage() {
     return map;
   })();
 
-  const initialBalance =
-    typeof window !== "undefined"
-      ? getCachedApiResponse<LiveBalanceState>(
-          `/api/accounting/balances/live?year=${initY}&month=${initM}&initial_usdt=0&initial_ves=0`
-        )
-      : null;
-  const initialJournal =
-    typeof window !== "undefined"
-      ? getCachedApiResponse<JournalEntryItem[]>("/api/accounting/journal?")
-      : null;
+  const initialBalance: LiveBalanceState | null = null;
+  const initialJournal: JournalEntryItem[] | null = null;
 
   const [user, setUser] = useState<User | null>(null);
   const [year, setYear] = useState<number>(initY);
@@ -447,6 +440,14 @@ export default function AccountingPage() {
     type: "success" | "warning" | "error";
     text: string;
   } | null>(null);
+
+  // Hidratación instantánea (0 ms) desde caché SWR al volver de otras pestañas (evita spinner y React #418)
+  useEffect(() => {
+    const cachedBal = getCachedApiResponseByPrefix<LiveBalanceState>("/api/accounting/balances/live?");
+    if (cachedBal) setLiveBalance(cachedBal);
+    const cachedJ = getCachedApiResponseByPrefix<JournalEntryItem[]>("/api/accounting/journal?");
+    if (cachedJ && cachedJ.length > 0) setRawJournalEntries(cachedJ);
+  }, []);
 
   // Sincronizar bancos y perfil fiscal (SPE vs Ordinario) del usuario al montar
   useEffect(() => {
