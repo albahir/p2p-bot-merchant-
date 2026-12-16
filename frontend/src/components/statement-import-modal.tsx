@@ -333,31 +333,6 @@ export function StatementImportModal({
     const expectedTrade = r.movement_type === "DEBIT" ? "BUY" : "SELL";
     return (
       <div className="space-y-1">
-        {bankNotInUserProfile && (
-          <div className="mx-6 mt-3 rounded-xl border border-rose-500/50 bg-rose-500/15 p-3.5 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
-            <div>
-              <p className="font-bold text-rose-300">
-                ⚠ Banco no configurado en tu perfil: {bankName}
-              </p>
-              <p className="mt-0.5 text-rose-200/90">
-                Tu perfil solo tiene configurado{" "}
-                <span className="font-semibold text-white">
-                  {(configuredUserBanks || []).join(", ")}
-                </span>
-                . Subir un extracto de otro banco puede conciliar operaciones por monto coincidente y descuadrar tus saldos.
-              </p>
-            </div>
-            <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 py-2 font-semibold text-rose-100">
-              <input
-                type="checkbox"
-                checked={confirmUnconfiguredBank}
-                onChange={(e) => setConfirmUnconfiguredBank(e.target.checked)}
-                className="rounded border-rose-400 text-rose-500 focus:ring-rose-500"
-              />
-              Confirmo que este extracto es mío
-            </label>
-          </div>
-        )}
         <select
           aria-label={`${isMobile ? "Orden P2P móvil fila" : "Orden P2P fila"} ${r.row_index}`}
           disabled={committing}

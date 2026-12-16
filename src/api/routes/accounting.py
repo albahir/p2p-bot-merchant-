@@ -1633,7 +1633,7 @@ def start_preview_bank_statement_job(
                 if info is not None:
                     info["status"] = "FAILED"
                     info["stage"] = "Error"
-                    info["error"] = "No se pudo procesar el estado de cuenta bancario. Verifica el formato del archivo."
+                    info["error"] = f"No se pudo procesar el estado de cuenta ({type(exc).__name__}): {str(exc)[:180]}"
                     info["updated_at"] = time.monotonic()
         finally:
             bg_db.close()
@@ -2858,7 +2858,6 @@ async def import_binance_convert_file(
     current_user: Annotated[User, Depends(require_trader)] = None,  # type: ignore[assignment]
 ) -> dict[str, int]:
     """Importa historial de Binance Convert (.csv / .xlsx) con deduplicación contra API y arrastre FIFO."""
-    from src.reporting.tax_engine import _build_unified_timeline
 
     uid: int = int(cast(Any, current_user.id)) if current_user is not None else 1
     raw_bytes = await file.read()
@@ -2958,37 +2957,20 @@ async def import_binance_convert_file(
             skipped_duplicates += 1
             continue
 
+        from src.reporting.tax_engine import FIFOCostMethod
+
         prior_orders = OrderRepository(db, user_id=uid).list_completed(end_date=ts_conv, user_id=uid)
         prior_movs = repo.list_by_period(end_date=ts_conv, user_id=uid)
-        fifo_cost_total_ves = 0.0
-        rem_to_consume = from_amt
-        for _ev_dt, _prio, _idx, ev_kind, ev_obj in _build_unified_timeline(prior_orders, prior_movs):
-            if ev_kind == "ORDER":
-                o_asset = str(getattr(ev_obj, "asset", "USDT") or "USDT").upper()
-                if o_asset != from_asset:
-                    continue
-                t_type = str(getattr(ev_obj, "trade_type", "") or "").upper()
-                c_amt = float(getattr(ev_obj, "crypto_amount", 0.0) or 0.0)
-                f_amt = float(getattr(ev_obj, "fiat_amount", 0.0) or 0.0)
-                if t_type == "BUY" and c_amt > 0 and rem_to_consume > 1e-8:
-                    take = min(rem_to_consume, c_amt)
-                    fifo_cost_total_ves += take * (f_amt / c_amt)
-                    rem_to_consume -= take
-            elif ev_kind == "MOVEMENT":
-                m_asset = str(getattr(ev_obj, "asset", "USDT") or "USDT").upper()
-                if m_asset != from_asset:
-                    continue
-                m_type = str(getattr(ev_obj, "movement_type", "") or "").upper()
-                m_amt = float(getattr(ev_obj, "amount", 0.0) or 0.0)
-                u_cost = float(getattr(ev_obj, "unit_cost_ves", 0.0) or 0.0)
-                if m_type == "DEPOSIT" and m_amt > 0 and u_cost > 0 and rem_to_consume > 1e-8:
-                    take = min(rem_to_consume, m_amt)
-                    fifo_cost_total_ves += take * u_cost
-                    rem_to_consume -= take
-
-        if fifo_cost_total_ves <= 0.0:
-            bcv_conv = BCVHistoryService(db).get_rate_for_date(ts_conv.date()) or 0.0
-            fifo_cost_total_ves = from_amt * float(bcv_conv)
+        fifo_sim = FIFOCostMethod()
+        fifo_sim.process_orders(
+            orders=prior_orders,
+            wallet_movements=prior_movs,
+            asset=from_asset,
+        )
+        fifo_cost_total_ves, rem_to_consume = FIFOCostMethod._consume_fifo_lots(fifo_sim.open_lots, from_amt)
+        if rem_to_consume > 1e-8:
+            bcv_rem = BCVHistoryService(db).get_rate_for_date(ts_conv.date()) or 0.0
+            fifo_cost_total_ves += rem_to_consume * float(bcv_rem)
 
         src_unit_ves = round(fifo_cost_total_ves / from_amt, 8)
         dst_unit_ves = round(fifo_cost_total_ves / to_amt, 8)
