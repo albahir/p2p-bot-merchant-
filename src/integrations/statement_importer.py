@@ -4174,6 +4174,10 @@ class BankStatementImporter:
                 fee_count += 1
                 continue
 
+            # 2b. Consumos personales / no P2P ya detectados (TDD, telecom, SMS, intereses)
+            if row.suggested_action == "IGNORE":
+                continue
+
             # 3. Cruce multi-factorial por monto + sentido + banco + hora exacta VET + contraparte
             matched_order, confidence = self._find_best_order_match(
                 row=row,

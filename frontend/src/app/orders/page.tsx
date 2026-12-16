@@ -129,6 +129,7 @@ export default function OrdersPage() {
   const [sortBy, setSortBy] = useState<OrderSortBy>("date_desc");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [bankReconFilter, setBankReconFilter] = useState<"ALL" | "RECONCILED" | "UNRECONCILED">("ALL");
+  const [assetFilter, setAssetFilter] = useState<string>("ALL");
   const [costMethod, setCostMethod] = useState<CostMethod>("FIFO");
   const [syncDays, setSyncDays] = useState<number>(30);
 
@@ -236,6 +237,7 @@ export default function OrdersPage() {
           min_amount: cleanMin,
           max_amount: cleanMax,
           search: cleanSearch,
+          asset: assetFilter,
         };
         let summaryFailed = false;
         const [ordersRes, summaryRes] = await Promise.all([
@@ -1050,6 +1052,23 @@ export default function OrdersPage() {
                 <option value="ALL">Conciliación: Todas</option>
                 <option value="RECONCILED">Conciliadas con banco</option>
                 <option value="UNRECONCILED">Sin conciliar con banco</option>
+              </select>
+
+              {/* Selector Criptoactivo (Todos / USDT / USDC / BTC) */}
+              <select
+                aria-label="Filtrar por criptoactivo"
+                value={assetFilter}
+                onChange={(e) => {
+                  setPage(1);
+                  setAssetFilter(e.target.value);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container border border-[#1e2430] focus:border-primary-container focus:outline-hidden text-xs font-mono text-slate-200 cursor-pointer"
+              >
+                <option value="ALL">Activo: Todos</option>
+                <option value="USDT">USDT</option>
+                <option value="USDC">USDC</option>
+                <option value="BTC">BTC</option>
+                <option value="FDUSD">FDUSD</option>
               </select>
 
               {/* Selector Método Fiscal PEPS / Costo Promedio */}

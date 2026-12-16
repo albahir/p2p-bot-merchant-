@@ -61,6 +61,7 @@ def list_orders(
         str | None,
         Query(pattern="^(ALL|RECONCILED|UNRECONCILED)$", description="Estado de conciliación bancaria"),
     ] = None,
+    asset: Annotated[str | None, Query(max_length=20, description="Filtro de criptoactivo (ALL, USDT, USDC, BTC)")] = None,
 ) -> OrderListResponse:
     """Retorna el listado paginado y filtrado de órdenes registradas por el operador autenticado."""
     try:
@@ -88,6 +89,7 @@ def list_orders(
         max_amount=max_amount,
         sort_by=sort_by,
         bank_reconciliation=bank_reconciliation,
+        asset=asset,
     )
     comp_count, vol_usdt, vol_ves, avg_px = repo.get_completed_aggregates(
         trade_type=trade_type,
