@@ -4474,7 +4474,7 @@ class BankStatementImporter:
                     score += 32.0
                 elif time_diff_sec <= 10800.0:
                     score += 14.0
-                elif time_diff_sec > 28800.0 and o_bank is None:
+                elif time_diff_sec > 28800.0 and not getattr(ord_item, 'payment_method', None):
                     # En PagoMóvil (sin banco explícito en Binance), diferencia > 8h con hora exacta penaliza
                     score -= 18.0
 
