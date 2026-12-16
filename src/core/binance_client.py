@@ -501,7 +501,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -538,7 +538,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Consulta el historial de depósitos cripto on-chain / internos en Binance (GET /sapi/v1/capital/deposit/hisrec)."""
@@ -594,7 +594,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -631,7 +631,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Consulta el historial de retiros/salidas cripto en Binance (GET /sapi/v1/capital/withdraw/history)."""

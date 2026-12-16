@@ -1808,10 +1808,12 @@ export type WalletClassificationStatus = "PENDING" | "CLASSIFIED";
 export type WalletFiscalCategory =
   | "OWN_TRANSFER"
   | "CAPITAL_CONTRIBUTION"
+  | "LOAN_RECEIVED"
   | "DIRECT_INCOME"
   | "BUSINESS_EXPENSE"
   | "THIRD_PARTY_PAYMENT"
-  | "OWNER_DRAW";
+  | "OWNER_DRAW"
+  | "LOAN_REPAYMENT";
 
 export interface WalletMovementItem {
   id: number;

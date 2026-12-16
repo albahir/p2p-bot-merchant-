@@ -264,10 +264,15 @@ class FiscalReconciler:
                 if (eff_start_dt is not None and (not has_custom_slice or (initial_balance > 0.0 and not all_time)))
                 else None
             )
+        asset_norm = (
+            asset.strip().upper()
+            if asset and asset.strip().upper() not in ("", "ALL", "TODOS", "*")
+            else None
+        )
         history_orders = [
             o
             for o in self.order_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
-            if (o.asset or "").upper() == asset.upper()
+            if asset_norm is None or (o.asset or "").upper() == asset_norm
         ]
 
         def _order_matches_slice(o: Order) -> bool:
@@ -351,7 +356,8 @@ class FiscalReconciler:
         asset_movements = [
             m
             for m in all_movements
-            if (m.asset or "").upper() == asset.upper() and not is_wallet_movement_pending(m)
+            if (asset_norm is None or (m.asset or "").upper() == asset_norm)
+            and not is_wallet_movement_pending(m)
         ]
 
         deposits = [m for m in asset_movements if m.movement_type == "DEPOSIT"]
@@ -520,7 +526,7 @@ class FiscalReconciler:
             history_orders,
             wallet_movements=all_hist_movs or None,
             bcv_rate_by_date=bcv_map or None,
-            asset=asset,
+            asset=asset_norm or "ALL",
         )
         trade_results = (
             [r for r in all_trade_results if r.order_number in scoped_order_numbers]

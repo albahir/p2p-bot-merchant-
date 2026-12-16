@@ -135,6 +135,12 @@ const WALLET_DEPOSIT_OPTIONS: Array<{
     accountHint: "3.1.01 · 0% IGTF · Lote FIFO",
   },
   {
+    value: "LOAN_RECEIVED",
+    label: "Préstamo recibido (Capital trabajo)",
+    desc: "Préstamo en cripto (TRC20/Binance Pay) para operar sin tributar ISLR como ganancia.",
+    accountHint: "2.1.04 · Pasivo · 0% IGTF · Lote FIFO",
+  },
+  {
     value: "DIRECT_INCOME",
     label: "Cobro / Ingreso directo (ISLR)",
     desc: "Cobro recibido en USDT por venta o servicio fuera de P2P.",
@@ -170,6 +176,12 @@ const WALLET_WITHDRAWAL_OPTIONS: Array<{
     allowsIgtf: true,
   },
   {
+    value: "LOAN_REPAYMENT",
+    label: "Devolución / Pago de préstamo",
+    desc: "Devolución de préstamo de capital de trabajo recibido previamente.",
+    accountHint: "2.1.04 · Cancela Pasivo · 0% IGTF",
+  },
+  {
     value: "OWNER_DRAW",
     label: "Retiro personal del dueño",
     desc: "Uso personal del socio; separado de gastos y margen P2P.",
@@ -186,6 +198,10 @@ const WALLET_CATEGORY_BADGE: Record<WalletFiscalCategory, { label: string; cls: 
     label: "Aporte capital",
     cls: "bg-tertiary/10 border-tertiary/30 text-tertiary",
   },
+  LOAN_RECEIVED: {
+    label: "Préstamo 2.1.04",
+    cls: "bg-sky-500/15 border-sky-500/40 text-sky-300",
+  },
   DIRECT_INCOME: {
     label: "Ingreso 4.1.01",
     cls: "bg-emerald-500/15 border-emerald-500/40 text-emerald-300",
@@ -198,11 +214,30 @@ const WALLET_CATEGORY_BADGE: Record<WalletFiscalCategory, { label: string; cls: 
     label: "Pago tercero 5.2.04",
     cls: "bg-amber-500/10 border-amber-500/30 text-amber-300",
   },
+  LOAN_REPAYMENT: {
+    label: "Pago préstamo 2.1.04",
+    cls: "bg-sky-500/15 border-sky-500/40 text-sky-300",
+  },
   OWNER_DRAW: {
     label: "Retiro socio 3.1.02",
     cls: "bg-purple-500/10 border-purple-500/35 text-purple-300",
   },
 };
+
+function renderAssetBadge(assetRaw: string) {
+  const a = (assetRaw || "USDT").toUpperCase();
+  const cls =
+    a === "USDC"
+      ? "bg-sky-500/15 border-sky-500/40 text-sky-300"
+      : a === "BTC"
+      ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+      : "bg-emerald-500/15 border-emerald-500/35 text-emerald-300";
+  return (
+    <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${cls}`}>
+      {a}
+    </span>
+  );
+}
 
 export default function AccountingPage() {
   const voucherInputRef = useRef<HTMLInputElement>(null);
@@ -2876,11 +2911,11 @@ export default function AccountingPage() {
                             }`}
                           >
                             {isDeposit ? "+" : "-"}
-                            {wm.amount.toFixed(4)} {wm.asset}
+                            <span className="inline-flex items-center gap-1.5">{wm.amount.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} {renderAssetBadge(wm.asset)}</span>
                           </div>
                           {wm.fee > 0 && (
                             <div className="text-[10px] text-slate-400">
-                              Com: {wm.fee.toFixed(4)} {wm.asset}
+                              Com: {wm.fee.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} {wm.asset}
                             </div>
                           )}
                         </div>
@@ -3002,10 +3037,10 @@ export default function AccountingPage() {
                             }`}
                           >
                             {isDeposit ? "+" : "-"}
-                            {wm.amount.toFixed(4)} {wm.asset}
+                            <span className="inline-flex items-center gap-1.5">{wm.amount.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} {renderAssetBadge(wm.asset)}</span>
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
-                            {wm.fee > 0 ? `${wm.fee.toFixed(4)} ${wm.asset}` : "-"}
+                            {wm.fee > 0 ? `${wm.fee.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} ${wm.asset}` : "-"}
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center justify-end gap-2">
