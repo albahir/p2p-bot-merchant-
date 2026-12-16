@@ -1633,7 +1633,7 @@ def start_preview_bank_statement_job(
                 if info is not None:
                     info["status"] = "FAILED"
                     info["stage"] = "Error"
-                    info["error"] = "No se pudo procesar el estado de cuenta bancario. Verifica el formato del archivo."
+                    info["error"] = f"No se pudo procesar el estado de cuenta ({type(exc).__name__}): {str(exc)[:180]}"
                     info["updated_at"] = time.monotonic()
         finally:
             bg_db.close()
