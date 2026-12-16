@@ -787,6 +787,7 @@ export async function getOrders(params: {
   sort_by?: OrderSortBy;
   search?: string;
   bank_reconciliation?: "ALL" | "RECONCILED" | "UNRECONCILED";
+  asset?: string;
   fresh?: boolean;
 }): Promise<OrderListResponse> {
   const query = new URLSearchParams();
@@ -809,6 +810,9 @@ export async function getOrders(params: {
   if (params.search) query.set("search", params.search);
   if (params.bank_reconciliation && params.bank_reconciliation !== "ALL") {
     query.set("bank_reconciliation", params.bank_reconciliation);
+  }
+  if (params.asset && params.asset !== "ALL") {
+    query.set("asset", params.asset);
   }
   return apiRequest<OrderListResponse>(`/api/orders?${query.toString()}`, {
     fresh: params.fresh,
@@ -1607,6 +1611,7 @@ export async function getFiscalSummary(
     max_amount?: number;
     search?: string;
     order_status?: string;
+    asset?: string;
   }
 ): Promise<FiscalSummary> {
   const query = new URLSearchParams();
@@ -1623,6 +1628,7 @@ export async function getFiscalSummary(
   if (filters?.max_amount !== undefined) query.set("max_amount", filters.max_amount.toString());
   if (filters?.search) query.set("search", filters.search);
   if (filters?.order_status) query.set("order_status", filters.order_status);
+  if (filters?.asset) query.set("asset", filters.asset);
   return apiRequest<FiscalSummary>(`/api/fiscal/summary?${query.toString()}`);
 }
 
@@ -1802,10 +1808,12 @@ export type WalletClassificationStatus = "PENDING" | "CLASSIFIED";
 export type WalletFiscalCategory =
   | "OWN_TRANSFER"
   | "CAPITAL_CONTRIBUTION"
+  | "LOAN_RECEIVED"
   | "DIRECT_INCOME"
   | "BUSINESS_EXPENSE"
   | "THIRD_PARTY_PAYMENT"
-  | "OWNER_DRAW";
+  | "OWNER_DRAW"
+  | "LOAN_REPAYMENT";
 
 export interface WalletMovementItem {
   id: number;
@@ -2396,5 +2404,31 @@ export async function triggerMarketCollect(params: {
   const suffix = query.toString() ? `?${query.toString()}` : "";
   return apiRequest<MarketCollectResponse>(`/api/market/collect${suffix}`, {
     method: "POST",
+  });
+}
+
+
+export interface ConvertCryptoPayload {
+  from_asset: string;
+  to_asset?: string;
+  from_amount: number;
+  to_amount: number;
+  timestamp_vet?: string;
+  note?: string;
+}
+
+export interface ConvertCryptoResponse {
+  withdrawal: WalletMovementItem;
+  deposit: WalletMovementItem;
+  historical_cost_ves: number;
+  implied_unit_cost_ves: number;
+}
+
+export async function convertCryptoMovement(
+  payload: ConvertCryptoPayload
+): Promise<ConvertCryptoResponse> {
+  return apiRequest<ConvertCryptoResponse>("/api/accounting/wallet-movements/convert", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }

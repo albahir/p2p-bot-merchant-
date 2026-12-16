@@ -501,7 +501,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -538,7 +538,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Consulta el historial de depósitos cripto on-chain / internos en Binance (GET /sapi/v1/capital/deposit/hisrec)."""
@@ -594,7 +594,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -631,7 +631,7 @@ class BinanceP2PClient:
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
-        coin: str | None = "USDT",
+        coin: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
         """Consulta el historial de retiros/salidas cripto en Binance (GET /sapi/v1/capital/withdraw/history)."""
@@ -676,3 +676,50 @@ class BinanceP2PClient:
                 "FAIL-CLOSED: El historial de retiros supera el límite de 25 páginas; acota el período de búsqueda."
             )
         return all_items
+
+    def get_convert_trade_flow(
+        self,
+        start_timestamp: int | None = None,
+        end_timestamp: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Consulta el historial de conversiones internas Binance Convert (GET /sapi/v1/convert/tradeFlow)."""
+        import time as _time
+
+        now_ms = int(_time.time() * 1000)
+        end_ms = int(end_timestamp) if end_timestamp is not None else now_ms
+        # Binance Convert exige startTime y endTime (ventana máx. 30 días por consulta)
+        start_ms = int(start_timestamp) if start_timestamp is not None else (end_ms - 30 * 24 * 3600 * 1000)
+        eff_limit = max(1, min(int(limit), 1000))
+
+        url = f"{self.base_url}/sapi/v1/convert/tradeFlow"
+        params: dict[str, Any] = {
+            "startTime": start_ms,
+            "endTime": end_ms,
+            "limit": eff_limit,
+            "recvWindow": self.recv_window,
+            "timestamp": self.get_synced_timestamp(),
+        }
+        signed_params = self.sign_params(params)
+        headers = {"X-MBX-APIKEY": self.api_key}
+        with httpx.Client(timeout=12.0) as client:
+            response = client.get(url, params=signed_params, headers=headers)
+            self.check_weight(response.headers)
+            if response.status_code != 200:
+                self._handle_response_errors(response)
+            raw = response.json()
+            if isinstance(raw, dict):
+                items = raw.get("list")
+                if isinstance(items, list):
+                    return [
+                        item
+                        for item in items
+                        if isinstance(item, dict)
+                        and str(item.get("orderStatus") or "SUCCESS").upper() == "SUCCESS"
+                    ]
+                if "code" in raw and raw.get("code") not in (0, 200):
+                    self._handle_response_errors(response)
+                return []
+            if isinstance(raw, list):
+                return [item for item in raw if isinstance(item, dict)]
+            raise RuntimeError("Respuesta inválida de Binance Convert: se esperaba un objeto con 'list'.")

@@ -376,7 +376,10 @@ def test_sync_binance_pay_idempotent_and_respects_cooldown() -> None:
             },
         ]
 
-        with patch("src.core.binance_client.BinanceP2PClient.get_pay_transactions", return_value=mock_pay_rows):
+        with (
+            patch("src.core.binance_client.BinanceP2PClient.get_pay_transactions", return_value=mock_pay_rows),
+            patch("src.core.binance_client.BinanceP2PClient.get_convert_trade_flow", return_value=[]),
+        ):
             res1 = sync_binance_pay_movements(
                 payload=SyncBinancePayRequest(year=2026, month=11),
                 db=db,

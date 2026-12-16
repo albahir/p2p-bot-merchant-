@@ -112,6 +112,7 @@ class OrderRepository:
         min_amount: float | None = None,
         max_amount: float | None = None,
         bank_reconciliation: str | None = None,
+        asset: str | None = None,
     ) -> Any:
         uid = user_id if user_id is not None else self.user_id
         query = _apply_user_scope(self.db, self.db.query(Order), Order, uid)
@@ -134,6 +135,8 @@ class OrderRepository:
             query = query.filter(Order.created_at >= start_date)  # type: ignore[arg-type]
         if end_date:
             query = query.filter(Order.created_at <= end_date)  # type: ignore[arg-type]
+        if asset and asset.strip() and asset.strip().upper() not in ("ALL", "TODOS", "*"):
+            query = query.filter(Order.asset == asset.strip().upper())
         if search:
             s = f"%{search}%"
             query = query.filter(
@@ -168,9 +171,11 @@ class OrderRepository:
         min_amount: float | None = None,
         max_amount: float | None = None,
         bank_reconciliation: str | None = None,
+        asset: str | None = None,
     ) -> tuple[int, float, float, float]:
-        """Calcula conteo, volumen USDT/VES y precio promedio sobre todo el filtro (sin paginar)."""
-        query = self._build_filtered_query(
+        """Calcula conteo, volumen cripto/VES y precio promedio sobre todo el filtro (sin paginar)."""
+        norm_asset = (asset or "").strip().upper()
+        base_q = self._build_filtered_query(
             trade_type=trade_type,
             order_status=order_status,
             start_date=start_date,
@@ -181,11 +186,12 @@ class OrderRepository:
             min_amount=min_amount,
             max_amount=max_amount,
             bank_reconciliation=bank_reconciliation,
+            asset=norm_asset if norm_asset and norm_asset not in ("ALL", "TODOS", "*") else None,
         ).filter(
             Order.order_status == "COMPLETED",
-            Order.asset == "USDT",
             Order.fiat == "VES",
         )
+        query = base_q
         row = query.with_entities(
             func.count(Order.id),
             func.coalesce(func.sum(Order.crypto_amount), 0.0),
@@ -212,6 +218,7 @@ class OrderRepository:
         max_amount: float | None = None,
         sort_by: str = "date_desc",
         bank_reconciliation: str | None = None,
+        asset: str | None = None,
     ) -> tuple[int, list[Order]]:
         query = self._build_filtered_query(
             trade_type=trade_type,
@@ -224,6 +231,7 @@ class OrderRepository:
             min_amount=min_amount,
             max_amount=max_amount,
             bank_reconciliation=bank_reconciliation,
+            asset=asset,
         )
         total = query.count()
         sort_map = {

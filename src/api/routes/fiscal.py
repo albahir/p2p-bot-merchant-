@@ -187,6 +187,7 @@ def get_fiscal_summary(
     max_amount: float | None = Query(default=None, ge=0.0, description="Monto máximo en USDT"),
     search: str | None = Query(default=None, max_length=120, description="Búsqueda por orden, contraparte o método"),
     order_status: str | None = Query(default=None, description="Estado de orden (COMPLETED, CANCELLED)"),
+    asset: str = Query(default="ALL", description="Criptoactivo a auditar (ALL, USDT, USDC, BTC)"),
 ) -> FiscalReconciliationResponse:
     """Calcula y retorna la ecuación contable de 6 piezas para auditoría fiscal P2P del operador."""
     try:
@@ -260,12 +261,14 @@ def get_fiscal_summary(
                 eff_init_cost_ves = float(cost_ves_dec)
                 eff_init_bcv = float(cost_ves_dec / Decimal(str(eff_initial_balance)))
 
+        eff_asset = (asset or "ALL").strip().upper() or "ALL"
         res = reconciler.reconcile_period(
             period=period,
             initial_balance=eff_initial_balance,
             initial_bcv_rate=eff_init_bcv,
             initial_usdt_cost_ves=eff_init_cost_ves,
             actual_final_balance=actual_final_balance,
+            asset=eff_asset,
             cost_method=cost_method,
             cutoff_start_date=cutoff_dt,
             date_from_dt=start_dt,

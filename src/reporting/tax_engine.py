@@ -63,7 +63,8 @@ def _build_unified_timeline(
 ) -> list[tuple[datetime, int, int, str, Any]]:
     """Ordena cronológicamente órdenes P2P y movimientos de billetera no-P2P (depósitos/retiros)."""
     events: list[tuple[datetime, int, int, str, Any]] = []
-    norm_asset = asset_filter.strip().upper() if asset_filter else None
+    raw_af = asset_filter.strip().upper() if asset_filter else ""
+    norm_asset = None if raw_af in ("", "ALL", "TODOS", "*") else raw_af
     for idx, order in enumerate(orders):
         status_val = str(getattr(order, "order_status", "COMPLETED") or "COMPLETED").upper()
         if status_val != "COMPLETED":
@@ -82,9 +83,10 @@ def _build_unified_timeline(
         m_status = str(getattr(mov, "status", "COMPLETED") or "COMPLETED").upper()
         if m_status not in ("COMPLETED", "SUCCESS"):
             continue
-        m_asset = str(getattr(mov, "asset", "USDT") or "USDT").upper()
-        if m_asset != (norm_asset or "USDT"):
-            continue
+        if norm_asset is not None:
+            m_asset = str(getattr(mov, "asset", "USDT") or "USDT").upper()
+            if m_asset != norm_asset:
+                continue
         m_type = str(getattr(mov, "movement_type", "") or "").upper()
         if m_type not in ("DEPOSIT", "WITHDRAWAL"):
             continue
@@ -117,6 +119,8 @@ class PEPSSummary:
     net_profit_usd: float = 0.0
     uncovered_usdt: float = 0.0
     has_missing_cost_basis: bool = False
+    buy_volume_crypto: float = 0.0
+    sell_volume_crypto: float = 0.0
     gross_operating_profit_usdt: float = 0.0
     net_operating_profit_usdt: float = 0.0
     open_crypto_total: float = 0.0
@@ -406,6 +410,47 @@ class FIFOCostMethod(CostMethod):
         self.withdrawal_cost_total_ves = 0.0
         self.withdrawal_cost_by_item_id = {}
         norm_asset = (asset or "USDT").strip().upper() or "USDT"
+        if norm_asset in ("ALL", "TODOS", "*"):
+            assets_present: list[str] = []
+            for o in orders:
+                oa = str(getattr(o, "asset", "USDT") or "USDT").strip().upper()
+                if oa and oa not in assets_present:
+                    assets_present.append(oa)
+            for m in (wallet_movements or []):
+                ma = str(getattr(m, "asset", "USDT") or "USDT").strip().upper()
+                if ma and ma not in assets_present:
+                    assets_present.append(ma)
+            if not assets_present:
+                assets_present = ["USDT"]
+            combined_results: list[TradeResult] = []
+            combined_inv_warn: list[str] = []
+            combined_bcv_warn: list[str] = []
+            tot_dep_cost = 0.0
+            tot_wd_cost = 0.0
+            combined_wd_map: dict[int, float] = {}
+            for single_asset in assets_present:
+                sub_init = initial_inventory if single_asset == "USDT" else []
+                sub_res = self.process_orders(
+                    orders=orders,
+                    initial_inventory=sub_init,
+                    wallet_movements=wallet_movements,
+                    bcv_rate_by_date=bcv_rate_by_date,
+                    asset=single_asset,
+                )
+                combined_results.extend(sub_res)
+                combined_inv_warn.extend(self.inventory_warnings)
+                combined_bcv_warn.extend(self.bcv_warnings)
+                tot_dep_cost += self.deposit_cost_total_ves
+                tot_wd_cost += self.withdrawal_cost_total_ves
+                combined_wd_map.update(self.withdrawal_cost_by_item_id)
+            combined_results.sort(key=lambda r: r.created_at or datetime.min)
+            self.inventory_warnings = combined_inv_warn
+            self.bcv_warnings = combined_bcv_warn
+            self.deposit_cost_total_ves = tot_dep_cost
+            self.withdrawal_cost_total_ves = tot_wd_cost
+            self.withdrawal_cost_by_item_id = combined_wd_map
+            return combined_results
+
         starting_lots = (
             _coerce_initial_inventory(initial_inventory)
             if initial_inventory is not None

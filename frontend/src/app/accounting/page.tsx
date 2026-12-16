@@ -25,6 +25,7 @@ import {
   closeFiscalPeriod,
   createManualVoucher,
   createWalletMovement,
+  convertCryptoMovement,
   deleteWalletMovement,
   downloadAccountingExcel,
   downloadAccountingPdf,
@@ -134,6 +135,12 @@ const WALLET_DEPOSIT_OPTIONS: Array<{
     accountHint: "3.1.01 · 0% IGTF · Lote FIFO",
   },
   {
+    value: "LOAN_RECEIVED",
+    label: "Préstamo recibido (Capital trabajo)",
+    desc: "Préstamo en cripto (TRC20/Binance Pay) para operar sin tributar ISLR como ganancia.",
+    accountHint: "2.1.04 · Pasivo · 0% IGTF · Lote FIFO",
+  },
+  {
     value: "DIRECT_INCOME",
     label: "Cobro / Ingreso directo (ISLR)",
     desc: "Cobro recibido en USDT por venta o servicio fuera de P2P.",
@@ -169,6 +176,12 @@ const WALLET_WITHDRAWAL_OPTIONS: Array<{
     allowsIgtf: true,
   },
   {
+    value: "LOAN_REPAYMENT",
+    label: "Devolución / Pago de préstamo",
+    desc: "Devolución de préstamo de capital de trabajo recibido previamente.",
+    accountHint: "2.1.04 · Cancela Pasivo · 0% IGTF",
+  },
+  {
     value: "OWNER_DRAW",
     label: "Retiro personal del dueño",
     desc: "Uso personal del socio; separado de gastos y margen P2P.",
@@ -185,6 +198,10 @@ const WALLET_CATEGORY_BADGE: Record<WalletFiscalCategory, { label: string; cls: 
     label: "Aporte capital",
     cls: "bg-tertiary/10 border-tertiary/30 text-tertiary",
   },
+  LOAN_RECEIVED: {
+    label: "Préstamo 2.1.04",
+    cls: "bg-sky-500/15 border-sky-500/40 text-sky-300",
+  },
   DIRECT_INCOME: {
     label: "Ingreso 4.1.01",
     cls: "bg-emerald-500/15 border-emerald-500/40 text-emerald-300",
@@ -197,11 +214,36 @@ const WALLET_CATEGORY_BADGE: Record<WalletFiscalCategory, { label: string; cls: 
     label: "Pago tercero 5.2.04",
     cls: "bg-amber-500/10 border-amber-500/30 text-amber-300",
   },
+  LOAN_REPAYMENT: {
+    label: "Pago préstamo 2.1.04",
+    cls: "bg-sky-500/15 border-sky-500/40 text-sky-300",
+  },
   OWNER_DRAW: {
     label: "Retiro socio 3.1.02",
     cls: "bg-purple-500/10 border-purple-500/35 text-purple-300",
   },
 };
+
+function renderAssetBadge(assetRaw: string) {
+  const a = (assetRaw || "USDT").toUpperCase();
+  const cls =
+    a === "USDC"
+      ? "bg-sky-500/15 border-sky-500/40 text-sky-300"
+      : a === "FDUSD"
+      ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
+      : a === "BTC"
+      ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+      : a === "ETH"
+      ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-300"
+      : a === "BNB"
+      ? "bg-yellow-500/15 border-yellow-500/40 text-yellow-300"
+      : "bg-emerald-500/15 border-emerald-500/35 text-emerald-300";
+  return (
+    <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${cls}`}>
+      {a}
+    </span>
+  );
+}
 
 export default function AccountingPage() {
   const voucherInputRef = useRef<HTMLInputElement>(null);
@@ -249,6 +291,14 @@ export default function AccountingPage() {
   const [cutoffStartDate, setCutoffStartDate] = useState<string>("");
   const [syncingPeriodOrders, setSyncingPeriodOrders] = useState<boolean>(false);
   const [syncingBinancePay, setSyncingBinancePay] = useState<boolean>(false);
+  const [showConvertModal, setShowConvertModal] = useState<boolean>(false);
+  const [convFromAsset, setConvFromAsset] = useState<string>("USDC");
+  const [convToAsset, setConvToAsset] = useState<string>("USDT");
+  const [convFromAmount, setConvFromAmount] = useState<string>("");
+  const [convToAmount, setConvToAmount] = useState<string>("");
+  const [convTimestampVet, setConvTimestampVet] = useState<string>("");
+  const [convNote, setConvNote] = useState<string>("");
+  const [savingConvert, setSavingConvert] = useState<boolean>(false);
   const [syncingSheets, setSyncingSheets] = useState<boolean>(false);
   const [walletMovements, setWalletMovements] = useState<WalletMovementItem[]>([]);
   const [showWalletModal, setShowWalletModal] = useState<boolean>(false);
@@ -1804,6 +1854,16 @@ export default function AccountingPage() {
                     {syncingBinancePay ? "Sincronizando..." : "Sync Pay / Retiros"}
                   </span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setShowConvertModal(true)}
+                  disabled={periodClosed}
+                  title="Registrar permuta / conversión interna (ej. USDC o BTC a USDT) heredando costo histórico PEPS sin generar ganancia ficticia"
+                  className="px-2.5 py-1.5 rounded-lg bg-secondary/15 border border-secondary/35 hover:bg-secondary/25 disabled:opacity-50 text-[11px] font-mono font-semibold text-secondary flex items-center gap-1 whitespace-nowrap cursor-pointer"
+                >
+                  <span className="material-symbols-outlined text-[13px]">swap_horiz</span>
+                  <span>Convertir Cripto</span>
+                </button>
               </div>
             </div>
           </div>
@@ -2857,11 +2917,11 @@ export default function AccountingPage() {
                             }`}
                           >
                             {isDeposit ? "+" : "-"}
-                            {wm.amount.toFixed(4)} {wm.asset}
+                            <span className="inline-flex items-center gap-1.5">{wm.amount.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} {renderAssetBadge(wm.asset)}</span>
                           </div>
                           {wm.fee > 0 && (
                             <div className="text-[10px] text-slate-400">
-                              Com: {wm.fee.toFixed(4)} {wm.asset}
+                              Com: {wm.fee.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} {wm.asset}
                             </div>
                           )}
                         </div>
@@ -2983,10 +3043,10 @@ export default function AccountingPage() {
                             }`}
                           >
                             {isDeposit ? "+" : "-"}
-                            {wm.amount.toFixed(4)} {wm.asset}
+                            <span className="inline-flex items-center gap-1.5">{wm.amount.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} {renderAssetBadge(wm.asset)}</span>
                           </td>
                           <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
-                            {wm.fee > 0 ? `${wm.fee.toFixed(4)} ${wm.asset}` : "-"}
+                            {wm.fee > 0 ? `${wm.fee.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} ${wm.asset}` : "-"}
                           </td>
                           <td className="py-3 px-4 text-right">
                             <div className="inline-flex items-center justify-end gap-2">
@@ -4055,6 +4115,162 @@ export default function AccountingPage() {
           }
         />
       </div>
+
+      {/* Modal Conversión Interna Cripto (Permuta USDC/BTC -> USDT con arrastre de costo PEPS) */}
+      {showConvertModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-surface-container-low border border-[#283140] p-5 space-y-4 shadow-2xl">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="material-symbols-outlined text-secondary text-[20px]">swap_horiz</span>
+                <h3 className="text-sm font-bold text-white">Conversión Interna Cripto (Permuta PEPS)</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowConvertModal(false)}
+                className="text-slate-400 hover:text-white cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[18px]">close</span>
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-400 leading-relaxed">
+              Transfiere el costo histórico real en Bolívares desde <strong className="text-slate-200">{convFromAsset}</strong> hacia{" "}
+              <strong className="text-slate-200">{convToAsset}</strong> (0% IGTF, Bs. 0,00 de ganancia ficticia).
+            </p>
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                const fAmt = parseFloat(convFromAmount);
+                const tAmt = parseFloat(convToAmount);
+                if (!fAmt || fAmt <= 0 || !tAmt || tAmt <= 0) return;
+                setSavingConvert(true);
+                try {
+                  const res = await convertCryptoMovement({
+                    from_asset: convFromAsset,
+                    to_asset: convToAsset,
+                    from_amount: fAmt,
+                    to_amount: tAmt,
+                    timestamp_vet: convTimestampVet || undefined,
+                    note: convNote || undefined,
+                  });
+                  setShowConvertModal(false);
+                  setConvFromAmount("");
+                  setConvToAmount("");
+                  setConvNote("");
+                  setFeedback({
+                    type: "success",
+                    text: `Conversión ${fAmt} ${convFromAsset} → ${tAmt} ${convToAsset} asentada (Costo PEPS arrastrado: Bs. ${res.historical_cost_ves.toLocaleString("es-VE", { minimumFractionDigits: 2 })}).`,
+                  });
+                  await loadAccountingData();
+                } catch (err: any) {
+                  setFeedback({
+                    type: "error",
+                    text: err?.message || "No se pudo registrar la conversión cripto.",
+                  });
+                } finally {
+                  setSavingConvert(false);
+                }
+              }}
+              className="space-y-3"
+            >
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="flex flex-col gap-1 text-[11px] font-mono text-slate-300">
+                  <span>Activo origen (sale)</span>
+                  <select
+                    value={convFromAsset}
+                    onChange={(e) => setConvFromAsset(e.target.value)}
+                    className="px-2.5 py-2 rounded-lg bg-surface-container border border-[#283140] text-xs text-white"
+                  >
+                    <option value="USDC">USDC</option>
+                    <option value="FDUSD">FDUSD</option>
+                    <option value="BTC">BTC</option>
+                    <option value="ETH">ETH</option>
+                    <option value="BNB">BNB</option>
+                    <option value="USDT">USDT</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[11px] font-mono text-slate-300">
+                  <span>Activo destino (entra)</span>
+                  <select
+                    value={convToAsset}
+                    onChange={(e) => setConvToAsset(e.target.value)}
+                    className="px-2.5 py-2 rounded-lg bg-surface-container border border-[#283140] text-xs text-white"
+                  >
+                    <option value="USDT">USDT</option>
+                    <option value="USDC">USDC</option>
+                    <option value="FDUSD">FDUSD</option>
+                    <option value="BTC">BTC</option>
+                    <option value="ETH">ETH</option>
+                    <option value="BNB">BNB</option>
+                  </select>
+                </label>
+              </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="flex flex-col gap-1 text-[11px] font-mono text-slate-300">
+                  <span>Cantidad que sale ({convFromAsset})</span>
+                  <input
+                    type="number"
+                    step="any"
+                    required
+                    value={convFromAmount}
+                    onChange={(e) => setConvFromAmount(e.target.value)}
+                    placeholder="Ej: 50.00"
+                    className="px-2.5 py-2 rounded-lg bg-surface-container border border-[#283140] text-xs text-white font-mono"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[11px] font-mono text-slate-300">
+                  <span>Cantidad recibida ({convToAsset})</span>
+                  <input
+                    type="number"
+                    step="any"
+                    required
+                    value={convToAmount}
+                    onChange={(e) => setConvToAmount(e.target.value)}
+                    placeholder="Ej: 49.98"
+                    className="px-2.5 py-2 rounded-lg bg-surface-container border border-[#283140] text-xs text-white font-mono"
+                  />
+                </label>
+              </div>
+              <label className="flex flex-col gap-1 text-[11px] font-mono text-slate-300">
+                <span>Fecha y hora VET (opcional)</span>
+                <input
+                  type="datetime-local"
+                  value={convTimestampVet}
+                  onChange={(e) => setConvTimestampVet(e.target.value)}
+                  className="px-2.5 py-2 rounded-lg bg-surface-container border border-[#283140] text-xs text-white font-mono"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] font-mono text-slate-300">
+                <span>Nota / Referencia Convert (opcional)</span>
+                <input
+                  type="text"
+                  value={convNote}
+                  onChange={(e) => setConvNote(e.target.value)}
+                  placeholder="Ej: Binance Convert USDC -> USDT"
+                  className="px-2.5 py-2 rounded-lg bg-surface-container border border-[#283140] text-xs text-white"
+                />
+              </label>
+              <div className="flex justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowConvertModal(false)}
+                  className="px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] text-xs text-slate-300 cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingConvert}
+                  className="px-4 py-1.5 rounded-lg bg-secondary text-on-secondary text-xs font-bold hover:brightness-110 disabled:opacity-50 cursor-pointer"
+                >
+                  {savingConvert ? "Asentando..." : "Asentar Conversión"}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
     </AppShell>
   );
 }
