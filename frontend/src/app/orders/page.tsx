@@ -16,6 +16,7 @@ import {
   VENEZUELAN_BANK_CATALOG,
   downloadOrdersExport,
   getCachedApiResponse,
+  getCachedApiResponseByPrefix,
   getCurrentUser,
   getFiscalSummary,
   getOrders,
@@ -98,21 +99,27 @@ export default function OrdersPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const statementInputRef = useRef<HTMLInputElement>(null);
   const syncInFlightRef = useRef<boolean>(false);
-  const initialUser = typeof window !== "undefined" ? getCurrentUser() : null;
-  const initialOrdersRes =
-    typeof window !== "undefined"
-      ? getCachedApiResponse<OrderListResponse>("/api/orders?page=1&page_size=20&order_status=COMPLETED")
-      : null;
-  const initialSummary =
-    typeof window !== "undefined"
-      ? getCachedApiResponse<FiscalSummary>("/api/fiscal/summary?cost_method=FIFO&all_time=true")
-      : null;
+  const initialUser = null;
+  const initialOrdersRes: OrderListResponse | null = null;
+  const initialSummary: FiscalSummary | null = null;
 
   const [user, setUser] = useState<User | null>(initialUser);
-  const [orders, setOrders] = useState<OrderItem[]>(initialOrdersRes?.items || []);
-  const [totalOrders, setTotalOrders] = useState<number>(initialOrdersRes?.total || 0);
+
+  useEffect(() => {
+    const cachedU = getCurrentUser();
+    if (cachedU) setUser(cachedU);
+    const cachedOrders = getCachedApiResponseByPrefix<OrderListResponse>("/api/orders?");
+    if (cachedOrders && cachedOrders.items?.length) {
+      setOrders(cachedOrders.items);
+      setTotalOrders(cachedOrders.total || cachedOrders.items.length);
+      setFilteredAvgUnitPrice(cachedOrders.filtered_avg_unit_price ?? null);
+    }
+
+  }, []);
+  const [orders, setOrders] = useState<OrderItem[]>([]);
+  const [totalOrders, setTotalOrders] = useState<number>(0);
   const [filteredAvgUnitPrice, setFilteredAvgUnitPrice] = useState<number | null>(
-    initialOrdersRes?.filtered_avg_unit_price ?? null
+    null
   );
   const [page, setPage] = useState<number>(1);
   const pageSize = 20;
@@ -298,6 +305,7 @@ export default function OrdersPage() {
       sortBy,
       searchQuery,
       bankReconFilter,
+      assetFilter,
       costMethod,
     ]
   );

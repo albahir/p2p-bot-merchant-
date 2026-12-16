@@ -294,8 +294,9 @@ export interface ApiRequestOptions extends RequestInit {
 }
 
 const DEFAULT_GET_CACHE_TTL_MS = 15_000;
+const STALE_GET_CACHE_MAX_AGE_MS = 10 * 60_000;
 const _inFlightGets = new Map<string, Promise<unknown>>();
-const _responseCache = new Map<string, { data: unknown; expiresAt: number }>();
+const _responseCache = new Map<string, { data: unknown; expiresAt: number; staleUntil: number }>();
 
 export function clearClientSessionStorage(): void {
   _responseCache.clear();
@@ -340,14 +341,32 @@ function resolveCacheKey(endpoint: string): string {
   return `GET:${tokenScope}:${endpoint}`;
 }
 
-/** Lectura síncrona de caché en memoria para hidratar vistas en 0 ms al cambiar de pestaña. */
-export function getCachedApiResponse<T>(endpoint: string): T | null {
+/** Lectura síncrona de caché en memoria (incluye ventana stale-while-revalidate) para hidratar vistas en 0 ms. */
+export function getCachedApiResponse<T>(endpoint: string, allowStale = true): T | null {
   const key = resolveCacheKey(endpoint);
   const cached = _responseCache.get(key);
-  if (cached && Date.now() < cached.expiresAt) {
+  const now = Date.now();
+  if (cached && (now < cached.expiresAt || (allowStale && now < cached.staleUntil))) {
     return cached.data as T;
   }
   return null;
+}
+
+/** Busca la entrada más reciente en caché que coincida con un prefijo de endpoint (ej. "/api/orders?"). */
+export function getCachedApiResponseByPrefix<T>(endpointPrefix: string): T | null {
+  const token = getToken();
+  const tokenScope = isPublicApiEndpoint(endpointPrefix) ? "public" : token ? token.slice(-12) : "anon";
+  const fullPrefix = `GET:${tokenScope}:${endpointPrefix}`;
+  const now = Date.now();
+  let latest: { data: unknown; staleUntil: number } | null = null;
+  for (const [k, entry] of _responseCache.entries()) {
+    if (k.startsWith(fullPrefix) && now < entry.staleUntil) {
+      if (!latest || entry.staleUntil >= latest.staleUntil) {
+        latest = entry;
+      }
+    }
+  }
+  return latest ? (latest.data as T) : null;
 }
 
 /** Planifica tareas no bloqueantes con Prioritized Task Scheduling API (`scheduler.postTask`) y fallback a `setTimeout`. */
@@ -460,6 +479,7 @@ export async function apiRequest<T>(
       _responseCache.set(cacheKey, {
         data: payload,
         expiresAt: Date.now() + effectiveTtl,
+        staleUntil: Date.now() + Math.max(effectiveTtl, STALE_GET_CACHE_MAX_AGE_MS),
       });
     }
     return payload;
