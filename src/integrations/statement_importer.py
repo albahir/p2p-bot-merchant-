@@ -4471,9 +4471,12 @@ class BankStatementImporter:
             # Proximidad horaria exacta (Mercantil u otros con HH:MM:SS)
             if row.tx_time_vet and o_dt is not None:
                 if time_diff_sec <= 1800.0:
-                    score += 25.0
+                    score += 32.0
                 elif time_diff_sec <= 10800.0:
-                    score += 12.0
+                    score += 14.0
+                elif time_diff_sec > 28800.0 and o_bank is None:
+                    # En PagoMóvil (sin banco explícito en Binance), diferencia > 8h con hora exacta penaliza
+                    score -= 18.0
 
             # Nombre de contraparte o cédula
             o_cp_norm = normalize_text(cast(str | None, ord_item.counterparty_name))

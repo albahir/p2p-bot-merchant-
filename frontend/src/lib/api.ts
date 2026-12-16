@@ -2452,3 +2452,24 @@ export async function convertCryptoMovement(
     body: JSON.stringify(payload),
   });
 }
+
+
+export async function importBinanceConvertFile(file: File): Promise<{
+  imported_conversions: number;
+  skipped_duplicates: number;
+  skipped_invalid: number;
+}> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const token = typeof window !== "undefined" ? localStorage.getItem("p2p_token") : null;
+  const res = await fetch("/api/accounting/wallet-movements/import-convert", {
+    method: "POST",
+    headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Error ${res.status} importando archivo Convert.`);
+  }
+  return res.json();
+}

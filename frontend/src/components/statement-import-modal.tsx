@@ -108,6 +108,7 @@ interface StatementImportModalProps {
   onPreviewUpdated: (updated: StatementPreviewResponse) => void;
   onCommitted: (res: StatementCommitResponse) => void;
   onError: (msg: string) => void;
+  configuredUserBanks?: string[];
 }
 
 export function StatementImportModal({
@@ -118,12 +119,14 @@ export function StatementImportModal({
   onPreviewUpdated,
   onCommitted,
   onError,
+  configuredUserBanks,
 }: StatementImportModalProps) {
   const [bankName, setBankName] = useState<string>("");
   const [rows, setRows] = useState<EditableRow[]>([]);
   const [colMap, setColMap] = useState<Record<string, string>>({});
   const [reloadingMap, setReloadingMap] = useState<boolean>(false);
   const [committing, setCommitting] = useState<boolean>(false);
+  const [confirmUnconfiguredBank, setConfirmUnconfiguredBank] = useState<boolean>(false);
   const [filters, setFilters] = useState<StatementFiltersState>(() =>
     createDefaultStatementFilters()
   );
@@ -137,6 +140,7 @@ export function StatementImportModal({
   useEffect(() => {
     if (!preview) return;
     setBankName(preview.bank_name || "");
+    setConfirmUnconfiguredBank(false);
     setRows(
       preview.rows.map((r) => ({
         ...r,
@@ -198,6 +202,16 @@ export function StatementImportModal({
     }
     return map;
   }, [visibleRows, availableOrders]);
+
+  const bankNotInUserProfile = useMemo(() => {
+    if (!configuredUserBanks || configuredUserBanks.length === 0) return false;
+    const normDetected = (bankName || "").toLowerCase().trim();
+    if (!normDetected || normDetected.includes("desconocido")) return false;
+    return !configuredUserBanks.some((b) => {
+      const nb = b.toLowerCase().trim();
+      return nb === normDetected || nb.includes(normDetected) || normDetected.includes(nb);
+    });
+  }, [bankName, configuredUserBanks]);
 
   if (!isOpen || !preview) return null;
 
@@ -319,6 +333,31 @@ export function StatementImportModal({
     const expectedTrade = r.movement_type === "DEBIT" ? "BUY" : "SELL";
     return (
       <div className="space-y-1">
+        {bankNotInUserProfile && (
+          <div className="mx-6 mt-3 rounded-xl border border-rose-500/50 bg-rose-500/15 p-3.5 text-xs text-rose-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+            <div>
+              <p className="font-bold text-rose-300">
+                ⚠ Banco no configurado en tu perfil: {bankName}
+              </p>
+              <p className="mt-0.5 text-rose-200/90">
+                Tu perfil solo tiene configurado{" "}
+                <span className="font-semibold text-white">
+                  {(configuredUserBanks || []).join(", ")}
+                </span>
+                . Subir un extracto de otro banco puede conciliar operaciones por monto coincidente y descuadrar tus saldos.
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 shrink-0 cursor-pointer rounded-lg border border-rose-400/40 bg-rose-950/60 px-3 py-2 font-semibold text-rose-100">
+              <input
+                type="checkbox"
+                checked={confirmUnconfiguredBank}
+                onChange={(e) => setConfirmUnconfiguredBank(e.target.checked)}
+                className="rounded border-rose-400 text-rose-500 focus:ring-rose-500"
+              />
+              Confirmo que este extracto es mío
+            </label>
+          </div>
+        )}
         <select
           aria-label={`${isMobile ? "Orden P2P móvil fila" : "Orden P2P fila"} ${r.row_index}`}
           disabled={committing}
@@ -1218,7 +1257,7 @@ export function StatementImportModal({
             </button>
             <button
               type="button"
-              disabled={committing || activeRows.length === 0}
+              disabled={committing || activeRows.length === 0 || (bankNotInUserProfile && !confirmUnconfiguredBank)}
               onClick={handleConfirmCommit}
               className="px-4 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-45 cursor-pointer"
             >
