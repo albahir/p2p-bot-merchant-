@@ -229,8 +229,14 @@ function renderAssetBadge(assetRaw: string) {
   const cls =
     a === "USDC"
       ? "bg-sky-500/15 border-sky-500/40 text-sky-300"
+      : a === "FDUSD"
+      ? "bg-cyan-500/15 border-cyan-500/40 text-cyan-300"
       : a === "BTC"
       ? "bg-amber-500/15 border-amber-500/40 text-amber-300"
+      : a === "ETH"
+      ? "bg-indigo-500/15 border-indigo-500/40 text-indigo-300"
+      : a === "BNB"
+      ? "bg-yellow-500/15 border-yellow-500/40 text-yellow-300"
       : "bg-emerald-500/15 border-emerald-500/35 text-emerald-300";
   return (
     <span className={`inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono font-bold border ${cls}`}>
@@ -4176,8 +4182,10 @@ export default function AccountingPage() {
                     className="px-2.5 py-2 rounded-lg bg-surface-container border border-[#283140] text-xs text-white"
                   >
                     <option value="USDC">USDC</option>
-                    <option value="BTC">BTC</option>
                     <option value="FDUSD">FDUSD</option>
+                    <option value="BTC">BTC</option>
+                    <option value="ETH">ETH</option>
+                    <option value="BNB">BNB</option>
                     <option value="USDT">USDT</option>
                   </select>
                 </label>
@@ -4190,7 +4198,10 @@ export default function AccountingPage() {
                   >
                     <option value="USDT">USDT</option>
                     <option value="USDC">USDC</option>
+                    <option value="FDUSD">FDUSD</option>
                     <option value="BTC">BTC</option>
+                    <option value="ETH">ETH</option>
+                    <option value="BNB">BNB</option>
                   </select>
                 </label>
               </div>

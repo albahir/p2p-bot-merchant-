@@ -491,7 +491,7 @@ class FiscalReconciler:
         all_hist_movs = [
             m
             for m in self.wallet_repo.list_completed(start_date=history_start_dt, end_date=eff_end_dt)
-            if (m.asset or "").upper() == asset.upper() and not is_wallet_movement_pending(m)
+            if (asset_norm is None or (m.asset or "").upper() == asset_norm) and not is_wallet_movement_pending(m)
         ]
         bcv_map: dict[date, float] = {}
         for m in all_hist_movs:

@@ -1067,8 +1067,10 @@ export default function OrdersPage() {
                 <option value="ALL">Activo: Todos</option>
                 <option value="USDT">USDT</option>
                 <option value="USDC">USDC</option>
-                <option value="BTC">BTC</option>
                 <option value="FDUSD">FDUSD</option>
+                <option value="BTC">BTC</option>
+                <option value="ETH">ETH</option>
+                <option value="BNB">BNB</option>
               </select>
 
               {/* Selector Método Fiscal PEPS / Costo Promedio */}
