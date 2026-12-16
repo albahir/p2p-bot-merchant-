@@ -63,7 +63,8 @@ def _build_unified_timeline(
 ) -> list[tuple[datetime, int, int, str, Any]]:
     """Ordena cronológicamente órdenes P2P y movimientos de billetera no-P2P (depósitos/retiros)."""
     events: list[tuple[datetime, int, int, str, Any]] = []
-    norm_asset = asset_filter.strip().upper() if asset_filter else None
+    raw_af = asset_filter.strip().upper() if asset_filter else ""
+    norm_asset = None if raw_af in ("", "ALL", "TODOS", "*") else raw_af
     for idx, order in enumerate(orders):
         status_val = str(getattr(order, "order_status", "COMPLETED") or "COMPLETED").upper()
         if status_val != "COMPLETED":
@@ -82,9 +83,10 @@ def _build_unified_timeline(
         m_status = str(getattr(mov, "status", "COMPLETED") or "COMPLETED").upper()
         if m_status not in ("COMPLETED", "SUCCESS"):
             continue
-        m_asset = str(getattr(mov, "asset", "USDT") or "USDT").upper()
-        if m_asset != (norm_asset or "USDT"):
-            continue
+        if norm_asset is not None:
+            m_asset = str(getattr(mov, "asset", "USDT") or "USDT").upper()
+            if m_asset != norm_asset:
+                continue
         m_type = str(getattr(mov, "movement_type", "") or "").upper()
         if m_type not in ("DEPOSIT", "WITHDRAWAL"):
             continue
