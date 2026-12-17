@@ -721,6 +721,13 @@ def get_journal_entries(
     ]
 
 
+
+# Caché ligera de resúmenes de Libro Mayor (TTL 60s) para acelerar navegación /orders <-> /accounting
+import time as _ledger_time
+
+_LEDGER_CACHE: dict[tuple, tuple[float, list]] = {}
+_LEDGER_CACHE_TTL_SEC = 60.0
+
 @router.get("/ledger", response_model=list[LedgerSummaryResponse])
 def get_ledger_summaries(
     db: Annotated[Session, Depends(get_db)],
@@ -739,6 +746,10 @@ def get_ledger_summaries(
     init_b = float(initial_balance) if isinstance(initial_balance, (int, float)) else 0.0
     period_row = _get_period_balance_row(db, uid, f"{y}-{m:02d}")
     cutoff_date = cast(date | None, period_row.cutoff_start_date) if period_row is not None else None
+    _cache_key = (uid, y, m, clean_code or "", round(init_b, 2), str(cutoff_date or ""))
+    _cached = _LEDGER_CACHE.get(_cache_key)
+    if _cached is not None and (_ledger_time.monotonic() - _cached[0]) < _LEDGER_CACHE_TTL_SEC:
+        return _cached[1]
     if clean_code:
         summary = engine.calculate_ledger_for_account(
             account_code=clean_code,
@@ -778,7 +789,7 @@ def get_ledger_summaries(
         },
         cutoff_start_date=cutoff_date,
     )
-    return [
+    _ledger_resp = [
         LedgerSummaryResponse(
             account_code=s.account_code,
             account_name=s.account_name,
@@ -792,6 +803,8 @@ def get_ledger_summaries(
         )
         for s in summaries
     ]
+    _LEDGER_CACHE[_cache_key] = (_ledger_time.monotonic(), _ledger_resp)
+    return _ledger_resp
 
 
 def _build_accounting_export_context(
