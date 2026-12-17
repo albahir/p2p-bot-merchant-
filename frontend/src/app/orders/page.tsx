@@ -27,6 +27,7 @@ import {
   getCachedApiData,
   setCachedApiData,
 } from "@/lib/api";
+import { getIslrProjection, type IslrProjection } from "@/lib/api";
 
 type CostMethod = "FIFO" | "AVERAGE";
 type TradeFilter = "ALL" | "BUY" | "SELL";
@@ -143,6 +144,37 @@ export default function OrdersPage() {
   const [syncDays, setSyncDays] = useState<number>(30);
 
   const [fiscalSummary, setFiscalSummary] = useState<FiscalSummary | null>(initialSummary);
+  const [islrProjection, setIslrProjection] = useState<IslrProjection | null>(null);
+
+  useEffect(() => {
+    const netProfit = fiscalSummary?.net_profit_ves ?? 0;
+    if (netProfit <= 0) {
+      setIslrProjection(null);
+      return;
+    }
+    let cancelled = false;
+    getIslrProjection({
+      net_profit_ves: netProfit,
+      taxpayer_type: "NATURAL",
+      ut_value_ves: 43,
+      missing_cost_basis_qty: fiscalSummary?.missing_cost_basis_qty ?? 0,
+      bank_reconciled: Boolean((fiscalSummary?.bank_fees_ves ?? 0) > 0),
+    })
+      .then((res) => {
+        if (!cancelled) setIslrProjection(res);
+      })
+      .catch(() => {
+        if (!cancelled) setIslrProjection(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    fiscalSummary?.net_profit_ves,
+    fiscalSummary?.missing_cost_basis_qty,
+    fiscalSummary?.bank_fees_ves,
+  ]);
+
   const [loading, setLoading] = useState<boolean>(!initialOrdersRes);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [liveMode, setLiveMode] = useState<boolean>(false);
@@ -827,16 +859,45 @@ export default function OrdersPage() {
 
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
             <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
-              <span className="truncate">Precio promedio</span>
-              <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-slate-300 shrink-0">
-                analytics
+              <span
+                className="truncate cursor-help"
+                title="Cálculo aproximado de ISLR en Venezuela (Tarifa N.º 1, Persona Natural) sobre tu Utilidad Neta y UT = Bs. 43. Referencial; el monto final lo valida tu contador."
+              >
+                ISLR estimado (UT)
+              </span>
+              <span className="material-symbols-outlined text-[15px] sm:text-[16px] text-amber-400 shrink-0">
+                account_balance
               </span>
             </div>
-            <div className="mt-1.5 sm:mt-2 text-base sm:text-xl font-mono font-bold text-white tabular-nums truncate">
-              {avgUnitPrice > 0 ? `Bs. ${avgUnitPrice.toFixed(2)}` : "Bs. --"}
+            <div className="mt-1.5 sm:mt-2 text-base sm:text-xl font-mono font-bold text-amber-300 tabular-nums truncate">
+              {islrProjection
+                ? `Bs. ${islrProjection.estimated_tax_ves.toLocaleString("es-VE", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}`
+                : "Calculando..."}
             </div>
-            <div className="mt-1 text-[11px] font-mono text-slate-400 tabular-nums">
-              BCV: Bs. {(fiscalSummary?.bcv_rate ?? 0).toFixed(2)}
+            <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono text-slate-400 truncate">
+              {islrProjection ? (
+                <>
+                  <span>
+                    {islrProjection.estimated_tax_ut.toLocaleString("es-VE", {
+                      maximumFractionDigits: 2,
+                    })}{" "}
+                    UT · {islrProjection.rate_pct}%
+                  </span>
+                  {islrProjection.is_preliminary && (
+                    <span
+                      className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 text-[9px] cursor-help"
+                      title={islrProjection.warnings.join(" | ")}
+                    >
+                      Preliminar
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span>Tarifa N.º 1 · UT Bs. 43</span>
+              )}
             </div>
           </div>
         </section>

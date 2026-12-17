@@ -2577,3 +2577,49 @@ export async function importWalletHistoryFile(file: File, dryRun = false): Promi
   invalidateApiCache("/api/fiscal");
   return res.json();
 }
+
+
+export interface IslrProjection {
+  taxpayer_type: "NATURAL" | "JURIDICA";
+  ut_value_ves: number;
+  net_profit_ves: number;
+  extra_deductions_ves: number;
+  prior_loss_ves: number;
+  desgravamen_ut: number;
+  desgravamen_ves: number;
+  taxable_income_ves: number;
+  taxable_income_ut: number;
+  rate_pct: number;
+  subtrahend_ut: number;
+  rebates_ut: number;
+  gross_tax_ves: number;
+  retentions_ves: number;
+  estimated_tax_ut: number;
+  estimated_tax_ves: number;
+  effective_rate_pct: number;
+  is_preliminary: boolean;
+  warnings: string[];
+}
+
+export async function getIslrProjection(params: {
+  net_profit_ves: number;
+  taxpayer_type?: "NATURAL" | "JURIDICA";
+  ut_value_ves?: number;
+  extra_deductions_ves?: number;
+  prior_loss_ves?: number;
+  dependents_count?: number;
+  retentions_ves?: number;
+  missing_cost_basis_qty?: number;
+  bank_reconciled?: boolean;
+}): Promise<IslrProjection> {
+  const qs = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null) qs.set(k, String(v));
+  });
+  const res = await fetch(`${API_BASE_URL}/api/accounting/islr-projection?${qs.toString()}`, {
+    credentials: "include",
+  });
+    throw new Error("Error calculando proyección de ISLR.");
+  }
+  return res.json();
+}

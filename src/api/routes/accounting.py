@@ -3187,3 +3187,34 @@ async def import_wallet_history_file(
         "skipped_duplicates": skipped_duplicates,
         "skipped_invalid": skipped_invalid,
     }
+
+
+@router.get("/islr-projection")
+def get_islr_projection(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    net_profit_ves: float = Query(default=0.0, ge=0.0),
+    taxpayer_type: str = Query(default="NATURAL", pattern="^(NATURAL|JURIDICA)$"),
+    ut_value_ves: float = Query(default=43.0, gt=0.0),
+    extra_deductions_ves: float = Query(default=0.0, ge=0.0),
+    prior_loss_ves: float = Query(default=0.0, ge=0.0),
+    dependents_count: int = Query(default=0, ge=0, le=20),
+    retentions_ves: float = Query(default=0.0, ge=0.0),
+    missing_cost_basis_qty: float = Query(default=0.0, ge=0.0),
+    bank_reconciled: bool = Query(default=True),
+) -> dict[str, Any]:
+    """Proyección orientativa de ISLR (Venezuela, ordinarios) en UT y Bs."""
+    from src.core.islr_calculator import calculate_islr_projection
+
+    result = calculate_islr_projection(
+        net_profit_ves=net_profit_ves,
+        taxpayer_type="JURIDICA" if taxpayer_type == "JURIDICA" else "NATURAL",
+        ut_value_ves=ut_value_ves,
+        extra_deductions_ves=extra_deductions_ves,
+        prior_loss_ves=prior_loss_ves,
+        dependents_count=dependents_count,
+        retentions_ves=retentions_ves,
+        missing_cost_basis_qty=missing_cost_basis_qty,
+        bank_reconciled=bank_reconciled,
+    )
+    return result.to_dict()
