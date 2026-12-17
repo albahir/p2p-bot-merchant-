@@ -793,6 +793,7 @@ export async function getFilteredOrderbook(params: {
   amount_ves?: number | null;
   bank?: string;
   merchant_only?: boolean;
+  hide_promoted?: boolean;
   rows?: number;
 }): Promise<FilteredOrderbook> {
   const query = new URLSearchParams();
