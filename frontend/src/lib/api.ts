@@ -1,20 +1,57 @@
-const API_CACHE_TTL_MS = 120_000; // 120s navegación SWR
+const API_CACHE_TTL_MS = 120_000; // 120s de navegación (se invalida al sincronizar o importar CSV)
+const SESSION_CACHE_PREFIX = "p2p_swr_cache:";
 const apiResponseCache = new Map<string, { data: any; ts: number }>();
 
 export function getCachedApiData<T>(key: string): T | null {
   const entry = apiResponseCache.get(key);
-  if (!entry) return null;
-  return entry.data as T;
+  if (entry) {
+    return entry.data as T; // Stale-while-revalidate: devolver dato previo mientras refresca
+  }
+  if (typeof window !== "undefined") {
+    try {
+      const raw = window.sessionStorage.getItem(SESSION_CACHE_PREFIX + key);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { data: T; ts: number };
+        apiResponseCache.set(key, parsed);
+        return parsed.data;
+      }
+    } catch {
+      // Ignorar si sessionStorage no está disponible o el JSON es inválido
+    }
+  }
+  return null;
 }
 
 export function setCachedApiData<T>(key: string, data: T): void {
-  apiResponseCache.set(key, { data, ts: Date.now() });
+  const entry = { data, ts: Date.now() };
+  apiResponseCache.set(key, entry);
+  if (typeof window !== "undefined") {
+    try {
+      window.sessionStorage.setItem(SESSION_CACHE_PREFIX + key, JSON.stringify(entry));
+    } catch {
+      // Ignorar errores de cuota de sessionStorage
+    }
+  }
 }
 
 export function invalidateApiCache(prefix: string): void {
   for (const key of Array.from(apiResponseCache.keys())) {
     if (key.includes(prefix)) {
       apiResponseCache.delete(key);
+    }
+  }
+  if (typeof window !== "undefined") {
+    try {
+      const toRemove: string[] = [];
+      for (let i = 0; i < window.sessionStorage.length; i++) {
+        const k = window.sessionStorage.key(i);
+        if (k && k.startsWith(SESSION_CACHE_PREFIX) && k.includes(prefix)) {
+          toRemove.push(k);
+        }
+      }
+      toRemove.forEach((k) => window.sessionStorage.removeItem(k));
+    } catch {
+      // Ignorar errores de acceso a sessionStorage
     }
   }
 }
