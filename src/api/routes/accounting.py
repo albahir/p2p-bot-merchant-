@@ -15,7 +15,17 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Annotated, Any, Literal, cast
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Response,
+    UploadFile,
+    status,
+)
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, sessionmaker
@@ -728,14 +738,24 @@ import time as _ledger_time
 _LEDGER_CACHE: dict[tuple, tuple[float, list]] = {}
 _LEDGER_CACHE_TTL_SEC = 300.0
 
+
+def invalidate_ledger_cache(user_id: int) -> int:
+    """Invalida únicamente las claves de caché del usuario indicado (multi-usuario seguro)."""
+    keys_to_delete = [k for k in _LEDGER_CACHE if k and k[0] == user_id]
+    for k in keys_to_delete:
+        _LEDGER_CACHE.pop(k, None)
+    return len(keys_to_delete)
+
 @router.get("/ledger", response_model=list[LedgerSummaryResponse])
 def get_ledger_summaries(
+    response: Response,
     db: Annotated[Session, Depends(get_db)],
     current_user: Annotated[User, Depends(require_trader)],
     year: Annotated[int, Query()] = 2026,
     month: Annotated[int, Query()] = 11,
     account_code: Annotated[str | None, Query()] = None,
     initial_balance: Annotated[float, Query()] = 0.0,
+    force_refresh: Annotated[bool, Query()] = False,
 ) -> list[LedgerSummaryResponse]:
     """Consolida el Libro Mayor mensual por cuenta contable del operador."""
     uid = int(current_user.id) if current_user and current_user.id is not None else None
@@ -748,8 +768,10 @@ def get_ledger_summaries(
     cutoff_date = cast(date | None, period_row.cutoff_start_date) if period_row is not None else None
     _cache_key = (uid, y, m, clean_code or "", round(init_b, 2), str(cutoff_date or ""))
     _cached = _LEDGER_CACHE.get(_cache_key)
-    if _cached is not None and (_ledger_time.monotonic() - _cached[0]) < _LEDGER_CACHE_TTL_SEC:
+    if not force_refresh and _cached is not None and (_ledger_time.monotonic() - _cached[0]) < _LEDGER_CACHE_TTL_SEC:
+        response.headers['X-Ledger-Cache'] = 'HIT'
         return _cached[1]
+    response.headers['X-Ledger-Cache'] = 'MISS'
     if clean_code:
         summary = engine.calculate_ledger_for_account(
             account_code=clean_code,
