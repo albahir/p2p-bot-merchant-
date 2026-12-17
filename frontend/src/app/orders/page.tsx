@@ -24,6 +24,8 @@ import {
   reconcileOrphanVouchers,
   syncOrders,
   uploadOrdersFile,
+  getCachedApiData,
+  setCachedApiData,
 } from "@/lib/api";
 
 type CostMethod = "FIFO" | "AVERAGE";

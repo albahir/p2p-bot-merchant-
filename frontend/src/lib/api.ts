@@ -1,3 +1,24 @@
+const API_CACHE_TTL_MS = 120_000; // 120s navegación SWR
+const apiResponseCache = new Map<string, { data: any; ts: number }>();
+
+export function getCachedApiData<T>(key: string): T | null {
+  const entry = apiResponseCache.get(key);
+  if (!entry) return null;
+  return entry.data as T;
+}
+
+export function setCachedApiData<T>(key: string, data: T): void {
+  apiResponseCache.set(key, { data, ts: Date.now() });
+}
+
+export function invalidateApiCache(prefix: string): void {
+  for (const key of Array.from(apiResponseCache.keys())) {
+    if (key.includes(prefix)) {
+      apiResponseCache.delete(key);
+    }
+  }
+}
+
 /**
  * Cliente de API tipado para comunicarse con FastAPI.
  */

@@ -52,6 +52,8 @@ import {
   syncOrders,
   syncSheetsNow,
   uploadVoucherFile,
+  getCachedApiData,
+  setCachedApiData,
 } from "@/lib/api";
 import {
   createDefaultJournalFilters,
