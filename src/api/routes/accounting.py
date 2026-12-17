@@ -726,7 +726,7 @@ def get_journal_entries(
 import time as _ledger_time
 
 _LEDGER_CACHE: dict[tuple, tuple[float, list]] = {}
-_LEDGER_CACHE_TTL_SEC = 60.0
+_LEDGER_CACHE_TTL_SEC = 300.0
 
 @router.get("/ledger", response_model=list[LedgerSummaryResponse])
 def get_ledger_summaries(
