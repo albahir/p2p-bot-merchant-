@@ -2533,7 +2533,27 @@ export async function importBinanceConvertFile(file: File): Promise<{
   return res.json();
 }
 
-export async function importWalletHistoryFile(file: File): Promise<{
+export interface WalletHistoryPreviewRow {
+  timestamp: string;
+  direction: "IN" | "OUT";
+  asset: string;
+  amount: number;
+  fee: number;
+  channel: string;
+  txid: string;
+  status: "READY" | "DUPLICATE";
+}
+
+export interface WalletHistoryImportResult {
+  detected_type: string;
+  dry_run?: boolean;
+  imported_movements: number;
+  skipped_duplicates: number;
+  skipped_invalid: number;
+  preview_rows?: WalletHistoryPreviewRow[];
+}
+
+export async function importWalletHistoryFile(file: File, dryRun = false): Promise<WalletHistoryImportResult>: Promise<{
   detected_type?: string;
   imported_movements: number;
   skipped_duplicates: number;
@@ -2544,7 +2564,7 @@ export async function importWalletHistoryFile(file: File): Promise<{
   const token = getToken();
   const headers: Record<string, string> = {};
   if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetch(`${getApiBaseUrl()}/api/accounting/wallet-movements/import-history`, {
+  const res = await fetch(`${getApiBaseUrl()}/api/accounting/wallet-movements/import-history${dryRun ? "?dry_run=true" : ""}`, {
     method: "POST",
     headers,
     body: formData,
