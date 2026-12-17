@@ -253,6 +253,10 @@ def get_filtered_orderbook(
         default=False,
         description="Filtrar solo comerciantes verificados (escudo amarillo en Binance P2P)",
     ),
+    hide_promoted: bool = Query(
+        default=True,
+        description="Ocultar anuncios promocionados en el conteo y el libro de flujo",
+    ),
     rows: int = Query(
         default=10,
         ge=1,
@@ -267,6 +271,7 @@ def get_filtered_orderbook(
         amount_ves=amount_ves,
         bank=bank,
         merchant_only=merchant_only,
+        hide_promoted=hide_promoted,
         rows=rows,
     )
     return FilteredOrderbookResponse(

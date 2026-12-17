@@ -2520,7 +2520,7 @@ export async function importBinanceConvertFile(file: File): Promise<{
   const formData = new FormData();
   formData.append("file", file);
   const token = typeof window !== "undefined" ? localStorage.getItem("p2p_token") : null;
-  const res = await fetch("/api/accounting/wallet-movements/import-convert", {
+  const res = await fetch(`${getApiBaseUrl()}/api/accounting/wallet-movements/import-convert`, {
     method: "POST",
     headers: token ? { Authorization: `Bearer ${token}` } : undefined,
     body: formData,
@@ -2529,5 +2529,30 @@ export async function importBinanceConvertFile(file: File): Promise<{
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || `Error ${res.status} importando archivo Convert.`);
   }
+  return res.json();
+}
+
+export async function importWalletHistoryFile(file: File): Promise<{
+  detected_type?: string;
+  imported_movements: number;
+  skipped_duplicates: number;
+  skipped_invalid: number;
+}> {
+  const formData = new FormData();
+  formData.append("file", file);
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(`${getApiBaseUrl()}/api/accounting/wallet-movements/import-history`, {
+    method: "POST",
+    headers,
+    body: formData,
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || `Error ${res.status} importando historial.`);
+  }
+  invalidateApiCache("/api/accounting");
+  invalidateApiCache("/api/fiscal");
   return res.json();
 }

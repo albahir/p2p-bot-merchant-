@@ -1259,6 +1259,7 @@ class SpreadMonitor:
         amount_ves: float | None = None,
         bank: str = "Todos",
         merchant_only: bool = False,
+        hide_promoted: bool = True,
         rows: int = 10,
         client: Any | None = None,
     ) -> dict[str, Any]:
@@ -1279,6 +1280,7 @@ class SpreadMonitor:
             round(safe_usdt, 1),
             round(float(amount_ves or 0.0), -1),
             bool(merchant_only),
+            bool(hide_promoted),
             safe_rows,
         )
         if client is None:
@@ -1310,6 +1312,7 @@ class SpreadMonitor:
             clean_bank.lower(),
             round(trans_amount_ves, -2),
             bool(merchant_only),
+            bool(hide_promoted),
             safe_rows,
         )
         if client is None:

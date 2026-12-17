@@ -264,19 +264,25 @@ export default function SpreadMatrixPage() {
     }
   }, [debouncedUsdt, merchantOnly]);
 
+  const activeFlowBank =
+    profileMode !== "ALL_BANKS" && userBanks.length > 0
+      ? userBanks.join(",")
+      : "Todos";
+
   const fetchOrderbookFlow = useCallback(async () => {
     try {
       const data = await getFilteredOrderbook({
         amount_usdt: debouncedUsdt,
-        bank: "Todos",
+        bank: activeFlowBank,
         merchant_only: merchantOnly,
+        hide_promoted: true,
         rows: 8,
       });
       if (data) setOrderbookFlow(data);
     } catch {
       // Silencioso en fallo parcial de barra de flujo
     }
-  }, [debouncedUsdt, merchantOnly]);
+  }, [debouncedUsdt, activeFlowBank, merchantOnly]);
 
   const fetchMarketData = useCallback(async () => {
     setBoardRefreshKey((k) => k + 1);
@@ -761,7 +767,11 @@ export default function SpreadMatrixPage() {
           isMaker={isMaker}
           amountUsdt={amountUsdt}
           merchantTier={merchantTier}
-          selectedBankChip="Todos"
+          selectedBankChip={
+            profileMode !== "ALL_BANKS" && userBanks.length > 0
+              ? `Mis bancos (${userBanks.length})`
+              : "Todos"
+          }
           orderbookFlow={orderbookFlow}
           externalRefreshKey={boardRefreshKey}
           fallbackBuyBank={optimalRoute?.buyBank}

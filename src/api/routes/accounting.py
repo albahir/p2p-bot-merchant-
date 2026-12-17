@@ -3057,3 +3057,133 @@ async def import_binance_convert_file(
         "skipped_duplicates": skipped_duplicates,
         "skipped_invalid": skipped_invalid,
     }
+
+def _detect_binance_history_format(headers: list[str], filename: str = "") -> str | None:
+    norm = {h.strip().lower() for h in headers if h}
+    if {"tarifa", "id de transacción (txid)", "cantidad"}.issubset(norm) or {
+        "transaction fee", "txid", "amount"
+    }.issubset(norm):
+        return "WITHDRAWALS"
+    if {"id de transacción (txid)", "cantidad", "dirección"}.issubset(norm) or {
+        "txid", "amount", "address"
+    }.issubset(norm):
+        return "DEPOSITS"
+    if {"operación", "cambiar", "moneda"}.issubset(norm) or {
+        "operation", "change", "coin"
+    }.issubset(norm):
+        return "TRANSACTIONS"
+    fname = (filename or "").lower()
+    if any(k in fname for k in ("retiro", "withdraw")):
+        return "WITHDRAWALS"
+    if any(k in fname for k in ("depósito", "deposito", "deposit")):
+        return "DEPOSITS"
+    if any(k in fname for k in ("transaccion", "transaction")):
+        return "TRANSACTIONS"
+    return None
+
+
+@router.post("/wallet-movements/import-history")
+async def import_wallet_history_file(
+    file: UploadFile,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+):
+    raw = await file.read()
+    filename = (file.filename or "").lower()
+    rows: list[dict[str, Any]] = []
+    headers: list[str] = []
+    if filename.endswith(".xlsx") or filename.endswith(".xls"):
+        import openpyxl
+        wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+        ws = wb.active
+        all_rows = list(ws.iter_rows(values_only=True))
+        if all_rows:
+            headers = [str(c).strip() if c is not None else "" for c in all_rows[0]]
+            for r in all_rows[1:]:
+                rows.append({headers[i]: (r[i] if i < len(r) else None) for i in range(len(headers)) if headers[i]})
+    else:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig", errors="replace")))
+        headers = list(reader.fieldnames or [])
+        rows = list(reader)
+
+    file_type = _detect_binance_history_format(headers, filename)
+    if not file_type:
+        raise HTTPException(status_code=400, detail="Formato CSV/XLSX de Binance no reconocido.")
+
+    uid = current_user.id
+    repo = WalletMovementRepository(db, user_id=uid)
+    imported_movements = skipped_duplicates = skipped_invalid = 0
+
+    for row in rows:
+        try:
+            if file_type in ("WITHDRAWALS", "DEPOSITS"):
+                st = str(row.get("Estado") or row.get("Status") or "").strip().lower()
+                if st and st not in ("completed", "completado", "success", "éxito", "exito"):
+                    skipped_invalid += 1
+                    continue
+                raw_ts = str(row.get("Hora") or row.get("Date(UTC)") or "").strip()
+                asset = str(row.get("Moneda") or row.get("Coin") or "USDT").strip().upper()
+                network = str(row.get("Red") or row.get("Network") or "BINANCE").strip().upper()
+                amount_val = abs(Decimal(str(row.get("Cantidad") or row.get("Amount") or "0").replace(",", "")))
+                fee_val = abs(Decimal(str(row.get("Tarifa") or row.get("Transaction Fee") or "0").replace(",", ""))) if file_type == "WITHDRAWALS" else Decimal("0")
+                address = str(row.get("Dirección") or row.get("Address") or "").strip()
+                txid = str(row.get("ID de transacción (TXID)") or row.get("TXID") or "").strip()
+                if not raw_ts or amount_val <= 0:
+                    skipped_invalid += 1
+                    continue
+                ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone(timedelta(hours=-4)))
+                direction = "OUT" if file_type == "WITHDRAWALS" else "IN"
+                ext_id = txid or f"{file_type}:{asset}:{raw_ts}:{amount_val}"
+                if repo.exists_by_txid(ext_id):
+                    skipped_duplicates += 1
+                    continue
+                repo.create(
+                    timestamp=ts, direction=direction, channel=network, asset=asset,
+                    amount=float(amount_val), network_fee=float(fee_val),
+                    counterparty=address[:120] if address else f"{file_type} {network}",
+                    note=f"Importado CSV Binance ({file_type}) - {network}",
+                    txid=ext_id, status="PENDING_CLASSIFICATION",
+                )
+                imported_movements += 1
+            else:
+                op = str(row.get("Operación") or row.get("Operation") or "").strip().lower()
+                if any(k in op for k in ("p2p", "c2c", "transfer between", "transferencia entre")):
+                    skipped_invalid += 1
+                    continue
+                if not any(k in op for k in ("deposit", "depósito", "deposito", "withdraw", "retiro", "convert", "conversión")):
+                    skipped_invalid += 1
+                    continue
+                raw_ts = str(row.get("Hora") or row.get("UTC_Time") or "").strip()
+                asset = str(row.get("Moneda") or row.get("Coin") or "USDT").strip().upper()
+                change_val = Decimal(str(row.get("Cambiar") or row.get("Change") or "0").replace(",", ""))
+                remark = str(row.get("Comentario") or row.get("Remark") or "").strip()
+                if not raw_ts or change_val == 0:
+                    skipped_invalid += 1
+                    continue
+                ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                if ts.tzinfo is None:
+                    ts = ts.replace(tzinfo=timezone(timedelta(hours=-4)))
+                ext_id = f"TXHIST:{asset}:{raw_ts}:{change_val}:{op[:20]}"
+                if repo.exists_by_txid(ext_id):
+                    skipped_duplicates += 1
+                    continue
+                repo.create(
+                    timestamp=ts, direction="IN" if change_val > 0 else "OUT",
+                    channel="BINANCE_HISTORY", asset=asset, amount=float(abs(change_val)),
+                    network_fee=0.0, counterparty=remark[:120] if remark else op.title(),
+                    note=f"Historial Transacciones ({op})", txid=ext_id, status="PENDING_CLASSIFICATION",
+                )
+                imported_movements += 1
+        except Exception:
+            skipped_invalid += 1
+
+    db.commit()
+    invalidate_ledger_cache(uid)
+    return {
+        "detected_type": file_type,
+        "imported_movements": imported_movements,
+        "skipped_duplicates": skipped_duplicates,
+        "skipped_invalid": skipped_invalid,
+    }

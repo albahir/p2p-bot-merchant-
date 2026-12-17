@@ -54,6 +54,7 @@ import {
   uploadVoucherFile,
   getCachedApiData,
   setCachedApiData,
+  importWalletHistoryFile,
 } from "@/lib/api";
 import {
   createDefaultJournalFilters,
@@ -848,6 +849,28 @@ export default function AccountingPage() {
   }
 
   const convertFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [importingWalletHistory, setImportingWalletHistory] = useState(false);
+  const walletHistoryInputRef = useRef<HTMLInputElement | null>(null);
+  const handleImportWalletHistory = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setImportingWalletHistory(true);
+    try {
+      const res = await importWalletHistoryFile(file);
+      const label = res.detected_type ? ` [${res.detected_type}]` : "";
+      window.dispatchEvent(new Event("focus"));
+      console.info(
+        `Historial importado${label}: ${res.imported_movements} nuevos | ` +
+          `${res.skipped_duplicates} duplicados | ${res.skipped_invalid} omitidos.`
+      );
+      await loadAccountingDataRef.current();
+    } catch (err: any) {
+      console.error(err?.message || "Error importando historial de Binance.");
+    } finally {
+      setImportingWalletHistory(false);
+      e.target.value = "";
+    }
+  };
   const [importingConvert, setImportingConvert] = useState<boolean>(false);
 
   const handleImportConvertFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2118,6 +2141,21 @@ export default function AccountingPage() {
                   className="px-2.5 py-1 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-xs font-mono text-slate-200 cursor-pointer disabled:opacity-50"
                 >
                   {syncingBinancePay ? "Sincronizando..." : "Sincronizar Pay / Retiros"}
+                </button>
+                <input
+                  ref={walletHistoryInputRef}
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  className="hidden"
+                  onChange={handleImportWalletHistory}
+                />
+                <button
+                  type="button"
+                  disabled={importingWalletHistory}
+                  onClick={() => walletHistoryInputRef.current?.click()}
+                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
+                >
+                  {importingWalletHistory ? "Importando..." : "Importar Historial (.csv/.xlsx)"}
                 </button>
                 <button
                   type="button"
