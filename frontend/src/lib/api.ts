@@ -2554,11 +2554,6 @@ export interface WalletHistoryImportResult {
 }
 
 export async function importWalletHistoryFile(file: File, dryRun = false): Promise<WalletHistoryImportResult> {
-  detected_type?: string;
-  imported_movements: number;
-  skipped_duplicates: number;
-  skipped_invalid: number;
-}> {
   const formData = new FormData();
   formData.append("file", file);
   const token = getToken();
@@ -2616,7 +2611,11 @@ export async function getIslrProjection(params: {
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null) qs.set(k, String(v));
   });
-  const res = await fetch(`/api/accounting/islr-projection?${qs.toString()}`, {
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(`${getApiBaseUrl()}/api/accounting/islr-projection?${qs.toString()}`, {
+    headers,
     credentials: "include",
   });
   if (!res.ok) {
