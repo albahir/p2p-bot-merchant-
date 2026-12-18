@@ -73,7 +73,7 @@ VET_TZ = timezone(timedelta(hours=-4))
 
 MAX_STATEMENT_BYTES = MAX_STATEMENT_UPLOAD_BYTES  # 50 MB anti-DoS para extractos mensuales extensos
 MAX_STATEMENT_ROWS = 25000
-MAX_PDF_PAGES = 500
+MAX_PDF_PAGES = 1200
 PDF_AI_CHUNK_PAGES = 2
 _OCR_CONCURRENCY_SEMAPHORE = threading.BoundedSemaphore(2)
 MAX_OCR_IMAGE_WIDTH = 3600
@@ -2745,7 +2745,7 @@ class BankStatementImporter:
         eff_month: int | None = None
         year_explicit = default_year != datetime.now(VET_TZ).year
 
-        for p_idx, (raw_words, raw_page_w) in enumerate(pages_words[:MAX_PDF_PAGES]):
+        for p_idx, (raw_words, raw_page_w) in enumerate(pages_words):
             if not raw_words:
                 continue
             if y_tol is None:
