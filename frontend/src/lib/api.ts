@@ -2553,7 +2553,7 @@ export interface WalletHistoryImportResult {
   preview_rows?: WalletHistoryPreviewRow[];
 }
 
-export async function importWalletHistoryFile(file: File, dryRun = false): Promise<WalletHistoryImportResult>: Promise<{
+export async function importWalletHistoryFile(file: File, dryRun = false): Promise<WalletHistoryImportResult> {
   detected_type?: string;
   imported_movements: number;
   skipped_duplicates: number;
@@ -2616,9 +2616,10 @@ export async function getIslrProjection(params: {
   Object.entries(params).forEach(([k, v]) => {
     if (v !== undefined && v !== null) qs.set(k, String(v));
   });
-  const res = await fetch(`${API_BASE_URL}/api/accounting/islr-projection?${qs.toString()}`, {
+  const res = await fetch(`/api/accounting/islr-projection?${qs.toString()}`, {
     credentials: "include",
   });
+  if (!res.ok) {
     throw new Error("Error calculando proyección de ISLR.");
   }
   return res.json();

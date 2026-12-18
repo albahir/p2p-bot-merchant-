@@ -157,7 +157,7 @@ export default function OrdersPage() {
       net_profit_ves: netProfit,
       taxpayer_type: "NATURAL",
       ut_value_ves: 43,
-      missing_cost_basis_qty: fiscalSummary?.missing_cost_basis_qty ?? 0,
+      missing_cost_basis_qty: fiscalSummary?.has_missing_cost_basis ? 1 : 0,
       bank_reconciled: Boolean((fiscalSummary?.bank_fees_ves ?? 0) > 0),
     })
       .then((res) => {
@@ -171,7 +171,7 @@ export default function OrdersPage() {
     };
   }, [
     fiscalSummary?.net_profit_ves,
-    fiscalSummary?.missing_cost_basis_qty,
+    fiscalSummary?.has_missing_cost_basis,
     fiscalSummary?.bank_fees_ves,
   ]);
 
