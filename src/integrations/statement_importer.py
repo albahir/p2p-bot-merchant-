@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace, field
 from datetime import UTC, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from functools import lru_cache
