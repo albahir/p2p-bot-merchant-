@@ -3186,7 +3186,34 @@ class BankStatementImporter:
                     page.get_textmap.cache_clear()
                 if compact_words:
                     has_any_text = True
-                pages_words.append((compact_words, page_w))
+                    # Detectar PDF de doble columna (ej. Mercantil Cuenta Corriente):
+                    # dos cabeceras "FECHA" en mitades opuestas de la misma página.
+                    mid_x = page_w / 2.0
+                    has_left_fecha = any(
+                        w["text"].upper().startswith("FECHA") and w["x0"] < mid_x * 0.65
+                        for w in compact_words
+                    )
+                    has_right_fecha = any(
+                        w["text"].upper().startswith("FECHA") and w["x0"] >= mid_x * 0.90
+                        for w in compact_words
+                    )
+                    if has_left_fecha and has_right_fecha:
+                        left_words = [w for w in compact_words if w["x1"] <= mid_x + 4.0]
+                        right_words = [
+                            {
+                                **w,
+                                "x0": max(0.0, w["x0"] - mid_x),
+                                "x1": max(0.0, w["x1"] - mid_x),
+                            }
+                            for w in compact_words
+                            if w["x0"] >= mid_x - 4.0
+                        ]
+                        if left_words:
+                            pages_words.append((left_words, mid_x))
+                        if right_words:
+                            pages_words.append((right_words, mid_x))
+                    else:
+                        pages_words.append((compact_words, page_w))
                 if (p_idx + 1) % 20 == 0:
                     gc.collect()
                 # Corte temprano si las primeras 5 páginas de un PDF largo no tienen capa de texto
