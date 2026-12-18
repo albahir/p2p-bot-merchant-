@@ -74,6 +74,55 @@ VET_TZ = timezone(timedelta(hours=-4))
 MAX_STATEMENT_BYTES = MAX_STATEMENT_UPLOAD_BYTES  # 50 MB anti-DoS para extractos mensuales extensos
 MAX_STATEMENT_ROWS = 25000
 MAX_PDF_PAGES = 1200
+
+def _dedupe_mercantil_rows(
+    rows: list[ParsedStatementRow],
+    bank_name: str | None,
+) -> list[ParsedStatementRow]:
+    """Descarta anexos repetidos de Mercantil y deduplica por referencia normalizada."""
+    if (bank_name or "").upper() != "MERCANTIL" or len(rows) <= 1:
+        return rows
+
+    filtered_rows: list[ParsedStatementRow] = []
+    for r in rows:
+        c_up = (r.concept or "").upper()
+        if (
+            "SALDO AL FINAL DEL PERIODO" in c_up
+            or "OPERACIONES CON SU LLAVE MERCANTIL" in c_up
+            or "MERCANTIL EN LINEA" in c_up
+            or "PUNTOS DE VENTA" in c_up
+        ):
+            break
+        filtered_rows.append(r)
+    if filtered_rows:
+        rows = filtered_rows
+
+    deduped_map: dict[tuple[str, str, float], ParsedStatementRow] = {}
+    ordered_keys: list[tuple[str, str, float]] = []
+    for r in rows:
+        ref_key = (r.reference_number or "").strip().lstrip("0") or ""
+        if not ref_key:
+            no_ref_key = (
+                f"__noref_{len(ordered_keys)}",
+                r.movement_type,
+                round(float(r.amount_ves), 2),
+            )
+            ordered_keys.append(no_ref_key)
+            deduped_map[no_ref_key] = r
+            continue
+        k = (ref_key, r.movement_type, round(float(r.amount_ves), 2))
+        existing = deduped_map.get(k)
+        if existing is None:
+            ordered_keys.append(k)
+            deduped_map[k] = r
+        elif len(r.concept or "") > len(existing.concept or ""):
+            deduped_map[k] = r
+
+    return [
+        replace(deduped_map[k], row_index=idx)
+        for idx, k in enumerate(ordered_keys)
+    ]
+
 PDF_AI_CHUNK_PAGES = 2
 _OCR_CONCURRENCY_SEMAPHORE = threading.BoundedSemaphore(2)
 MAX_OCR_IMAGE_WIDTH = 3600
@@ -3130,6 +3179,7 @@ class BankStatementImporter:
         )
         del pages_words
         gc.collect()
+        rows = _dedupe_mercantil_rows(rows, detected_bank)
         return rows, detected_bank, eff_year, True, warnings, cover_summary
 
     def _extract_pdf_with_pdfplumber(
@@ -3240,6 +3290,7 @@ class BankStatementImporter:
         )
         del pages_words
         gc.collect()
+        rows = _dedupe_mercantil_rows(rows, detected_bank)
         return rows, detected_bank, eff_year, True, warnings, cover_summary
 
     def _extract_continuation_text(self, wl: _PdfWordLine, bands: list[_PdfColAnchor]) -> str:
