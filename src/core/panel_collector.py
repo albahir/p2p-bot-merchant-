@@ -2,11 +2,86 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import random
+import threading
+import time
+from collections import defaultdict, deque
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+
+import httpx
 
 if TYPE_CHECKING:
     from fastapi import WebSocket
+
+# TODO iteración 2: leer del spec cuando se soporten múltiples pares
+DEFAULT_ASSET = "USDT"
+DEFAULT_FIAT = "VES"
+DEFAULT_TRADE_TYPE = "BUY"
+
+MIN_RESULTS_THRESHOLD: int = int(os.getenv("MIN_RESULTS_THRESHOLD", "5"))
+HIGH_AMOUNT_THRESHOLD: int = int(os.getenv("ESCAPE_TRANS_AMOUNT_THRESHOLD", "500000"))
+
+BAPI_SEARCH_URL = "https://p2p.binance.com/bapi/c2c/v2/friendly/c2c/adv/search"
+BAPI_HEADERS: dict[str, str] = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    "Content-Type": "application/json",
+}
+GLOBAL_MAX_CONCURRENCY = 24
+PER_PROXY_MAX_CONCURRENCY = 5
+RATE_LIMIT_BACKOFF_SECONDS: tuple[float, float, float] = (10.0, 30.0, 90.0)
+TIMEOUT_BACKOFF_SECONDS: tuple[float, float, float] = (5.0, 15.0, 45.0)
+HEALTH_CHECK_TIMEOUT_SECONDS = 3.0
+STALE_CACHE_TTL_SECONDS = 60.0
+ESCAPE_CACHE_TTL_SECONDS = 10.0
+
+
+@dataclass(frozen=True)
+class FetchResult:
+    """Resultado de fetch deduplicado con soporte de respaldo stale_cache (TTL 60s)."""
+
+    ads: list[dict[str, Any]] | None
+    stale: bool = False
+    error: str | None = None
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    """Configuración de una salida HTTP hacia Binance P2P."""
+
+    label: str
+    proxy_url: str | None
+
+
+def parse_proxy_pool(raw_env: str | None = None) -> list[ProxyConfig]:
+    """Parsea P2P_BAPI_PROXY_URLS (ej. 'direct,socks5://warp2:1080,socks5://warp3:1080')."""
+    raw = (os.getenv("P2P_BAPI_PROXY_URLS", "") if raw_env is None else raw_env).strip()
+    if not raw:
+        return [ProxyConfig(label="direct", proxy_url=None)]
+
+    entries: list[ProxyConfig] = []
+    seen_labels: set[str] = set()
+    for idx, chunk in enumerate(raw.split(",")):
+        entry = chunk.strip()
+        if not entry:
+            continue
+        if entry.lower() == "direct":
+            label = "direct"
+            proxy_url: str | None = None
+        else:
+            parsed = urlparse(entry)
+            label = parsed.hostname or f"proxy-{idx + 1}"
+            proxy_url = entry
+        if label in seen_labels:
+            label = f"{label}-{idx + 1}"
+        seen_labels.add(label)
+        entries.append(ProxyConfig(label=label, proxy_url=proxy_url))
+
+    return entries or [ProxyConfig(label="direct", proxy_url=None)]
 
 
 # Nota de iteración 2: si escape_rate > 30%, promover `pay_types` (traducidos vía
@@ -44,6 +119,7 @@ class PanelSub:
     filters: PanelFilters
     websocket: WebSocket
     filters_strict: bool = False
+    target_rows: int = 10
 
 
 _BANK_MATCH_ALIASES: dict[str, str] = {
@@ -96,10 +172,10 @@ def _ad_matches_bank(ad_banks: Any, target_bank: str | None) -> bool:
 
 def build_panel_sub_from_spec(spec: dict[str, Any], websocket: WebSocket) -> PanelSub:
     """Construye PanelSub (CanonicalKey mínima + PanelFilters) desde una suscripción WS actual."""
-    asset = str(spec.get("asset") or "USDT").strip().upper() or "USDT"
-    fiat = str(spec.get("fiat") or "VES").strip().upper() or "VES"
-    raw_side = str(spec.get("trade_type") or "BUY").strip().upper()
-    trade_type = "SELL" if raw_side == "SELL" else "BUY"
+    asset = str(spec.get("asset") or DEFAULT_ASSET).strip().upper() or DEFAULT_ASSET
+    fiat = str(spec.get("fiat") or DEFAULT_FIAT).strip().upper() or DEFAULT_FIAT
+    raw_side = str(spec.get("trade_type") or DEFAULT_TRADE_TYPE).strip().upper()
+    trade_type = "SELL" if raw_side == "SELL" else DEFAULT_TRADE_TYPE
 
     raw_rows = int(spec.get("rows") or 10)
     safe_rows = max(1, min(raw_rows, 20))
@@ -127,13 +203,7 @@ def build_panel_sub_from_spec(spec: dict[str, Any], websocket: WebSocket) -> Pan
     sort_by = str(spec.get("sort_by") or "price").strip().lower() or "price"
     panel_id = str(spec.get("panel_id") or "").strip() or "panel-1"
 
-    filters_strict = bool(
-        amount_ves > 0.0
-        or norm_bank is not None
-        or merchant_only
-        or hide_promoted
-        or max_time_min is not None
-    )
+    filters_strict = (norm_bank is not None) or merchant_only or (max_time_min is not None)
 
     return PanelSub(
         panel_id=panel_id,
@@ -154,6 +224,7 @@ def build_panel_sub_from_spec(spec: dict[str, Any], websocket: WebSocket) -> Pan
         ),
         websocket=websocket,
         filters_strict=filters_strict,
+        target_rows=safe_rows,
     )
 
 
@@ -215,3 +286,495 @@ def apply_panel_filters(
         filtered = [*promo, *organic]
 
     return filtered
+
+
+def _serialize_bapi_ads_if_needed(
+    raw_items: list[dict[str, Any]],
+    *,
+    trade_type: str,
+    asset: str,
+    fiat: str,
+) -> list[dict[str, Any]]:
+    """Convierte ítems crudos de Binance BAPI (adv+advertiser) al esquema serializado sin alterar dicts ya serializados."""
+    if not raw_items:
+        return []
+    first = raw_items[0]
+    if not (isinstance(first, dict) and "adv" in first and "advertiser" in first):
+        return raw_items
+
+    from src.core.binance_schemas import BinanceSearchOrderItem
+    from src.core.spread_monitor import SpreadMonitor
+
+    sm = SpreadMonitor()
+    out: list[dict[str, Any]] = []
+    for raw_item in raw_items:
+        try:
+            parsed = BinanceSearchOrderItem.model_validate(raw_item)
+            serialized = sm._serialize_orderbook_ad(
+                item=parsed,
+                trade_type=trade_type,
+                asset=asset,
+                fiat=fiat,
+            )
+            if serialized is not None:
+                out.append(serialized)
+        except (ValueError, TypeError, KeyError):
+            continue
+    return out
+
+
+class PanelCollector:
+    """Singleton asíncrono encargado de recolectar libros P2P deduplicados (Paso 2: fetch_deduped y pacing)."""
+
+    _instance: PanelCollector | None = None
+    _instance_lock = threading.Lock()
+
+    def __init__(
+        self,
+        *,
+        proxies: list[ProxyConfig] | None = None,
+        transport_factory: Callable[[ProxyConfig], httpx.AsyncBaseTransport] | None = None,
+    ) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._proxies: list[ProxyConfig] = list(proxies) if proxies is not None else parse_proxy_pool()
+        self._transport_factory = transport_factory
+        self._clients: dict[str, httpx.AsyncClient] = {}
+        self._sems: dict[str, asyncio.Semaphore] = {}
+        self._global_sem: asyncio.Semaphore | None = None
+        self._in_flight: dict[str, int] = {p.label: 0 for p in self._proxies}
+        self._cooldowns: dict[str, float] = {p.label: 0.0 for p in self._proxies}
+        self._cooldown_level: dict[str, int] = {p.label: 0 for p in self._proxies}
+        self._needs_health_check: dict[str, bool] = {p.label: False for p in self._proxies}
+        self._health_check_locks: dict[str, asyncio.Lock] = {}
+        self._sf_lock: asyncio.Lock | None = None
+        self._sf_inflight: dict[CanonicalKey, asyncio.Task[list[dict[str, Any]] | None]] = {}
+        self._stale_cache: dict[CanonicalKey, tuple[float, list[dict[str, Any]]]] = {}
+        self._escape_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
+        self._metrics: dict[str, Any] = {
+            "requests_200": defaultdict(int),
+            "requests_429": defaultdict(int),
+            "requests_403": defaultdict(int),
+            "timeouts": defaultdict(int),
+            "cooldown_remaining_sec": {p.label: 0.0 for p in self._proxies},
+            "in_flight": {p.label: 0 for p in self._proxies},
+            "health_check_success": defaultdict(int),
+            "health_check_fail": defaultdict(int),
+            "unique_keys_per_tick": 0,
+            "total_panels_per_tick": 0,
+            "active_ws_clients": 0,
+            "escape_fetches_per_tick": 0,
+            "escape_failures_total": 0,
+            "escape_cache_hits": 0,
+            "escape_cache_misses": 0,
+            "tick_duration_ms": deque(maxlen=60),
+            "stale_cache_hits": 0,
+            "error_fallback_count": 0,
+        }
+
+    @classmethod
+    def get_instance(cls) -> PanelCollector:
+        """Retorna la instancia singleton del colector."""
+        if cls._instance is None:
+            with cls._instance_lock:
+                if cls._instance is None:
+                    cls._instance = cls()
+        return cls._instance
+
+    @classmethod
+    def reset_instance(cls) -> None:
+        """Restablece la instancia singleton (solo para tests)."""
+        with cls._instance_lock:
+            cls._instance = None
+
+    def _assert_same_loop(self) -> None:
+        running_loop = asyncio.get_running_loop()
+        if self._loop is None:
+            raise RuntimeError("PanelCollector must be started before lazy initialization")
+        if running_loop is not self._loop:
+            raise RuntimeError("PanelCollector initialized on different event loop")
+
+    def _init_loop_resources(self) -> None:
+        """Inicializa clientes AsyncClient, semáforos y locks vinculados al loop activo."""
+        self._global_sem = asyncio.Semaphore(GLOBAL_MAX_CONCURRENCY)  # defensa: techo si se añaden más salidas
+        self._sf_lock = asyncio.Lock()
+        for p in self._proxies:
+            if p.label not in self._sems:
+                self._sems[p.label] = asyncio.Semaphore(PER_PROXY_MAX_CONCURRENCY)
+            if p.label not in self._health_check_locks:
+                self._health_check_locks[p.label] = asyncio.Lock()
+            if p.label not in self._clients:
+                client_kwargs: dict[str, Any] = {
+                    "timeout": httpx.Timeout(connect=2.5, read=3.5, write=2.5, pool=2.5),
+                    "limits": httpx.Limits(max_connections=10, max_keepalive_connections=5),
+                }
+                if self._transport_factory is not None:
+                    client_kwargs["transport"] = self._transport_factory(p)
+                elif p.proxy_url:
+                    client_kwargs["proxy"] = p.proxy_url
+                self._clients[p.label] = httpx.AsyncClient(**client_kwargs)
+
+    async def startup(self) -> None:
+        """Enlaza el colector al event loop actual de FastAPI e inicializa AsyncClients."""
+        running_loop = asyncio.get_running_loop()
+        if self._loop is not None and self._loop is not running_loop:
+            raise RuntimeError("PanelCollector initialized on different event loop")
+        self._loop = running_loop
+        self._init_loop_resources()
+
+    async def _ensure_ready(self) -> None:
+        running_loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = running_loop
+        elif self._loop is not running_loop:
+            raise RuntimeError("PanelCollector initialized on different event loop")
+        if not self._clients or self._sf_lock is None:
+            self._init_loop_resources()
+
+    async def aclose(self) -> None:
+        """Cierra todos los AsyncClient activos antes de reset_instance()."""
+        for client in list(self._clients.values()):
+            await client.aclose()
+        self._clients.clear()
+        self._sems.clear()
+        self._health_check_locks.clear()
+        self._sf_inflight.clear()
+        self._global_sem = None
+        self._sf_lock = None
+        self._loop = None
+
+    def record_tick_duration(self, duration_ms: float) -> None:
+        """Registra duración del tick en ms (deque maxlen=60)."""
+        self._metrics["tick_duration_ms"].append(round(max(0.0, float(duration_ms)), 3))
+
+    def get_metrics_snapshot(self, *, active_ws_clients: int | None = None) -> dict[str, Any]:
+        """Retorna copia JSON-serializable de todas las métricas actuales del colector."""
+        self._sync_dynamic_metrics()
+        if active_ws_clients is not None:
+            self._metrics["active_ws_clients"] = int(active_ws_clients)
+
+        durations = sorted(float(x) for x in self._metrics["tick_duration_ms"])
+        p50_ms = durations[len(durations) // 2] if durations else 0.0
+        p95_idx = min(len(durations) - 1, int(len(durations) * 0.95)) if durations else 0
+        p95_ms = durations[p95_idx] if durations else 0.0
+        total_panels = int(self._metrics.get("total_panels_per_tick") or 0)
+        unique_keys = int(self._metrics.get("unique_keys_per_tick") or 0)
+        dedup_ratio = round(unique_keys / total_panels, 4) if total_panels > 0 else 0.0
+        escape_tick = int(self._metrics.get("escape_fetches_per_tick") or 0)
+        escape_rate = round(escape_tick / total_panels, 4) if total_panels > 0 else 0.0
+
+        return {
+            "requests_200": dict(self._metrics["requests_200"]),
+            "requests_429": dict(self._metrics["requests_429"]),
+            "requests_403": dict(self._metrics["requests_403"]),
+            "timeouts": dict(self._metrics["timeouts"]),
+            "cooldown_remaining_sec": dict(self._metrics["cooldown_remaining_sec"]),
+            "in_flight": dict(self._metrics["in_flight"]),
+            "health_check_success": dict(self._metrics["health_check_success"]),
+            "health_check_fail": dict(self._metrics["health_check_fail"]),
+            "active_ws_clients": int(self._metrics.get("active_ws_clients") or 0),
+            "unique_keys_per_tick": unique_keys,
+            "total_panels_per_tick": total_panels,
+            "dedup_ratio": dedup_ratio,
+            "escape_fetches_per_tick": escape_tick,
+            "escape_rate": escape_rate,
+            "escape_failures_total": int(self._metrics.get("escape_failures_total") or 0),
+            "escape_cache_hits": int(self._metrics.get("escape_cache_hits") or 0),
+            "escape_cache_misses": int(self._metrics.get("escape_cache_misses") or 0),
+            "tick_duration_ms": list(self._metrics["tick_duration_ms"]),
+            "tick_p50_ms": round(p50_ms, 2),
+            "tick_p95_ms": round(p95_ms, 2),
+            "stale_cache_hits": int(self._metrics.get("stale_cache_hits") or 0),
+            "error_fallback_count": int(self._metrics.get("error_fallback_count") or 0),
+        }
+
+    def get_proxy_health(self) -> dict[str, dict[str, Any]]:
+        """Retorna métricas de salud por salida (label solamente; nunca expone proxy_url ni credenciales)."""
+        self._sync_dynamic_metrics()
+        out: dict[str, dict[str, Any]] = {}
+        for p in self._proxies:
+            label = p.label
+            out[label] = {
+                "requests_200": int(self._metrics["requests_200"].get(label, 0)),
+                "requests_429": int(self._metrics["requests_429"].get(label, 0)),
+                "requests_403": int(self._metrics["requests_403"].get(label, 0)),
+                "timeouts": int(self._metrics["timeouts"].get(label, 0)),
+                "cooldown_remaining_sec": float(self._metrics["cooldown_remaining_sec"].get(label, 0.0)),
+                "cooldown_level": int(self._cooldown_level.get(label, 0)),
+                "in_flight": int(self._metrics["in_flight"].get(label, 0)),
+                "health_check_success": int(self._metrics["health_check_success"].get(label, 0)),
+                "health_check_fail": int(self._metrics["health_check_fail"].get(label, 0)),
+            }
+        return out
+
+    def _sync_dynamic_metrics(self) -> None:
+        now = time.monotonic()
+        self._metrics["cooldown_remaining_sec"] = {
+            p.label: max(0.0, round(self._cooldowns.get(p.label, 0.0) - now, 3))
+            for p in self._proxies
+        }
+        self._metrics["in_flight"] = {
+            p.label: int(self._in_flight.get(p.label, 0))
+            for p in self._proxies
+        }
+
+    def _apply_cooldown(self, proxy_label: str, *, is_timeout: bool) -> None:
+        schedule = TIMEOUT_BACKOFF_SECONDS if is_timeout else RATE_LIMIT_BACKOFF_SECONDS
+        next_level = min(3, self._cooldown_level.get(proxy_label, 0) + 1)
+        self._cooldown_level[proxy_label] = next_level
+        duration = schedule[next_level - 1]
+        self._cooldowns[proxy_label] = time.monotonic() + duration
+        if proxy_label != "direct":
+            self._needs_health_check[proxy_label] = True
+        self._sync_dynamic_metrics()
+
+    async def _run_health_check(self, proxy_label: str) -> bool:
+        """Ejecuta 1 request trivial de re-entry antes de reintegrar warp2/warp3 tras cooldown."""
+        client = self._clients[proxy_label]
+        payload = {
+            "asset": DEFAULT_ASSET,
+            "fiat": DEFAULT_FIAT,
+            "tradeType": DEFAULT_TRADE_TYPE,
+            "page": 1,
+            "rows": 1,
+            "transAmount": 0,
+            "payTypes": [],
+            "countries": [],
+            "publisherType": None,
+        }
+        try:
+            resp = await client.post(
+                BAPI_SEARCH_URL,
+                json=payload,
+                headers=BAPI_HEADERS,
+                timeout=HEALTH_CHECK_TIMEOUT_SECONDS,
+            )
+            if resp.status_code == 200:
+                self._needs_health_check[proxy_label] = False
+                self._cooldown_level[proxy_label] = 0
+                self._cooldowns[proxy_label] = 0.0
+                self._metrics["health_check_success"][proxy_label] += 1
+                self._sync_dynamic_metrics()
+                return True
+        except (httpx.TimeoutException, httpx.RequestError):
+            pass
+
+        level = max(1, min(3, self._cooldown_level.get(proxy_label, 1)))
+        duration = RATE_LIMIT_BACKOFF_SECONDS[level - 1]
+        self._cooldowns[proxy_label] = time.monotonic() + duration
+        self._metrics["health_check_fail"][proxy_label] += 1
+        self._sync_dynamic_metrics()
+        return False
+
+    async def _select_healthy_proxy(self) -> str | None:
+        now = time.monotonic()
+        candidates = [
+            p.label
+            for p in self._proxies
+            if self._cooldowns.get(p.label, 0.0) <= now
+        ]
+        if not candidates:
+            return None
+
+        candidates.sort(key=lambda lbl: self._in_flight.get(lbl, 0))
+        for lbl in candidates:
+            if lbl != "direct" and self._needs_health_check.get(lbl, False):
+                hc_lock = self._health_check_locks[lbl]
+                async with hc_lock:
+                    if self._cooldowns.get(lbl, 0.0) > time.monotonic():
+                        continue
+                    if self._needs_health_check.get(lbl, False):
+                        healthy = await self._run_health_check(lbl)
+                        if not healthy:
+                            continue
+            return lbl
+        return None
+
+    async def _post_bapi(
+        self,
+        payload: dict[str, Any],
+        *,
+        trade_type: str,
+        asset: str,
+        fiat: str,
+    ) -> list[dict[str, Any]] | None:
+        """Envía POST a Binance BAPI usando salida sana, semáforos, jitter y manejo de cooldown."""
+        assert self._global_sem is not None
+        proxy_label = await self._select_healthy_proxy()
+        if proxy_label is None:
+            self._sync_dynamic_metrics()
+            return None
+
+        client = self._clients[proxy_label]
+        sem = self._sems[proxy_label]
+        resp: httpx.Response | None = None
+        async with self._global_sem, sem:
+            self._in_flight[proxy_label] = self._in_flight.get(proxy_label, 0) + 1
+            self._sync_dynamic_metrics()
+            try:
+                if self._in_flight[proxy_label] > 1:
+                    await asyncio.sleep(random.uniform(0.030, 0.080))
+                resp = await client.post(BAPI_SEARCH_URL, json=payload, headers=BAPI_HEADERS)
+            except (httpx.TimeoutException, httpx.RequestError):
+                self._metrics["timeouts"][proxy_label] += 1
+                self._apply_cooldown(proxy_label, is_timeout=True)
+                return None
+            finally:
+                self._in_flight[proxy_label] = max(0, self._in_flight.get(proxy_label, 1) - 1)
+                self._sync_dynamic_metrics()
+
+        if resp.status_code == 200:
+            self._metrics["requests_200"][proxy_label] += 1
+            self._cooldown_level[proxy_label] = 0
+            self._cooldowns[proxy_label] = 0.0
+            self._sync_dynamic_metrics()
+            try:
+                body = resp.json()
+            except ValueError:
+                return None
+            if isinstance(body, dict) and isinstance(body.get("data"), list):
+                return _serialize_bapi_ads_if_needed(
+                    body["data"],
+                    trade_type=trade_type,
+                    asset=asset,
+                    fiat=fiat,
+                )
+            return None
+
+        if resp.status_code == 429:
+            self._metrics["requests_429"][proxy_label] += 1
+            self._apply_cooldown(proxy_label, is_timeout=False)
+            return None
+
+        if resp.status_code == 403:
+            self._metrics["requests_403"][proxy_label] += 1
+            self._apply_cooldown(proxy_label, is_timeout=False)
+            return None
+
+        return None
+
+    async def _fetch_one(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
+        payload = {
+            "asset": key.asset,
+            "fiat": key.fiat,
+            "tradeType": key.trade_type,
+            "page": key.page,
+            "rows": key.rows,
+            "transAmount": 0,
+            "payTypes": [],
+            "countries": [],
+            "publisherType": None,
+        }
+        ads = await self._post_bapi(
+            payload,
+            trade_type=key.trade_type,
+            asset=key.asset,
+            fiat=key.fiat,
+        )
+        if ads is not None:
+            self._stale_cache[key] = (time.monotonic(), ads)
+        return ads
+
+    async def _fetch_one_tracked(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
+        """Ejecuta _fetch_one y limpia _sf_inflight dentro del asyncio.Lock al terminar."""
+        assert self._sf_lock is not None
+        try:
+            return await self._fetch_one(key)
+        finally:
+            async with self._sf_lock:
+                if self._sf_inflight.get(key) is asyncio.current_task():
+                    self._sf_inflight.pop(key, None)
+
+    async def fetch_deduped(
+        self,
+        keys: Iterable[CanonicalKey],
+    ) -> dict[CanonicalKey, FetchResult]:
+        """Obtiene páginas crudas deduplicadas por CanonicalKey con singleflight, pacing y stale_cache (60s)."""
+        await self._ensure_ready()
+        assert self._sf_lock is not None
+
+        unique_keys = list(dict.fromkeys(keys))
+        if not unique_keys:
+            return {}
+
+        tasks_by_key: dict[CanonicalKey, asyncio.Task[list[dict[str, Any]] | None]] = {}
+
+        async with self._sf_lock:
+            for key in unique_keys:
+                existing = self._sf_inflight.get(key)
+                if existing is not None and not existing.done():
+                    tasks_by_key[key] = existing
+                else:
+                    task = asyncio.create_task(self._fetch_one_tracked(key))
+                    self._sf_inflight[key] = task
+                    tasks_by_key[key] = task
+
+        task_list = [tasks_by_key[k] for k in unique_keys]
+        raw_results = await asyncio.gather(*task_list, return_exceptions=True)
+
+        now = time.monotonic()
+        output: dict[CanonicalKey, FetchResult] = {}
+        for key, res in zip(unique_keys, raw_results, strict=True):
+            if not isinstance(res, BaseException) and res is not None:
+                output[key] = FetchResult(ads=res, stale=False, error=None)
+                continue
+            stale_entry = self._stale_cache.get(key)
+            if stale_entry is not None and (now - stale_entry[0]) < STALE_CACHE_TTL_SECONDS:
+                self._metrics["stale_cache_hits"] += 1
+                output[key] = FetchResult(ads=stale_entry[1], stale=True, error="stale_cache")
+            else:
+                self._metrics["error_fallback_count"] += 1
+                output[key] = FetchResult(ads=None, stale=False, error="upstream_error")
+        return output
+
+    async def fetch_escape(
+        self,
+        filters: PanelFilters,
+        key: CanonicalKey,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch puntual con filtros exactos cuando la página mínima no alcanza resultados (escape_cache 10s)."""
+        await self._ensure_ready()
+        exact_key = (
+            key.asset,
+            key.fiat,
+            key.trade_type,
+            round(float(filters.amount_ves or 0.0), 2),
+            filters.bank,
+            bool(filters.merchant_only),
+            bool(filters.hide_promoted),
+            filters.max_time_min,
+            (filters.sort_by or "price").strip().lower(),
+        )
+        now = time.monotonic()
+        cached = self._escape_cache.get(exact_key)
+        if cached is not None and (now - cached[0]) < ESCAPE_CACHE_TTL_SECONDS:
+            self._metrics["escape_cache_hits"] += 1
+            return cached[1]
+
+        self._metrics["escape_cache_misses"] += 1
+        self._metrics["escape_fetches_per_tick"] += 1
+
+        from src.core.spread_monitor import SpreadMonitor
+
+        pay_types = SpreadMonitor.resolve_binance_pay_types(filters.bank or "Todos")
+        payload = {
+            "asset": key.asset,
+            "fiat": key.fiat,
+            "tradeType": key.trade_type,
+            "page": key.page,
+            "rows": key.rows,
+            "transAmount": str(filters.amount_ves) if filters.amount_ves > 0 else 0,
+            "payTypes": pay_types,
+            "countries": [],
+            "publisherType": "merchant" if filters.merchant_only else None,
+        }
+        ads = await self._post_bapi(
+            payload,
+            trade_type=key.trade_type,
+            asset=key.asset,
+            fiat=key.fiat,
+        )
+        if ads is None:
+            self._metrics["escape_failures_total"] += 1
+            return None
+        self._escape_cache[exact_key] = (time.monotonic(), ads)
+        return ads

@@ -27,6 +27,8 @@ logger = logging.getLogger("api_main")
 async def lifespan(app: FastAPI):
     """Ciclo de vida de la aplicación: inicialización de base de datos y administrador por defecto."""
     logger.info("Iniciando P2P Merchant API...")
+    use_panel_collector = "1" if os.getenv("P2P_USE_PANEL_COLLECTOR", "0") == "1" else "0"
+    logger.info("P2P_USE_PANEL_COLLECTOR=%s", use_panel_collector)
     init_db()
 
     # Garantizar existencia de administrador inicial y operadores blindados en .env
@@ -46,6 +48,12 @@ async def lifespan(app: FastAPI):
         logger.warning("Aviso durante la inicialización del administrador por defecto: %s", err)
     finally:
         db.close()
+
+    if use_panel_collector == "1":
+        from src.core.panel_collector import PanelCollector
+
+        await PanelCollector.get_instance().startup()
+        logger.info("PanelCollector started")
 
     collector_task: asyncio.Task[None] | None = None
     if os.getenv("DISABLE_MARKET_COLLECTOR") != "1":
@@ -80,6 +88,11 @@ async def lifespan(app: FastAPI):
         collector_task.cancel()
         with suppress(asyncio.CancelledError):
             await collector_task
+
+    from src.core.panel_collector import PanelCollector
+
+    if PanelCollector._instance is not None:
+        await PanelCollector.get_instance().aclose()
 
     logger.info("Deteniendo P2P Merchant API.")
 

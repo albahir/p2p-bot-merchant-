@@ -1,15 +1,16 @@
 """Rutas de consulta de Spreads P2P, Matriz de Arbitraje Interbancario y tasas BCV."""
 
 import logging
+import os
 import time
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from src.api.deps import get_db
+from src.api.deps import get_db, require_admin
 from src.api.schemas.spreads import (
     ArbitrageMatrixResponse,
     BatchPanelsRequest,
@@ -24,6 +25,7 @@ from src.api.schemas.spreads import (
     RateQuoteItem,
 )
 from src.core.spread_monitor import SpreadMonitor
+from src.data.models import User
 from src.reporting.bcv_history_service import VET_TIMEZONE, BCVHistoryService
 from src.reporting.bcv_service import BCVService
 
@@ -368,3 +370,58 @@ def get_batch_orderbook_panels(
 def get_supported_banks() -> list[str]:
     """Retorna la lista de bancos y métodos de pago monitoreados en Binance P2P."""
     return list(SpreadMonitor.BINANCE_METHODS_MAP.keys())
+
+
+@router.get("/bapi-health")
+async def bapi_health(
+    _admin: Annotated[User, Depends(require_admin)],
+) -> dict[str, Any]:
+    """Telemetría administrativa en memoria del colector P2P (sin llamadas externas ni URLs/secretos)."""
+    from src.core.panel_collector import PanelCollector
+
+    flag_val = "1" if os.getenv("P2P_USE_PANEL_COLLECTOR", "0") == "1" else "0"
+    collector = PanelCollector._instance
+
+    if flag_val != "1" or collector is None:
+        return {
+            "collector_active": False,
+            "feature_flag": flag_val,
+            "proxies": {},
+            "tick": {
+                "active_ws_clients": 0,
+                "unique_keys_per_tick": 0,
+                "total_panels_per_tick": 0,
+                "dedup_ratio": 0.0,
+                "escape_fetches_per_tick": 0,
+                "escape_rate": 0.0,
+                "escape_cache_hits": 0,
+                "escape_cache_misses": 0,
+                "stale_cache_hits": 0,
+                "error_fallback_count": 0,
+                "tick_p50_ms": 0.0,
+                "tick_p95_ms": 0.0,
+            },
+            "server_time_monotonic": time.monotonic(),
+        }
+
+    snap = collector.get_metrics_snapshot()
+    return {
+        "collector_active": True,
+        "feature_flag": flag_val,
+        "proxies": collector.get_proxy_health(),
+        "tick": {
+            "active_ws_clients": snap["active_ws_clients"],
+            "unique_keys_per_tick": snap["unique_keys_per_tick"],
+            "total_panels_per_tick": snap["total_panels_per_tick"],
+            "dedup_ratio": snap["dedup_ratio"],
+            "escape_fetches_per_tick": snap["escape_fetches_per_tick"],
+            "escape_rate": snap["escape_rate"],
+            "escape_cache_hits": snap["escape_cache_hits"],
+            "escape_cache_misses": snap["escape_cache_misses"],
+            "stale_cache_hits": snap["stale_cache_hits"],
+            "error_fallback_count": snap["error_fallback_count"],
+            "tick_p50_ms": snap["tick_p50_ms"],
+            "tick_p95_ms": snap["tick_p95_ms"],
+        },
+        "server_time_monotonic": time.monotonic(),
+    }

@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from src.api.routes.websockets import ConnectionManager
 from src.core.binance_schemas import BinanceSearchResponse
 from src.core.panel_collector import (
@@ -142,3 +144,40 @@ def test_apply_panel_filters_with_real_bapi_serialized_ads() -> None:
     by_orders = apply_panel_filters(real_ads, PanelFilters(sort_by="orders"))
     orders_seq = [int(a["month_orders"]) for a in by_orders]
     assert orders_seq == sorted(orders_seq, reverse=True)
+
+
+def test_panel_collector_loop_binding_and_constants(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Valida constantes de umbral y que PanelCollector rechace inicialización en otro event loop."""
+    monkeypatch.setenv("P2P_BAPI_PROXY_URLS", "direct")
+
+    from src.core.panel_collector import (
+        DEFAULT_ASSET,
+        DEFAULT_FIAT,
+        DEFAULT_TRADE_TYPE,
+        HIGH_AMOUNT_THRESHOLD,
+        MIN_RESULTS_THRESHOLD,
+        PanelCollector,
+    )
+
+    assert DEFAULT_ASSET == "USDT"
+    assert DEFAULT_FIAT == "VES"
+    assert DEFAULT_TRADE_TYPE == "BUY"
+    assert MIN_RESULTS_THRESHOLD == 5
+    assert HIGH_AMOUNT_THRESHOLD == 500_000
+
+    PanelCollector.reset_instance()
+    collector = PanelCollector.get_instance()
+
+    async def _start() -> None:
+        await collector.startup()
+
+    async def _wrong_loop() -> None:
+        await collector.startup()
+
+    asyncio.run(_start())
+    with pytest.raises(RuntimeError, match="different event loop"):
+        asyncio.run(_wrong_loop())
+
+    collector._loop = None
+    PanelCollector.reset_instance()
+
