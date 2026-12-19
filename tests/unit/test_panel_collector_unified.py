@@ -7,10 +7,16 @@ import importlib
 import socket
 from types import SimpleNamespace
 
+import httpx
 import pytest
 
 from src.core.panel_collector import (
+    EMERGENCY_DIRECT_MAX_CONCURRENCY,
+    EMERGENCY_ESCAPE_CACHE_TTL_SECONDS,
+    EMERGENCY_STALE_CACHE_TTL_SECONDS,
+    EMERGENCY_TICK_INTERVAL_SECONDS,
     PER_PROXY_MAX_CONCURRENCY,
+    CanonicalKey,
     PanelCollector,
     PanelFilters,
     ProxyConfig,
@@ -120,3 +126,82 @@ def test_socks_ipv4_patch_sync_and_async(monkeypatch: pytest.MonkeyPatch) -> Non
 
     asyncio.run(_run_async())
     assert async_calls == [b"108.156.10.21", b"5.6.7.8"]
+
+
+def test_emergency_direct_mode_activates_on_all_proxies_down_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Si caen todos los proxies externos, activa modo emergencia (tick=5s, conc=2, TTLs 30s/180s) y se recupera."""
+    monkeypatch.delenv("P2P_EMERGENCY_DIRECT_MODE", raising=False)
+    active_direct = 0
+    peak_direct = 0
+    gate = asyncio.Event()
+
+    def make_transport(proxy: ProxyConfig):
+        async def handler(_req: httpx.Request) -> httpx.Response:
+            nonlocal active_direct, peak_direct
+            if proxy.label != "direct":
+                return httpx.Response(429, json={"code": "429"})
+            active_direct += 1
+            peak_direct = max(peak_direct, active_direct)
+            try:
+                await gate.wait()
+                return httpx.Response(200, json={"code": "000000", "data": [], "total": 0, "success": True})
+            finally:
+                active_direct -= 1
+
+        return httpx.MockTransport(handler)
+
+    async def _run() -> None:
+        collector = PanelCollector(
+            proxies=[
+                ProxyConfig("direct", None),
+                ProxyConfig("proxy-1", "socks5://p1:12324"),
+                ProxyConfig("proxy-2", "socks5://p2:12324"),
+            ],
+            transport_factory=make_transport,
+        )
+        await collector.startup()
+        try:
+            assert collector.is_emergency_mode() is False
+            assert collector.recommended_tick_interval(2.0) == 2.0
+
+            # Ambas salidas externas caen en cooldown
+            collector._apply_cooldown("proxy-1", is_timeout=False)
+            collector._apply_cooldown("proxy-2", is_timeout=False)
+
+            assert collector.is_emergency_mode() is True
+            assert collector.recommended_tick_interval(2.0) == EMERGENCY_TICK_INTERVAL_SECONDS == 5.0
+            assert collector._effective_escape_cache_ttl() == EMERGENCY_ESCAPE_CACHE_TTL_SECONDS == 30.0
+            assert collector._effective_stale_cache_ttl() == EMERGENCY_STALE_CACHE_TTL_SECONDS == 180.0
+
+            # 6 requests simultáneas hacia `direct`: techo estricto en EMERGENCY_DIRECT_MAX_CONCURRENCY (2)
+            keys = [CanonicalKey("USDT", "VES", "SELL", page=i, rows=20) for i in range(1, 7)]
+            task = asyncio.create_task(collector.fetch_deduped(keys))
+            await asyncio.sleep(0.1)
+            assert peak_direct <= EMERGENCY_DIRECT_MAX_CONCURRENCY == 2
+            gate.set()
+            res = await task
+            assert all(r.ads is not None for r in res.values())
+
+            snap = collector.get_metrics_snapshot()
+            assert snap["emergency_mode"] is True
+            assert snap["healthy_routes_count"] == 1
+
+            # Al recuperarse un proxy externo, vuelve automáticamente a operación normal
+            collector._cooldowns["proxy-1"] = 0.0
+            collector._needs_health_check["proxy-1"] = False
+            assert collector.is_emergency_mode() is False
+            assert collector.recommended_tick_interval(2.0) == 2.0
+        finally:
+            await collector.aclose()
+
+    asyncio.run(_run())
+
+
+def test_emergency_direct_mode_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """P2P_EMERGENCY_DIRECT_MODE=1 fuerza modo emergencia incluso con una sola ruta."""
+    monkeypatch.setenv("P2P_EMERGENCY_DIRECT_MODE", "1")
+    collector = PanelCollector(proxies=[ProxyConfig("direct", None)])
+    assert collector.is_emergency_mode() is True
+    assert collector.recommended_tick_interval(2.0) == EMERGENCY_TICK_INTERVAL_SECONDS

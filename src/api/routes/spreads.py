@@ -386,6 +386,8 @@ async def bapi_health(
         return {
             "collector_active": False,
             "feature_flag": flag_val,
+            "emergency_mode": False,
+            "healthy_routes_count": 0,
             "proxies": {},
             "tick": {
                 "active_ws_clients": 0,
@@ -408,6 +410,8 @@ async def bapi_health(
     return {
         "collector_active": True,
         "feature_flag": flag_val,
+        "emergency_mode": snap["emergency_mode"],
+        "healthy_routes_count": snap["healthy_routes_count"],
         "proxies": collector.get_proxy_health(),
         "tick": {
             "active_ws_clients": snap["active_ws_clients"],

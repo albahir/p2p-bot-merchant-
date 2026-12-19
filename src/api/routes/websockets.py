@@ -153,9 +153,13 @@ class ConnectionManager:
             except Exception:  # pragma: no cover - protección de bucle en vivo ante fallos transitorios
                 logger.exception("panel broadcast tick failed")
             elapsed = time.monotonic() - tick_t0
+            interval = PANEL_BROADCAST_INTERVAL_SECONDS
             if use_v2:
                 self._record_and_maybe_log_tick_stats(elapsed)
-            await asyncio.sleep(max(0.0, PANEL_BROADCAST_INTERVAL_SECONDS - elapsed))
+                interval = self._get_panel_collector().recommended_tick_interval(
+                    PANEL_BROADCAST_INTERVAL_SECONDS
+                )
+            await asyncio.sleep(max(0.0, interval - elapsed))
 
     def _record_and_maybe_log_tick_stats(self, elapsed_seconds: float) -> None:
         collector = self._get_panel_collector()
@@ -166,6 +170,7 @@ class ConnectionManager:
             logger.info(
                 json.dumps({
                     "event": "panel_tick_stats",
+                    "emergency_mode": snap["emergency_mode"],
                     "unique_keys": snap["unique_keys_per_tick"],
                     "total_panels": snap["total_panels_per_tick"],
                     "stale_hits": snap["stale_cache_hits"],

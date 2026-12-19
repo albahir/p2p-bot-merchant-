@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import random
 import threading
@@ -19,6 +20,8 @@ import src.core.socks_ipv4_patch  # noqa: F401
 
 if TYPE_CHECKING:
     from fastapi import WebSocket
+
+logger = logging.getLogger("panel_collector")
 
 # TODO iteración 2: leer del spec cuando se soporten múltiples pares
 DEFAULT_ASSET = "USDT"
@@ -40,6 +43,10 @@ TIMEOUT_BACKOFF_SECONDS: tuple[float, float, float] = (5.0, 15.0, 45.0)
 HEALTH_CHECK_TIMEOUT_SECONDS = 3.0
 STALE_CACHE_TTL_SECONDS = 60.0
 ESCAPE_CACHE_TTL_SECONDS = 10.0
+EMERGENCY_ESCAPE_CACHE_TTL_SECONDS = 30.0
+EMERGENCY_STALE_CACHE_TTL_SECONDS = 180.0
+EMERGENCY_TICK_INTERVAL_SECONDS = 5.0
+EMERGENCY_DIRECT_MAX_CONCURRENCY = 2
 
 
 @dataclass(frozen=True)
@@ -359,6 +366,8 @@ class PanelCollector:
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._sems: dict[str, asyncio.Semaphore] = {}
         self._global_sem: asyncio.Semaphore | None = None
+        self._emergency_direct_sem: asyncio.Semaphore | None = None
+        self._last_emergency_state: bool = False
         self._in_flight: dict[str, int] = {p.label: 0 for p in self._proxies}
         self._cooldowns: dict[str, float] = {p.label: 0.0 for p in self._proxies}
         self._cooldown_level: dict[str, int] = {p.label: 0 for p in self._proxies}
@@ -415,6 +424,7 @@ class PanelCollector:
     def _init_loop_resources(self) -> None:
         """Inicializa clientes AsyncClient, semáforos y locks vinculados al loop activo."""
         self._global_sem = asyncio.Semaphore(GLOBAL_MAX_CONCURRENCY)  # defensa: techo si se añaden más salidas
+        self._emergency_direct_sem = asyncio.Semaphore(EMERGENCY_DIRECT_MAX_CONCURRENCY)
         self._sf_lock = asyncio.Lock()
         for p in self._proxies:
             if p.label not in self._sems:
@@ -459,8 +469,48 @@ class PanelCollector:
         self._sf_inflight.clear()
         self._escape_inflight.clear()
         self._global_sem = None
+        self._emergency_direct_sem = None
         self._sf_lock = None
         self._loop = None
+
+    def is_emergency_mode(self) -> bool:
+        """True si se fuerza modo emergencia o si todos los proxies externos están en cooldown."""
+        if os.getenv("P2P_EMERGENCY_DIRECT_MODE", "0") == "1":
+            return True
+        external = [p for p in self._proxies if p.label != "direct"]
+        if not external:
+            return False
+        now = time.monotonic()
+        return all(self._cooldowns.get(p.label, 0.0) > now for p in external)
+
+    def _check_emergency_transition(self) -> bool:
+        active = self.is_emergency_mode()
+        if active != self._last_emergency_state:
+            self._last_emergency_state = active
+            if active:
+                logger.warning(
+                    "Modo emergencia DIRECT activado (proxies externos en cooldown): "
+                    "tick=%.1fs, escape_cache=%.0fs, stale_cache=%.0fs, direct_conc=%d",
+                    EMERGENCY_TICK_INTERVAL_SECONDS,
+                    EMERGENCY_ESCAPE_CACHE_TTL_SECONDS,
+                    EMERGENCY_STALE_CACHE_TTL_SECONDS,
+                    EMERGENCY_DIRECT_MAX_CONCURRENCY,
+                )
+            else:
+                logger.info("Modo emergencia DIRECT desactivado: ruta(s) externa(s) saludable(s)")
+        return active
+
+    def _effective_escape_cache_ttl(self) -> float:
+        return EMERGENCY_ESCAPE_CACHE_TTL_SECONDS if self._check_emergency_transition() else ESCAPE_CACHE_TTL_SECONDS
+
+    def _effective_stale_cache_ttl(self) -> float:
+        return EMERGENCY_STALE_CACHE_TTL_SECONDS if self._check_emergency_transition() else STALE_CACHE_TTL_SECONDS
+
+    def recommended_tick_interval(self, default_interval: float) -> float:
+        """Retorna intervalo recomendado entre ticks (5.0s en emergencia direct; default en operación normal)."""
+        if self._check_emergency_transition():
+            return max(float(default_interval), EMERGENCY_TICK_INTERVAL_SECONDS)
+        return float(default_interval)
 
     def record_tick_duration(self, duration_ms: float) -> None:
         """Registra duración del tick en ms (deque maxlen=60)."""
@@ -481,8 +531,12 @@ class PanelCollector:
         dedup_ratio = round(unique_keys / total_panels, 4) if total_panels > 0 else 0.0
         escape_tick = int(self._metrics.get("escape_fetches_per_tick") or 0)
         escape_rate = round(escape_tick / total_panels, 4) if total_panels > 0 else 0.0
+        now = time.monotonic()
+        healthy_routes = sum(1 for p in self._proxies if self._cooldowns.get(p.label, 0.0) <= now)
 
         return {
+            "emergency_mode": self._check_emergency_transition(),
+            "healthy_routes_count": healthy_routes,
             "requests_200": dict(self._metrics["requests_200"]),
             "requests_429": dict(self._metrics["requests_429"]),
             "requests_403": dict(self._metrics["requests_403"]),
@@ -626,13 +680,20 @@ class PanelCollector:
 
         client = self._clients[proxy_label]
         sem = self._sems[proxy_label]
+        emergency_active = self._check_emergency_transition()
+        effective_sem = (
+            self._emergency_direct_sem
+            if (emergency_active and proxy_label == "direct" and self._emergency_direct_sem is not None)
+            else sem
+        )
         resp: httpx.Response | None = None
-        async with self._global_sem, sem:
+        async with self._global_sem, effective_sem:
             self._in_flight[proxy_label] = self._in_flight.get(proxy_label, 0) + 1
             self._sync_dynamic_metrics()
             try:
                 if self._in_flight[proxy_label] > 1:
-                    await asyncio.sleep(random.uniform(0.030, 0.080))
+                    jitter = random.uniform(0.120, 0.250) if emergency_active else random.uniform(0.030, 0.080)
+                    await asyncio.sleep(jitter)
                 resp = await client.post(BAPI_SEARCH_URL, json=payload, headers=BAPI_HEADERS)
             except (httpx.TimeoutException, httpx.RequestError):
                 self._metrics["timeouts"][proxy_label] += 1
@@ -732,13 +793,14 @@ class PanelCollector:
         raw_results = await asyncio.gather(*task_list, return_exceptions=True)
 
         now = time.monotonic()
+        stale_ttl = self._effective_stale_cache_ttl()
         output: dict[CanonicalKey, FetchResult] = {}
         for key, res in zip(unique_keys, raw_results, strict=True):
             if not isinstance(res, BaseException) and res is not None:
                 output[key] = FetchResult(ads=res, stale=False, error=None)
                 continue
             stale_entry = self._stale_cache.get(key)
-            if stale_entry is not None and (now - stale_entry[0]) < STALE_CACHE_TTL_SECONDS:
+            if stale_entry is not None and (now - stale_entry[0]) < stale_ttl:
                 self._metrics["stale_cache_hits"] += 1
                 output[key] = FetchResult(ads=stale_entry[1], stale=True, error="stale_cache")
             else:
@@ -804,8 +866,9 @@ class PanelCollector:
             (filters.sort_by or "price").strip().lower(),
         )
         now = time.monotonic()
+        escape_ttl = self._effective_escape_cache_ttl()
         cached = self._escape_cache.get(exact_key)
-        if cached is not None and (now - cached[0]) < ESCAPE_CACHE_TTL_SECONDS:
+        if cached is not None and (now - cached[0]) < escape_ttl:
             self._metrics["escape_cache_hits"] += 1
             return cached[1]
 
@@ -813,7 +876,7 @@ class PanelCollector:
         async with self._sf_lock:
             now = time.monotonic()
             cached = self._escape_cache.get(exact_key)
-            if cached is not None and (now - cached[0]) < ESCAPE_CACHE_TTL_SECONDS:
+            if cached is not None and (now - cached[0]) < escape_ttl:
                 self._metrics["escape_cache_hits"] += 1
                 return cached[1]
             existing = self._escape_inflight.get(exact_key)
