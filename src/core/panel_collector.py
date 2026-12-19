@@ -366,6 +366,7 @@ class PanelCollector:
         self._health_check_locks: dict[str, asyncio.Lock] = {}
         self._sf_lock: asyncio.Lock | None = None
         self._sf_inflight: dict[CanonicalKey, asyncio.Task[list[dict[str, Any]] | None]] = {}
+        self._escape_inflight: dict[tuple[Any, ...], asyncio.Task[list[dict[str, Any]] | None]] = {}
         self._stale_cache: dict[CanonicalKey, tuple[float, list[dict[str, Any]]]] = {}
         self._escape_cache: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
         self._metrics: dict[str, Any] = {
@@ -456,6 +457,7 @@ class PanelCollector:
         self._sems.clear()
         self._health_check_locks.clear()
         self._sf_inflight.clear()
+        self._escape_inflight.clear()
         self._global_sem = None
         self._sf_lock = None
         self._loop = None
@@ -744,13 +746,52 @@ class PanelCollector:
                 output[key] = FetchResult(ads=None, stale=False, error="upstream_error")
         return output
 
+    async def _run_escape_tracked(
+        self,
+        exact_key: tuple[Any, ...],
+        filters: PanelFilters,
+        key: CanonicalKey,
+    ) -> list[dict[str, Any]] | None:
+        from src.core.spread_monitor import SpreadMonitor
+
+        pay_types = SpreadMonitor.resolve_binance_pay_types(filters.bank or "Todos")
+        payload = {
+            "asset": key.asset,
+            "fiat": key.fiat,
+            "tradeType": key.trade_type,
+            "page": key.page,
+            "rows": key.rows,
+            "transAmount": str(filters.amount_ves) if filters.amount_ves > 0 else 0,
+            "payTypes": pay_types,
+            "countries": [],
+            "publisherType": "merchant" if filters.merchant_only else None,
+        }
+        try:
+            ads = await self._post_bapi(
+                payload,
+                trade_type=key.trade_type,
+                asset=key.asset,
+                fiat=key.fiat,
+            )
+            if ads is None:
+                self._metrics["escape_failures_total"] += 1
+                return None
+            self._escape_cache[exact_key] = (time.monotonic(), ads)
+            return ads
+        finally:
+            if self._sf_lock is not None:
+                async with self._sf_lock:
+                    if self._escape_inflight.get(exact_key) is asyncio.current_task():
+                        self._escape_inflight.pop(exact_key, None)
+
     async def fetch_escape(
         self,
         filters: PanelFilters,
         key: CanonicalKey,
     ) -> list[dict[str, Any]] | None:
-        """Fetch puntual con filtros exactos cuando la página mínima no alcanza resultados (escape_cache 10s)."""
+        """Fetch puntual con filtros exactos, singleflight y escape_cache 10s."""
         await self._ensure_ready()
+        assert self._sf_lock is not None
         exact_key = (
             key.asset,
             key.fiat,
@@ -768,31 +809,23 @@ class PanelCollector:
             self._metrics["escape_cache_hits"] += 1
             return cached[1]
 
-        self._metrics["escape_cache_misses"] += 1
-        self._metrics["escape_fetches_per_tick"] += 1
+        joined_inflight = False
+        async with self._sf_lock:
+            now = time.monotonic()
+            cached = self._escape_cache.get(exact_key)
+            if cached is not None and (now - cached[0]) < ESCAPE_CACHE_TTL_SECONDS:
+                self._metrics["escape_cache_hits"] += 1
+                return cached[1]
+            existing = self._escape_inflight.get(exact_key)
+            if existing is not None and not existing.done():
+                task = existing
+                joined_inflight = True
+            else:
+                self._metrics["escape_cache_misses"] += 1
+                self._metrics["escape_fetches_per_tick"] += 1
+                task = asyncio.create_task(self._run_escape_tracked(exact_key, filters, key))
+                self._escape_inflight[exact_key] = task
 
-        from src.core.spread_monitor import SpreadMonitor
-
-        pay_types = SpreadMonitor.resolve_binance_pay_types(filters.bank or "Todos")
-        payload = {
-            "asset": key.asset,
-            "fiat": key.fiat,
-            "tradeType": key.trade_type,
-            "page": key.page,
-            "rows": key.rows,
-            "transAmount": str(filters.amount_ves) if filters.amount_ves > 0 else 0,
-            "payTypes": pay_types,
-            "countries": [],
-            "publisherType": "merchant" if filters.merchant_only else None,
-        }
-        ads = await self._post_bapi(
-            payload,
-            trade_type=key.trade_type,
-            asset=key.asset,
-            fiat=key.fiat,
-        )
-        if ads is None:
-            self._metrics["escape_failures_total"] += 1
-            return None
-        self._escape_cache[exact_key] = (time.monotonic(), ads)
-        return ads
+        if joined_inflight:
+            self._metrics["escape_cache_hits"] += 1
+        return await asyncio.shield(task) if joined_inflight else await task

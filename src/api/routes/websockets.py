@@ -214,6 +214,9 @@ class ConnectionManager:
         monitor = SpreadMonitor()
         panels_by_ws: dict[WebSocket, list[dict[str, Any]]] = {}
 
+        ordered_entries: list[tuple[PanelSub, CanonicalKey, list[dict[str, Any]], bool, bool, bool] | None] = []
+        pending_escape_items: list[tuple[int, PanelSub, CanonicalKey, list[dict[str, Any]], bool]] = []
+
         for key, panel_subs in subs.items():
             res = results.get(key)
             if res is None or res.ads is None:
@@ -241,40 +244,63 @@ class ConnectionManager:
                 continue
 
             for p in panel_subs:
-                bank_label = p.filters.bank or "Todos"
-                pay_types = monitor.resolve_binance_pay_types(bank_label)
                 filtered = apply_panel_filters(res.ads, p.filters, trade_type=key.trade_type)
-                escape_failed = False
-                escape_succeeded = False
+                slot_idx = len(ordered_entries)
                 if len(filtered) < MIN_RESULTS_THRESHOLD or p.filters.amount_ves >= HIGH_AMOUNT_THRESHOLD:
-                    filtered, escape_failed = await self._try_escape(active_collector, p, key, filtered)
-                    escape_succeeded = not escape_failed
-
-                if escape_failed and len(filtered) == 0:
-                    source_label = "error_fallback"
-                elif escape_succeeded:
-                    source_label = "binance_bapi"
+                    ordered_entries.append(None)
+                    pending_escape_items.append((slot_idx, p, key, filtered, res.stale))
                 else:
-                    source_label = "stale_cache" if res.stale else "binance_bapi"
+                    ordered_entries.append((p, key, filtered, res.stale, False, False))
 
-                panel_payload = monitor._build_panel_response(
-                    panel_id=p.panel_id,
-                    asset=key.asset,
-                    fiat=key.fiat,
-                    trade_type=key.trade_type,
-                    bank_filter=bank_label,
-                    pay_types=pay_types,
-                    trans_amount_ves=p.filters.amount_ves,
-                    merchant_only=p.filters.merchant_only,
-                    hide_promoted=p.filters.hide_promoted,
-                    max_time_min=p.filters.max_time_min,
-                    sort_by=p.filters.sort_by.upper(),
-                    target_rows=p.target_rows,
-                    raw_total=len(filtered),
-                    raw_ads=filtered,
-                    source_label=source_label,
+        if pending_escape_items:
+            escape_outcomes = await asyncio.gather(
+                *(
+                    self._try_escape(active_collector, p, key, filtered)
+                    for _slot_idx, p, key, filtered, _stale in pending_escape_items
                 )
-                panels_by_ws.setdefault(p.websocket, []).append(panel_payload)
+            )
+            for (slot_idx, p, key, _orig_filtered, res_stale), (esc_filtered, escape_failed) in zip(
+                pending_escape_items, escape_outcomes, strict=True
+            ):
+                ordered_entries[slot_idx] = (
+                    p,
+                    key,
+                    esc_filtered,
+                    res_stale,
+                    escape_failed,
+                    not escape_failed,
+                )
+
+        for entry in ordered_entries:
+            assert entry is not None
+            p, key, filtered, res_stale, escape_failed, escape_succeeded = entry
+            bank_label = p.filters.bank or "Todos"
+            pay_types = monitor.resolve_binance_pay_types(bank_label)
+            if escape_failed and len(filtered) == 0:
+                source_label = "error_fallback"
+            elif escape_succeeded:
+                source_label = "binance_bapi"
+            else:
+                source_label = "stale_cache" if res_stale else "binance_bapi"
+
+            panel_payload = monitor._build_panel_response(
+                panel_id=p.panel_id,
+                asset=key.asset,
+                fiat=key.fiat,
+                trade_type=key.trade_type,
+                bank_filter=bank_label,
+                pay_types=pay_types,
+                trans_amount_ves=p.filters.amount_ves,
+                merchant_only=p.filters.merchant_only,
+                hide_promoted=p.filters.hide_promoted,
+                max_time_min=p.filters.max_time_min,
+                sort_by=p.filters.sort_by.upper(),
+                target_rows=p.target_rows,
+                raw_total=len(filtered),
+                raw_ads=filtered,
+                source_label=source_label,
+            )
+            panels_by_ws.setdefault(p.websocket, []).append(panel_payload)
 
         if not panels_by_ws:
             return
