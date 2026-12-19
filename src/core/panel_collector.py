@@ -15,6 +15,8 @@ from urllib.parse import urlparse
 
 import httpx
 
+import src.core.socks_ipv4_patch  # noqa: F401
+
 if TYPE_CHECKING:
     from fastapi import WebSocket
 
@@ -157,16 +159,22 @@ def _ad_matches_bank(ad_banks: Any, target_bank: str | None) -> bool:
     if not isinstance(ad_banks, list) or not ad_banks:
         return False
 
-    norm_target = _normalize_bank_compare(clean_target)
-    if not norm_target:
+    targets = [
+        _normalize_bank_compare(part)
+        for part in clean_target.split(",")
+        if part.strip()
+    ]
+    targets = [t for t in targets if t]
+    if not targets:
         return True
 
     for raw_b in ad_banks:
         norm_ad = _normalize_bank_compare(str(raw_b))
         if not norm_ad:
             continue
-        if norm_ad == norm_target or norm_target in norm_ad or norm_ad in norm_target:
-            return True
+        for norm_target in targets:
+            if norm_ad == norm_target or norm_target in norm_ad or norm_ad in norm_target:
+                return True
     return False
 
 
@@ -337,6 +345,16 @@ class PanelCollector:
     ) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._proxies: list[ProxyConfig] = list(proxies) if proxies is not None else parse_proxy_pool()
+        self._per_proxy_max_concurrency: int = max(
+            1,
+            min(
+                6,
+                int(
+                    os.getenv("P2P_BAPI_MAX_PER_IP", str(PER_PROXY_MAX_CONCURRENCY))
+                    or str(PER_PROXY_MAX_CONCURRENCY)
+                ),
+            ),
+        )
         self._transport_factory = transport_factory
         self._clients: dict[str, httpx.AsyncClient] = {}
         self._sems: dict[str, asyncio.Semaphore] = {}
@@ -399,7 +417,7 @@ class PanelCollector:
         self._sf_lock = asyncio.Lock()
         for p in self._proxies:
             if p.label not in self._sems:
-                self._sems[p.label] = asyncio.Semaphore(PER_PROXY_MAX_CONCURRENCY)
+                self._sems[p.label] = asyncio.Semaphore(self._per_proxy_max_concurrency)
             if p.label not in self._health_check_locks:
                 self._health_check_locks[p.label] = asyncio.Lock()
             if p.label not in self._clients:
@@ -676,13 +694,13 @@ class PanelCollector:
 
     async def _fetch_one_tracked(self, key: CanonicalKey) -> list[dict[str, Any]] | None:
         """Ejecuta _fetch_one y limpia _sf_inflight dentro del asyncio.Lock al terminar."""
-        assert self._sf_lock is not None
         try:
             return await self._fetch_one(key)
         finally:
-            async with self._sf_lock:
-                if self._sf_inflight.get(key) is asyncio.current_task():
-                    self._sf_inflight.pop(key, None)
+            if self._sf_lock is not None:
+                async with self._sf_lock:
+                    if self._sf_inflight.get(key) is asyncio.current_task():
+                        self._sf_inflight.pop(key, None)
 
     async def fetch_deduped(
         self,

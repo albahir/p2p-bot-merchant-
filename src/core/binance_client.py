@@ -23,6 +23,7 @@ from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
+import src.core.socks_ipv4_patch  # noqa: F401
 from src.core.binance_schemas import (
     BinanceOrderHistoryResponse,
     BinanceSearchResponse,
