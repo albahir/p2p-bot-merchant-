@@ -35,13 +35,22 @@ html {
   background-color: var(--bg-canvas);
   color-scheme: dark;
   accent-color: #c98b2c;
+  max-width: 100%;
   overflow-x: hidden;
   overflow-x: clip;
   overflow-y: scroll;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   scroll-behavior: smooth;
   scrollbar-gutter: stable;
   scrollbar-width: auto;
   scrollbar-color: #64748b var(--bg-lowest);
+}
+
+body {
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 @keyframes panelEnter {

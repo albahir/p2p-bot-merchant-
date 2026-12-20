@@ -238,7 +238,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
 
   return (
     <div
-      className={`min-h-screen min-h-dvh bg-background text-on-surface flex flex-col lg:flex-row ${
+      className={`min-h-screen min-h-dvh max-w-full overflow-x-clip bg-background text-on-surface flex flex-col lg:flex-row ${
         isPaused ? "border-t-4 border-error" : ""
       }`}
     >
@@ -254,13 +254,13 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
       <aside
         id="primary-navigation-drawer"
         aria-label="Navegación principal"
-        className={`fixed inset-y-0 left-0 z-50 w-64 bg-surface border-r border-[#1e2430] flex flex-col justify-between overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y transition-[transform,width] duration-200 motion-reduce:transition-none lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 w-64 h-dvh max-h-dvh bg-surface border-r border-[#1e2430] flex flex-col overflow-hidden transition-[transform,width] duration-200 motion-reduce:transition-none lg:translate-x-0 ${
           sidebarCollapsed ? "lg:w-[72px]" : "lg:w-64"
         } ${
           mobileMenuOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
-        <div>
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-y-contain touch-pan-y">
           {/* Identidad de Marca */}
           <div
             className={`h-16 flex items-center border-b border-[#1e2430] ${
@@ -309,15 +309,15 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
           </div>
 
           {/* Menú Operativo de 7 Módulos */}
-          <div className="px-3 py-4">
+          <div className="px-3 py-2.5 sm:py-3.5">
             <div
-              className={`px-3 mb-2 text-[10px] font-mono uppercase tracking-widest text-slate-500 ${
+              className={`px-3 mb-1.5 text-[10px] font-mono uppercase tracking-widest text-slate-500 ${
                 sidebarCollapsed ? "lg:hidden" : ""
               }`}
             >
               Menú
             </div>
-            <nav className="space-y-1">
+            <nav className="space-y-0.5 sm:space-y-1">
               {NAV_ITEMS.map((item) => {
                 const isActive =
                   item.href === "/"
@@ -342,7 +342,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                           : item.label
                         : undefined
                     }
-                    className={`flex items-center justify-between px-3 py-2.5 rounded-lg text-xs transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-container ${
+                    className={`flex items-center justify-between px-3 py-2 rounded-lg text-xs transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-container ${
                       sidebarCollapsed ? "lg:px-0 lg:justify-center" : ""
                     } ${
                       isActive
@@ -382,7 +382,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
         </div>
 
         {/* Pie del Sidebar: Seguridad + Operador RBAC */}
-        <div className={`p-3 border-t border-[#1e2430] space-y-2.5 ${sidebarCollapsed ? "lg:px-2" : ""}`}>
+        <div className={`shrink-0 p-2.5 sm:p-3 border-t border-[#1e2430] space-y-2 ${sidebarCollapsed ? "lg:px-2" : ""}`}>
           <div
             title={wsConnected ? "En vivo" : "Sin conexión — actualización periódica"}
             className={`px-3 py-2 rounded-lg bg-surface-container-low border border-[#1e2430] flex items-center justify-between ${
