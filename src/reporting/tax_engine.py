@@ -501,9 +501,10 @@ class FIFOCostMethod(CostMethod):
                         self.withdrawal_cost_total_ves += wdr_cost
                         self.withdrawal_cost_by_item_id[id(item)] = wdr_cost
                         if missing > 1e-6:
+                            mov_asset = str(getattr(item, "asset", "") or asset or "USDT").upper()
                             self.inventory_warnings.append(
                                 f"Retiro/Pago {getattr(item, 'txid', '') or 'WALLET'}: excede inventario PEPS "
-                                f"(faltante {missing:.4f} USDT)."
+                                f"(faltante {missing:.4f} {mov_asset})."
                             )
                 continue
 

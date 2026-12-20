@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import Link from "next/link";
 import { BankLogo } from "@/components/bank-logo";
 import { BinanceTierBadge } from "@/components/binance-tier-badge";
+import { CryptoIcon } from "@/components/crypto-icon";
 import {
   FilteredOrderbook,
   OrderbookAd,
@@ -1377,21 +1378,24 @@ export function P2PWatchBoard({
         <label htmlFor={`p2p-asset-${panel.id}`} className="sr-only">
           Criptoactivo {panelDesc}
         </label>
-        <select
-          id={`p2p-asset-${panel.id}`}
-          value={panel.asset}
-          onChange={(e) =>
-            setPanels((prev) =>
-              updateP2PPanel(prev, panel.id, {
-                asset: e.target.value as P2PAssetSymbol,
-              })
-            )
-          }
-          className="w-full px-1.5 py-1 rounded-lg bg-[#0d121a] border border-[#2d384c] focus:border-primary-container focus:outline-none text-[11px] font-mono font-bold text-white cursor-pointer"
-        >
-          <option value="USDT">USDT</option>
-          <option value="USDC">USDC</option>
-        </select>
+        <div className="flex items-center gap-1 w-full">
+          <CryptoIcon asset={panel.asset} size={14} />
+          <select
+            id={`p2p-asset-${panel.id}`}
+            value={panel.asset}
+            onChange={(e) =>
+              setPanels((prev) =>
+                updateP2PPanel(prev, panel.id, {
+                  asset: e.target.value as P2PAssetSymbol,
+                })
+              )
+            }
+            className="flex-1 min-w-0 px-1.5 py-1 rounded-lg bg-[#0d121a] border border-[#2d384c] focus:border-primary-container focus:outline-none text-[11px] font-mono font-bold text-white cursor-pointer"
+          >
+            <option value="USDT">USDT</option>
+            <option value="USDC">USDC</option>
+          </select>
+        </div>
       </>
     );
 
@@ -2007,12 +2011,13 @@ export function P2PWatchBoard({
                     Bs. {formattedPrice}
                   </div>
 
-                  {/* 4. Disponibilidad en USDT y Límite en líneas dedicadas bajo el precio */}
+                  {/* 4. Disponibilidad en USDT/USDC y Límite en líneas dedicadas bajo el precio */}
                   <div className="text-[10.5px] font-mono text-slate-400 tabular-nums space-y-0.5 leading-snug">
-                    <div>
-                      Disponible:{" "}
-                      <strong className="text-slate-200 font-semibold">
-                        {ad.surplus_usdt.toFixed(2)} {ad.asset || panel.asset}
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <span>Disponible:</span>
+                      <strong className="text-slate-200 font-semibold inline-flex items-center gap-1">
+                        <CryptoIcon asset={ad.asset || panel.asset} size={11} />
+                        <span>{ad.surplus_usdt.toFixed(2)} {ad.asset || panel.asset}</span>
                       </strong>
                     </div>
                     <div>
@@ -2030,10 +2035,10 @@ export function P2PWatchBoard({
                     </div>
                   </div>
 
-                  {/* 5. Banco filtrado en 1 línea + "+N más" discreto y barra de acciones alineada */}
-                  <div className="pt-1.5 border-t border-[#1e2430]/80 space-y-1.5">
-                    <div className="border-l-2 border-primary/60 pl-1.5 space-y-1 min-h-[22px] flex flex-col justify-center">
-                      <div className="flex items-center justify-between gap-1 min-w-0">
+                  {/* 5. Banco filtrado + acciones compactas en una sola fila */}
+                  <div className="pt-1 border-t border-[#1e2430]/80 space-y-1">
+                    <div className="flex items-center justify-between gap-1 min-w-0">
+                      <div className="border-l-2 border-primary/60 pl-1.5 flex items-center gap-1 min-w-0 flex-1">
                         {primaryBank ? (
                           <span
                             title={primaryBank}
@@ -2045,7 +2050,7 @@ export function P2PWatchBoard({
                             </span>
                           </span>
                         ) : (
-                          <span className="text-[10px] font-mono text-slate-500 whitespace-nowrap">
+                          <span className="text-[10px] font-mono text-slate-500 whitespace-nowrap truncate">
                             {primaryAdBank}
                           </span>
                         )}
@@ -2060,98 +2065,98 @@ export function P2PWatchBoard({
                                 : `Ver ${extraBanks.length} métodos adicionales de ${ad.nick_name}`
                             }
                             onClick={() => handleToggleCardBanks(cardBankKey)}
-                            className="px-1.5 py-0.5 rounded bg-[#141a24] border border-[#37455e] hover:bg-[#222c3d] text-[10px] font-mono text-slate-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                            className="px-1 py-0.5 rounded bg-[#141a24] border border-[#37455e] hover:bg-[#222c3d] text-[9.5px] font-mono text-slate-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
                           >
-                            {isBanksExpanded ? "Ocultar" : `+${extraBanks.length} más`}
+                            {isBanksExpanded ? "Ocultar" : `+${extraBanks.length}`}
                           </button>
                         )}
                       </div>
 
-                      {isBanksExpanded && extraBanks.length > 0 && (
-                        <div className="flex items-center gap-1 flex-wrap pt-0.5">
-                          {extraBanks.map((bankName) => (
+                      <div className="flex items-center justify-end gap-1 shrink-0">
+                        {!isMine && (
+                          <button
+                            type="button"
+                            aria-pressed={isFollowed}
+                            aria-label={
+                              isFollowed
+                                ? `Dejar de seguir visualmente a ${ad.nick_name}`
+                                : `Seguir visualmente a ${ad.nick_name} en el tablero`
+                            }
+                            title={
+                              isFollowed
+                                ? "Comerciante fijado visualmente (clic para soltar)"
+                                : "Seguir visualmente a este comerciante (sin alertas)"
+                            }
+                            onClick={() => handleToggleFollowMerchant(ad.nick_name)}
+                            className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
+                              isFollowed
+                                ? "bg-violet-500 text-white border-violet-400"
+                                : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-violet-300 hover:border-violet-400/60"
+                            }`}
+                          >
                             <span
-                              key={`${cardBankKey}-${bankName}`}
-                              title={bankName}
-                              className="px-1.5 py-0.5 rounded bg-surface-container-high/80 text-[10px] font-mono text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
+                              className="material-symbols-outlined text-[12px]"
+                              aria-hidden="true"
                             >
-                              <BankLogo bankName={bankName} size={11} />
-                              <span>{bankName}</span>
+                              {isFollowed ? "visibility" : "person_add"}
                             </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+                          </button>
+                        )}
 
-                    <div className="flex items-center justify-end gap-1">
-                      {!isMine && (
                         <button
                           type="button"
-                          aria-pressed={isFollowed}
-                          aria-label={
-                            isFollowed
-                              ? `Dejar de seguir visualmente a ${ad.nick_name}`
-                              : `Seguir visualmente a ${ad.nick_name} en el tablero`
+                          aria-pressed={isPinned}
+                          aria-label={`Anclar tasa de ${ad.nick_name} Bs. ${formattedPrice} en comparador`}
+                          title="Anclar esta tasa en el comparador superior"
+                          onClick={() =>
+                            handleTogglePinAd(
+                              actionDesc.leg,
+                              ad,
+                              panel.bank,
+                              ad.asset || panel.asset
+                            )
                           }
-                          title={
-                            isFollowed
-                              ? "Comerciante fijado visualmente (clic para soltar)"
-                              : "Seguir visualmente a este comerciante (sin alertas)"
-                          }
-                          onClick={() => handleToggleFollowMerchant(ad.nick_name)}
                           className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
-                            isFollowed
-                              ? "bg-violet-500 text-white border-violet-400"
-                              : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-violet-300 hover:border-violet-400/60"
+                            isPinned
+                              ? "bg-amber-500 text-slate-950 border-amber-400"
+                              : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-white hover:border-[#495b7a]"
                           }`}
                         >
                           <span
                             className="material-symbols-outlined text-[12px]"
                             aria-hidden="true"
                           >
-                            {isFollowed ? "visibility" : "person_add"}
+                            push_pin
                           </span>
                         </button>
-                      )}
 
-                      <button
-                        type="button"
-                        aria-pressed={isPinned}
-                        aria-label={`Anclar tasa de ${ad.nick_name} Bs. ${formattedPrice} en comparador`}
-                        title="Anclar esta tasa en el comparador superior"
-                        onClick={() =>
-                          handleTogglePinAd(
-                            actionDesc.leg,
-                            ad,
-                            panel.bank,
-                            ad.asset || panel.asset
-                          )
-                        }
-                        className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
-                          isPinned
-                            ? "bg-amber-500 text-slate-950 border-amber-400"
-                            : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-white hover:border-[#495b7a]"
-                        }`}
-                      >
-                        <span
-                          className="material-symbols-outlined text-[12px]"
-                          aria-hidden="true"
+                        <Link
+                          href={calcHref}
+                          className={`inline-flex items-center justify-center px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
+                            isRoseTone
+                              ? "bg-rose-600 border-rose-500 hover:bg-rose-500 text-white"
+                              : "bg-emerald-500 border-emerald-400 hover:bg-emerald-400 text-black"
+                          }`}
                         >
-                          push_pin
-                        </span>
-                      </button>
-
-                      <Link
-                        href={calcHref}
-                        className={`inline-flex items-center justify-center px-2 py-1 rounded-md border text-[10px] font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
-                          isRoseTone
-                            ? "bg-rose-600 border-rose-500 hover:bg-rose-500 text-white"
-                            : "bg-emerald-500 border-emerald-400 hover:bg-emerald-400 text-black"
-                        }`}
-                      >
-                        {actionDesc.buttonLabel}
-                      </Link>
+                          {actionDesc.buttonLabel}
+                        </Link>
+                      </div>
                     </div>
+
+                    {isBanksExpanded && extraBanks.length > 0 && (
+                      <div className="flex items-center gap-1 flex-wrap pt-0.5 pl-1.5 border-l-2 border-primary/40">
+                        {extraBanks.map((bankName) => (
+                          <span
+                            key={`${cardBankKey}-${bankName}`}
+                            title={bankName}
+                            className="px-1.5 py-0.5 rounded bg-surface-container-high/80 text-[10px] font-mono text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <BankLogo bankName={bankName} size={11} />
+                            <span>{bankName}</span>
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 </li>
               );

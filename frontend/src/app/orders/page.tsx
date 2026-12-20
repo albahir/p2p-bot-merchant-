@@ -4,7 +4,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
 import { BankLogo } from "@/components/bank-logo";
+import { CryptoIcon } from "@/components/crypto-icon";
 import { StatementImportModal } from "@/components/statement-import-modal";
+import { pushAppNotification } from "@/lib/notifications";
 import {
   FiscalSummary,
   OrderItem,
@@ -471,6 +473,14 @@ export default function OrdersPage() {
         text: matchedPreset
           ? `${syncMsg} Vista calculada para los últimos ${syncDays} días.`
           : syncMsg,
+      });
+      pushAppNotification({
+        id: "orders-sync-latest",
+        title: "Órdenes P2P sincronizadas",
+        message: syncMsg,
+        tone: "success",
+        status: "classified",
+        href: "/orders",
       });
       if (
         matchedPreset &&
@@ -1506,8 +1516,9 @@ export default function OrdersPage() {
                     <div className="grid grid-cols-3 gap-2 pt-1 border-t border-[#1e2430]/50 font-mono tabular-nums text-[11px]">
                       <div>
                         <div className="text-[9px] text-slate-500 uppercase">Cantidad</div>
-                        <div className="text-white font-semibold">
-                          {o.crypto_amount.toFixed(2)} {o.asset}
+                        <div className="text-white font-semibold inline-flex items-center justify-end gap-1">
+                          <CryptoIcon asset={o.asset} size={13} />
+                          <span>{o.crypto_amount.toFixed(2)} {o.asset}</span>
                         </div>
                         <div className="text-[10px] text-slate-400">
                           @ Bs. {o.unit_price.toFixed(2)}
@@ -1624,7 +1635,10 @@ export default function OrdersPage() {
                           )}
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-white font-semibold">
-                          {o.crypto_amount.toFixed(2)} {o.asset}
+                          <span className="inline-flex items-center justify-end gap-1.5">
+                            <CryptoIcon asset={o.asset} size={13} />
+                            <span>{o.crypto_amount.toFixed(2)} {o.asset}</span>
+                          </span>
                         </td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
                           <div>Bs. {o.unit_price.toFixed(2)}</div>

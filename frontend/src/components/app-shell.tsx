@@ -11,6 +11,14 @@ import {
 } from "@/lib/api";
 import { useTheme } from "@/lib/theme-context";
 import { useTelemetry } from "@/lib/telemetry-context";
+import {
+  type AppNotificationItem,
+  NOTIFY_EVENT,
+  clearAppNotifications,
+  loadNotifications,
+  markAllNotificationsClassified,
+  markNotificationClassified,
+} from "@/lib/notifications";
 
 interface NavItem {
   href: string;
@@ -85,8 +93,49 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [togglingBot, setTogglingBot] = useState(false);
+  const [notifications, setNotifications] = useState<AppNotificationItem[]>([]);
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [notifTab, setNotifTab] = useState<"pending" | "classified">("pending");
+  const [activeToasts, setActiveToasts] = useState<AppNotificationItem[]>([]);
+  const notifDropdownRef = useRef<HTMLDivElement | null>(null);
   const collapseBtnRef = useRef<HTMLButtonElement | null>(null);
   const expandBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    setNotifications(loadNotifications());
+    const onNotify = (ev: Event) => {
+      const custom = ev as CustomEvent<{
+        item?: AppNotificationItem;
+        items?: AppNotificationItem[];
+        showToast?: boolean;
+      }>;
+      if (Array.isArray(custom.detail?.items)) {
+        setNotifications(custom.detail.items);
+      } else {
+        setNotifications(loadNotifications());
+      }
+      if (custom.detail?.showToast && custom.detail?.item) {
+        const toastItem = custom.detail.item;
+        setActiveToasts((prev) => [toastItem, ...prev.filter((t) => t.id !== toastItem.id)].slice(0, 3));
+        window.setTimeout(() => {
+          setActiveToasts((prev) => prev.filter((t) => t.id !== toastItem.id));
+        }, 4500);
+      }
+    };
+    window.addEventListener(NOTIFY_EVENT, onNotify as EventListener);
+    return () => window.removeEventListener(NOTIFY_EVENT, onNotify as EventListener);
+  }, []);
+
+  useEffect(() => {
+    if (!notifOpen) return;
+    const onDocClick = (ev: MouseEvent) => {
+      if (notifDropdownRef.current && !notifDropdownRef.current.contains(ev.target as Node)) {
+        setNotifOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDocClick);
+    return () => document.removeEventListener("mousedown", onDocClick);
+  }, [notifOpen]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -537,8 +586,119 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
             </div>
           </div>
 
-          {/* Controles Derechos: Estado del Motor + Tema [OSCURO | ATENUADO] */}
+          {/* Controles Derechos: Campana Notificaciones + Estado del Motor + Tema [OSCURO | ATENUADO] */}
           <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
+            <div ref={notifDropdownRef} className="relative">
+              <button
+                type="button"
+                onClick={() => setNotifOpen((prev) => !prev)}
+                aria-label="Notificaciones"
+                aria-expanded={notifOpen}
+                title="Notificaciones pendientes y clasificadas"
+                className="relative p-1.5 rounded-md bg-surface-container border border-[#1e2430] hover:border-slate-600 text-slate-200 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <span className="material-symbols-outlined text-[16px]" aria-hidden="true">
+                  notifications
+                </span>
+                {notifications.filter((n) => n.status === "pending").length > 0 && (
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-bold flex items-center justify-center tabular-nums shadow">
+                    {notifications.filter((n) => n.status === "pending").length}
+                  </span>
+                )}
+              </button>
+
+              {notifOpen && (
+                <div className="fixed sm:absolute right-2 sm:right-0 top-16 sm:top-full sm:mt-2 w-[min(340px,calc(100vw-1rem))] rounded-xl bg-[#0f1520] border border-[#2d384c] shadow-2xl z-50 overflow-hidden">
+                  <div className="px-3 py-2 border-b border-[#1e2430] flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setNotifTab("pending")}
+                        className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                          notifTab === "pending"
+                            ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Pendientes ({notifications.filter((n) => n.status === "pending").length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setNotifTab("classified")}
+                        className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                          notifTab === "classified"
+                            ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                            : "text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        Clasificadas ({notifications.filter((n) => n.status === "classified").length})
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10px]">
+                      {notifications.some((n) => n.status === "pending") && (
+                        <button
+                          type="button"
+                          onClick={() => setNotifications(markAllNotificationsClassified())}
+                          className="text-sky-400 hover:underline cursor-pointer"
+                        >
+                          Marcar leídas
+                        </button>
+                      )}
+                      {notifications.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setNotifications(clearAppNotifications())}
+                          className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                        >
+                          Limpiar
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="max-h-72 overflow-y-auto divide-y divide-[#1e2430]">
+                    {notifications.filter((n) => n.status === notifTab).length === 0 ? (
+                      <div className="px-3 py-6 text-center text-[11px] text-slate-500">
+                        Sin notificaciones {notifTab === "pending" ? "pendientes" : "clasificadas"}.
+                      </div>
+                    ) : (
+                      notifications
+                        .filter((n) => n.status === notifTab)
+                        .map((item) => (
+                          <div key={item.id} className="px-3 py-2.5 hover:bg-white/[0.03] flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="text-[11px] font-semibold text-white truncate">{item.title}</div>
+                              <p className="text-[10.5px] text-slate-300 leading-snug">{item.message}</p>
+                              <div className="flex items-center gap-2 pt-0.5">
+                                {item.href && (
+                                  <Link
+                                    href={item.href}
+                                    onClick={() => {
+                                      setNotifications(markNotificationClassified(item.id));
+                                      setNotifOpen(false);
+                                    }}
+                                    className="text-[10px] text-primary hover:underline"
+                                  >
+                                    Abrir
+                                  </Link>
+                                )}
+                                {item.status === "pending" && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setNotifications(markNotificationClassified(item.id))}
+                                    className="text-[10px] text-slate-400 hover:text-white cursor-pointer"
+                                  >
+                                    Clasificar / Leída
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        ))
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
             <button
               type="button"
               onClick={handleToggleBot}
@@ -694,6 +854,77 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
           </button>
         </nav>
       </div>
+
+      {activeToasts.length > 0 && (
+        <div
+          aria-live="polite"
+          className="fixed bottom-20 lg:bottom-5 right-4 z-[95] flex flex-col gap-2 w-[min(340px,calc(100vw-2rem))] pointer-events-none"
+        >
+          {activeToasts.map((toast) => {
+            const borderTone =
+              toast.tone === "success"
+                ? "border-emerald-500/50"
+                : toast.tone === "warning"
+                ? "border-amber-500/50"
+                : toast.tone === "error"
+                ? "border-rose-500/50"
+                : "border-sky-500/50";
+            const iconTone =
+              toast.tone === "success"
+                ? "text-emerald-400"
+                : toast.tone === "warning"
+                ? "text-amber-400"
+                : toast.tone === "error"
+                ? "text-rose-400"
+                : "text-sky-400";
+            const iconName =
+              toast.tone === "success"
+                ? "check_circle"
+                : toast.tone === "warning"
+                ? "notifications_active"
+                : toast.tone === "error"
+                ? "error"
+                : "info";
+
+            return (
+              <div
+                key={toast.id}
+                className={`pointer-events-auto rounded-xl bg-[#101724]/95 backdrop-blur-md border ${borderTone} shadow-2xl px-3.5 py-2.5 flex items-start gap-2.5 animate-panel-enter`}
+              >
+                <span className={`material-symbols-outlined text-[18px] mt-0.5 shrink-0 ${iconTone}`} aria-hidden="true">
+                  {iconName}
+                </span>
+                <div className="flex-1 min-w-0">
+                  <div className="text-[11.5px] font-bold text-white truncate">{toast.title}</div>
+                  <p className="text-[11px] text-slate-300 leading-snug line-clamp-2">{toast.message}</p>
+                  {toast.href && (
+                    <Link
+                      href={toast.href}
+                      onClick={() => {
+                        setNotifications(markNotificationClassified(toast.id));
+                        setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id));
+                      }}
+                      className="inline-block mt-1 text-[10.5px] font-semibold text-primary hover:underline"
+                    >
+                      Ver detalle
+                    </Link>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  aria-label="Cerrar notificación"
+                  onClick={() => setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id))}
+                  className="text-slate-500 hover:text-white p-0.5 cursor-pointer shrink-0"
+                >
+                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                    close
+                  </span>
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

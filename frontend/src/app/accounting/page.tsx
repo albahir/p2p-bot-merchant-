@@ -6,6 +6,7 @@ import { AppShell } from "@/components/app-shell";
 import { BankAmountInput } from "@/components/bank-amount-input";
 import { BankLogo } from "@/components/bank-logo";
 import { StatementImportModal } from "@/components/statement-import-modal";
+import { pushAppNotification } from "@/lib/notifications";
 import {
   AccountingPeriodConfig,
   BinanceSyncScope,
@@ -701,6 +702,18 @@ export default function AccountingPage() {
       setFeedback({
         type: res.warnings && res.warnings.length > 0 ? "warning" : "success",
         text: res.message,
+      });
+      const pendingClsCount = res.pending_classification_count ?? 0;
+      pushAppNotification({
+        id: pendingClsCount > 0 ? "accounting-pending-crypto" : "accounting-sync-latest",
+        title:
+          pendingClsCount > 0
+            ? `${pendingClsCount} movimientos cripto pendientes`
+            : "Sincronización Binance completada",
+        message: res.message,
+        tone: pendingClsCount > 0 ? "warning" : "success",
+        status: pendingClsCount > 0 ? "pending" : "classified",
+        href: "/accounting",
       });
       await loadAccountingData();
     } catch (err: any) {
