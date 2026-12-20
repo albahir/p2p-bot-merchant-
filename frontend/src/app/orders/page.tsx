@@ -22,6 +22,7 @@ import {
   getCurrentUser,
   getFiscalSummary,
   getOrders,
+  buildFiscalSummaryPath,
   previewBankStatement,
   reconcileOrphanVouchers,
   syncOrders,
@@ -41,6 +42,7 @@ const SYNC_WINDOWS = [
   { label: "30d", days: 30 },
   { label: "90d", days: 90 },
   { label: "180d", days: 180 },
+  { label: "365d", days: 365 },
 ];
 
 const LIVE_POLL_INTERVAL_MS = 30_000;
@@ -266,37 +268,47 @@ export default function OrdersPage() {
       }
 
       const requestId = ++latestLoadRef.current;
-      if (!opts?.silent) {
-        setLoading(true);
+      const apiMethod = costMethod === "AVERAGE" ? "AVG" : "FIFO";
+      const parsedMin = minAmount.trim() !== "" ? Number(minAmount) : undefined;
+      const parsedMax = maxAmount.trim() !== "" ? Number(maxAmount) : undefined;
+      const cleanMin =
+        parsedMin !== undefined && Number.isFinite(parsedMin) && parsedMin >= 0
+          ? parsedMin
+          : undefined;
+      const cleanMax =
+        parsedMax !== undefined && Number.isFinite(parsedMax) && parsedMax >= 0
+          ? parsedMax
+          : undefined;
+      const cleanSearch = searchQuery.trim() || undefined;
+      const cleanStatus = statusFilter === "ALL" ? undefined : statusFilter;
+      const cleanTrade = tradeFilter === "ALL" ? undefined : tradeFilter;
+      const isAllTime = !dateFrom && !dateTo && datePreset === "ALL";
+      const sharedFilters = {
+        trade_type: cleanTrade,
+        order_status: cleanStatus,
+        payment_method: bankFilter || undefined,
+        date_from: dateFrom || undefined,
+        date_to: dateTo || undefined,
+        min_amount: cleanMin,
+        max_amount: cleanMax,
+        search: cleanSearch,
+        asset: assetFilter,
+      };
+      const summaryCachePath = buildFiscalSummaryPath(undefined, undefined, undefined, apiMethod, {
+        ...sharedFilters,
+        all_time: isAllTime,
+      });
+      const cachedSummary = opts?.fresh ? null : getCachedApiResponse<FiscalSummary>(summaryCachePath);
+      if (cachedSummary) {
+        setFiscalSummary(cachedSummary);
+        setSummaryLoading(false);
+      } else if (!opts?.silent) {
         setSummaryLoading(true);
       }
+      if (!opts?.silent && !cachedSummary) {
+        setLoading(true);
+      }
       try {
-        const apiMethod = costMethod === "AVERAGE" ? "AVG" : "FIFO";
-        const parsedMin = minAmount.trim() !== "" ? Number(minAmount) : undefined;
-        const parsedMax = maxAmount.trim() !== "" ? Number(maxAmount) : undefined;
-        const cleanMin =
-          parsedMin !== undefined && Number.isFinite(parsedMin) && parsedMin >= 0
-            ? parsedMin
-            : undefined;
-        const cleanMax =
-          parsedMax !== undefined && Number.isFinite(parsedMax) && parsedMax >= 0
-            ? parsedMax
-            : undefined;
-        const cleanSearch = searchQuery.trim() || undefined;
-        const cleanStatus = statusFilter === "ALL" ? undefined : statusFilter;
-        const cleanTrade = tradeFilter === "ALL" ? undefined : tradeFilter;
-        const isAllTime = !dateFrom && !dateTo && datePreset === "ALL";
-        const sharedFilters = {
-          trade_type: cleanTrade,
-          order_status: cleanStatus,
-          payment_method: bankFilter || undefined,
-          date_from: dateFrom || undefined,
-          date_to: dateTo || undefined,
-          min_amount: cleanMin,
-          max_amount: cleanMax,
-          search: cleanSearch,
-          asset: assetFilter,
-        };
         const ordersPromise = getOrders({
           page,
           page_size: pageSize,
@@ -371,6 +383,67 @@ export default function OrdersPage() {
   useEffect(() => {
     loadOrdersAndSummary();
   }, [loadOrdersAndSummary]);
+
+  const lastPepsNotifKeyRef = useRef<string>("");
+  useEffect(() => {
+    if (!fiscalSummary) return;
+    const uncoveredAmt = Number(fiscalSummary.uncovered_usdt ?? 0);
+    const hasMissing = Boolean(fiscalSummary.has_missing_cost_basis) || uncoveredAmt > 1e-4;
+    const pendingDep = Number(fiscalSummary.pending_deposits_count ?? 0);
+    const pendingWdr = Number(fiscalSummary.pending_withdrawals_count ?? 0);
+    const convShort = Number(fiscalSummary.convert_shortfall_count ?? 0);
+    const invWarnings = fiscalSummary.inventory_warnings ?? [];
+    const notifKey = `${uncoveredAmt.toFixed(2)}|${fiscalSummary.uncovered_date_from ?? ""}|${fiscalSummary.uncovered_date_to ?? ""}|${pendingDep}|${pendingWdr}|${convShort}|${invWarnings.length}`;
+    if (notifKey === lastPepsNotifKeyRef.current) return;
+    lastPepsNotifKeyRef.current = notifKey;
+
+    if (!hasMissing && pendingDep === 0 && pendingWdr === 0 && convShort === 0 && invWarnings.length === 0) return;
+
+    const details: string[] = [];
+    if (hasMissing) {
+      const rangeStr =
+        fiscalSummary.uncovered_date_from && fiscalSummary.uncovered_date_to
+          ? `entre ${fiscalSummary.uncovered_date_from} y ${fiscalSummary.uncovered_date_to} (VET)`
+          : "en ventas históricas";
+      details.push(
+        `Vacío PEPS: ${uncoveredAmt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} USDT en ${fiscalSummary.uncovered_orders_count ?? 0} venta(s) ${rangeStr}.`
+      );
+    }
+    if (convShort > 0) {
+      details.push(
+        `Por Convert: ${convShort} salida(s) (~${(fiscalSummary.convert_shortfall_crypto ?? 0).toFixed(2)} USDC/cripto) sin lote previo.`
+      );
+    }
+    if (pendingDep > 0 || pendingWdr > 0) {
+      details.push(
+        `Movimientos pendientes por clasificar: ${pendingDep} depósito(s) (${(fiscalSummary.pending_deposits_crypto ?? 0).toFixed(2)}) y ${pendingWdr} retiro(s) (${(fiscalSummary.pending_withdrawals_crypto ?? 0).toFixed(2)}).`
+      );
+    }
+    if (fiscalSummary.needs_csv_over_180d) {
+      details.push(
+        "Falta historial CSV (.csv/.xlsx) de Binance Web para cubrir órdenes P2P mayores a 180 días."
+      );
+    }
+    for (const w of invWarnings.slice(0, 3)) {
+      if (!details.some((d) => d === w)) details.push(w);
+    }
+
+    pushAppNotification({
+      id: "orders-peps-diagnostic",
+      title: hasMissing
+        ? `Faltan ${uncoveredAmt.toLocaleString("es-VE", { maximumFractionDigits: 2 })} USDT de costo base PEPS`
+        : "Movimientos cripto pendientes en Kardex",
+      message:
+        fiscalSummary.uncovered_date_from && fiscalSummary.uncovered_date_to
+          ? `Rango afectado: ${fiscalSummary.uncovered_date_from} → ${fiscalSummary.uncovered_date_to}.`
+          : "Revisa el origen del faltante o clasifica los movimientos pendientes.",
+      details,
+      tone: "warning",
+      status: "pending",
+      href: "/accounting",
+      showToast: true,
+    });
+  }, [fiscalSummary]);
 
   // Modo En Vivo (30s): sondeo ligero de las últimas 24h (solo 2 peticiones API, peso 2/5000).
   // Se pausa automáticamente en pestañas ocultas y se detiene Fail-Closed si falla Binance.
@@ -474,12 +547,24 @@ export default function OrdersPage() {
           ? `${syncMsg} Vista calculada para los últimos ${syncDays} días.`
           : syncMsg,
       });
+      const syncDetails: string[] = [];
+      if ((res?.convert_pairs_synced ?? 0) > 0) {
+        syncDetails.push(
+          `Convert 365d: ${res.convert_pairs_synced} pares sincronizados${res.convert_oldest_at ? ` (desde ${res.convert_oldest_at})` : ""}.`
+        );
+      }
+      if (res?.needs_csv_over_180d || res?.days_clamped) {
+        syncDetails.push(
+          "Binance API limita P2P a 180 días: si operas desde hace más tiempo, importa el CSV/Excel de Binance Web."
+        );
+      }
       pushAppNotification({
         id: "orders-sync-latest",
-        title: "Órdenes P2P sincronizadas",
+        title: syncDays >= 365 ? "Sincronización 365d (P2P + Convert)" : "Órdenes P2P sincronizadas",
         message: syncMsg,
-        tone: "success",
-        status: "classified",
+        details: syncDetails,
+        tone: res?.needs_csv_over_180d ? "warning" : "success",
+        status: res?.needs_csv_over_180d ? "pending" : "classified",
         href: "/orders",
       });
       if (
@@ -949,7 +1034,7 @@ export default function OrdersPage() {
                 <span className="text-xs font-semibold text-white shrink-0">
                   Ventana API:
                 </span>
-                <div className="flex-1 sm:flex-initial grid grid-cols-4 sm:flex items-center gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430]">
+                <div className="flex-1 sm:flex-initial grid grid-cols-5 sm:flex items-center gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430]">
                   {SYNC_WINDOWS.map((w) => (
                     <button
                       key={w.days}
@@ -1041,9 +1126,9 @@ export default function OrdersPage() {
                   onClick={() => statementInputRef.current?.click()}
                   disabled={uploadingStatement}
                   title="Sube tu estado de cuenta bancario (PDF, CSV, Excel o imagen) para cruzar transferencias y sumar las comisiones reales del banco a las órdenes de este período"
-                  className="px-3 py-2 sm:py-1.5 rounded-lg bg-secondary/15 border border-secondary/35 hover:bg-secondary/25 text-xs font-mono font-semibold text-secondary flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+                  className="px-3 py-2 sm:py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-xs font-mono font-medium text-slate-200 flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
                 >
-                  <span className="material-symbols-outlined text-[16px]">account_balance</span>
+                  <span className="material-symbols-outlined text-[16px] text-slate-400">account_balance</span>
                   <span>
                     {uploadingStatement
                       ? statementProgress || "Leyendo banco..."
@@ -1407,33 +1492,6 @@ export default function OrdersPage() {
             )}
           </div>
         </section>
-
-        {(fiscalSummary?.has_missing_cost_basis || (fiscalSummary?.inventory_warnings?.length ?? 0) > 0) && (
-          <div className="px-3.5 py-2.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 flex items-start gap-2">
-            <span className="material-symbols-outlined text-[16px] text-amber-400 shrink-0 mt-0.5">
-              warning
-            </span>
-            <div className="space-y-0.5">
-              <div className="font-semibold">
-                {fiscalSummary?.has_missing_cost_basis
-                  ? `${(fiscalSummary.uncovered_usdt ?? 0).toLocaleString("es-VE", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 4,
-                    })} USDT vendidos sin costo base (excluidos de la Ganancia Bruta PEPS)`
-                  : `Inventario previo incompleto en ${fiscalSummary?.inventory_warnings?.length} venta(s)`}
-                :
-              </div>
-              <div className="text-amber-200/80">
-                {fiscalSummary?.inventory_warnings?.[0] ? `${fiscalSummary.inventory_warnings[0]} ` : ""}
-                Importa tu historial CSV (365d+) desde Binance Web o configura tu saldo inicial en{" "}
-                <Link href="/accounting" className="underline text-amber-300">
-                  Contabilidad
-                </Link>{" "}
-                para completar la cola PEPS.
-              </div>
-            </div>
-          </div>
-        )}
 
         {statusFilter !== "COMPLETED" && (
           <div className="px-3.5 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-[11px] text-slate-400 flex items-center gap-2">

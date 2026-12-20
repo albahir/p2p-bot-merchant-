@@ -840,6 +840,9 @@ export interface SyncOrdersResponse {
   total_volume_fiat: number;
   effective_days?: number;
   days_clamped?: boolean;
+  convert_pairs_synced?: number;
+  convert_oldest_at?: string | null;
+  needs_csv_over_180d?: boolean;
   warnings?: string[];
   message: string;
 }
@@ -1690,6 +1693,52 @@ export interface FiscalSummary {
   direct_income_ves?: number;
   operating_expenses_ves?: number;
   non_deductible_penalties_ves?: number;
+  uncovered_date_from?: string | null;
+  uncovered_date_to?: string | null;
+  uncovered_orders_count?: number;
+  pending_deposits_count?: number;
+  pending_deposits_crypto?: number;
+  pending_withdrawals_count?: number;
+  pending_withdrawals_crypto?: number;
+  convert_shortfall_count?: number;
+  convert_shortfall_crypto?: number;
+  needs_csv_over_180d?: boolean;
+}
+
+export function buildFiscalSummaryPath(
+  period?: string,
+  initial_balance?: number,
+  actual_final_balance?: number,
+  cost_method: "FIFO" | "AVG" = "FIFO",
+  filters?: {
+    date_from?: string;
+    date_to?: string;
+    payment_method?: string;
+    trade_type?: string;
+    all_time?: boolean;
+    min_amount?: number;
+    max_amount?: number;
+    search?: string;
+    order_status?: string;
+    asset?: string;
+  }
+): string {
+  const query = new URLSearchParams();
+  if (period) query.set("period", period);
+  if (initial_balance !== undefined) query.set("initial_balance", initial_balance.toString());
+  if (actual_final_balance !== undefined) query.set("actual_final_balance", actual_final_balance.toString());
+  query.set("cost_method", cost_method);
+  if (filters?.date_from) query.set("date_from", filters.date_from);
+  if (filters?.date_to) query.set("date_to", filters.date_to);
+  if (filters?.payment_method) query.set("payment_method", filters.payment_method);
+  if (filters?.trade_type) query.set("trade_type", filters.trade_type);
+  if (filters?.all_time) query.set("all_time", "true");
+  if (filters?.min_amount !== undefined) query.set("min_amount", filters.min_amount.toString());
+  if (filters?.max_amount !== undefined) query.set("max_amount", filters.max_amount.toString());
+  if (filters?.search) query.set("search", filters.search);
+  if (filters?.order_status) query.set("order_status", filters.order_status);
+  if (filters?.asset) query.set("asset", filters.asset);
+  return `/api/fiscal/summary?${query.toString()}`;
 }
 
 export async function getFiscalSummary(
@@ -1710,22 +1759,9 @@ export async function getFiscalSummary(
     asset?: string;
   }
 ): Promise<FiscalSummary> {
-  const query = new URLSearchParams();
-  if (period) query.set("period", period);
-  if (initial_balance !== undefined) query.set("initial_balance", initial_balance.toString());
-  if (actual_final_balance !== undefined) query.set("actual_final_balance", actual_final_balance.toString());
-  query.set("cost_method", cost_method);
-  if (filters?.date_from) query.set("date_from", filters.date_from);
-  if (filters?.date_to) query.set("date_to", filters.date_to);
-  if (filters?.payment_method) query.set("payment_method", filters.payment_method);
-  if (filters?.trade_type) query.set("trade_type", filters.trade_type);
-  if (filters?.all_time) query.set("all_time", "true");
-  if (filters?.min_amount !== undefined) query.set("min_amount", filters.min_amount.toString());
-  if (filters?.max_amount !== undefined) query.set("max_amount", filters.max_amount.toString());
-  if (filters?.search) query.set("search", filters.search);
-  if (filters?.order_status) query.set("order_status", filters.order_status);
-  if (filters?.asset) query.set("asset", filters.asset);
-  return apiRequest<FiscalSummary>(`/api/fiscal/summary?${query.toString()}`);
+  return apiRequest<FiscalSummary>(
+    buildFiscalSummaryPath(period, initial_balance, actual_final_balance, cost_method, filters)
+  );
 }
 
 export async function closeFiscalPeriod(data: {
@@ -1879,6 +1915,14 @@ export interface OpeningDiagnosticResponse {
   has_deficit: boolean;
   suggested_min_initial_usdt: number;
   first_deficit_date_vet?: string | null;
+  deficit_date_from?: string | null;
+  deficit_date_to?: string | null;
+  pending_deposits_count?: number;
+  pending_deposits_usdt?: number;
+  pending_withdrawals_count?: number;
+  pending_withdrawals_usdt?: number;
+  needs_csv_over_180d?: boolean;
+  convert_oldest_at?: string | null;
   current_initial_usdt: number;
   orders_evaluated: number;
   note: string;

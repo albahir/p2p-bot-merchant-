@@ -1,16 +1,19 @@
 """Rutas de Reconciliación Fiscal P2P de 6 Piezas y Cumplimiento Tributario SENIAT."""
 
 import logging
+import threading
+import time
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
+from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.api.deps import get_db, require_trader
-from src.data.models import AccountingPeriodBalance, User
+from src.data.models import AccountingPeriodBalance, BankVoucher, Order, User, WalletMovement
 from src.data.repositories import parse_vet_date_bounds
 from src.reporting.bcv_service import BCVService
 from src.reporting.fiscal_reconciler import FiscalReconciler, FiscalReconciliationResult
@@ -18,6 +21,34 @@ from src.reporting.fiscal_reconciler import FiscalReconciler, FiscalReconciliati
 logger = logging.getLogger("api_fiscal")
 
 router = APIRouter(prefix="/api/fiscal", tags=["Gestión Fiscal P2P"])
+
+_FISCAL_SUMMARY_CACHE: dict[tuple[Any, ...], tuple[float, "FiscalReconciliationResponse"]] = {}
+_FISCAL_SUMMARY_CACHE_LOCK = threading.Lock()
+_FISCAL_SUMMARY_CACHE_TTL_SEC = 120.0
+_FISCAL_SUMMARY_CACHE_MAX_ITEMS = 64
+
+
+def invalidate_fiscal_summary_cache(user_id: int | None = None) -> None:
+    """Invalida la caché de /api/fiscal/summary tras sincronizaciones, cierres o ediciones."""
+    with _FISCAL_SUMMARY_CACHE_LOCK:
+        if user_id is None:
+            _FISCAL_SUMMARY_CACHE.clear()
+            return
+        stale = [k for k in _FISCAL_SUMMARY_CACHE if len(k) > 1 and k[1] == user_id]
+        for k in stale:
+            _FISCAL_SUMMARY_CACHE.pop(k, None)
+
+
+def _fiscal_db_fingerprint(db: Session, uid: int | None) -> tuple[int, int, int]:
+    """Huella rápida O(1) por usuario para invalidar caché ante cambios directos en BD."""
+    ord_q = db.query(func.count(Order.id))
+    wm_q = db.query(func.count(WalletMovement.id))
+    bv_q = db.query(func.count(BankVoucher.id))
+    if uid is not None:
+        ord_q = ord_q.filter(Order.user_id == uid)
+        wm_q = wm_q.filter(WalletMovement.user_id == uid)
+        bv_q = bv_q.filter(BankVoucher.user_id == uid)
+    return (int(ord_q.scalar() or 0), int(wm_q.scalar() or 0), int(bv_q.scalar() or 0))
 
 
 class FiscalReconciliationRequest(BaseModel):
@@ -97,6 +128,16 @@ class FiscalReconciliationResponse(BaseModel):
     direct_income_ves: float = 0.0
     operating_expenses_ves: float = 0.0
     non_deductible_penalties_ves: float = 0.0
+    uncovered_date_from: str | None = None
+    uncovered_date_to: str | None = None
+    uncovered_orders_count: int = 0
+    pending_deposits_count: int = 0
+    pending_deposits_crypto: float = 0.0
+    pending_withdrawals_count: int = 0
+    pending_withdrawals_crypto: float = 0.0
+    convert_shortfall_count: int = 0
+    convert_shortfall_crypto: float = 0.0
+    needs_csv_over_180d: bool = False
 
 
 def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> FiscalReconciliationResponse:
@@ -169,6 +210,16 @@ def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> Fisc
         direct_income_ves=res.direct_income_ves,
         operating_expenses_ves=res.operating_expenses_ves,
         non_deductible_penalties_ves=getattr(res, "non_deductible_penalties_ves", 0.0),
+        uncovered_date_from=getattr(res, "uncovered_date_from", None),
+        uncovered_date_to=getattr(res, "uncovered_date_to", None),
+        uncovered_orders_count=getattr(res, "uncovered_orders_count", 0),
+        pending_deposits_count=getattr(res, "pending_deposits_count", 0),
+        pending_deposits_crypto=getattr(res, "pending_deposits_crypto", 0.0),
+        pending_withdrawals_count=getattr(res, "pending_withdrawals_count", 0),
+        pending_withdrawals_crypto=getattr(res, "pending_withdrawals_crypto", 0.0),
+        convert_shortfall_count=getattr(res, "convert_shortfall_count", 0),
+        convert_shortfall_crypto=getattr(res, "convert_shortfall_crypto", 0.0),
+        needs_csv_over_180d=getattr(res, "needs_csv_over_180d", False),
     )
 
 
@@ -202,6 +253,32 @@ def get_fiscal_summary(
 
     try:
         uid = int(current_user.id) if current_user and current_user.id is not None else None
+        eff_asset = (asset or "ALL").strip().upper() or "ALL"
+        fp = _fiscal_db_fingerprint(db, uid)
+        cache_key = (
+            id(db.get_bind()),
+            uid,
+            period,
+            round(float(initial_balance), 6) if initial_balance is not None else None,
+            round(float(actual_final_balance), 6) if actual_final_balance is not None else None,
+            (cost_method or "FIFO").strip().upper(),
+            date_from or "",
+            date_to or "",
+            (payment_method or "").strip(),
+            (trade_type or "").strip().upper(),
+            bool(all_time),
+            float(min_amount) if min_amount is not None else None,
+            float(max_amount) if max_amount is not None else None,
+            (search or "").strip(),
+            (order_status or "").strip().upper(),
+            eff_asset,
+            fp,
+        )
+        now_mono = time.monotonic()
+        with _FISCAL_SUMMARY_CACHE_LOCK:
+            cached = _FISCAL_SUMMARY_CACHE.get(cache_key)
+            if cached is not None and (now_mono - cached[0]) < _FISCAL_SUMMARY_CACHE_TTL_SEC:
+                return cached[1]
         bcv_svc = BCVService()
         reconciler = FiscalReconciler(db_session=db, bcv_service=bcv_svc, user_id=uid)
         from decimal import ROUND_HALF_EVEN, Decimal
@@ -297,7 +374,13 @@ def get_fiscal_summary(
             or float(getattr(res, "tcmv_rate_ves", 0.0) or 0.0)
             or (bcv_svc.fetch_cached_current_rate() or 0.0)
         )
-        return _to_fiscal_response(res, bcv_val)
+        resp = _to_fiscal_response(res, bcv_val)
+        with _FISCAL_SUMMARY_CACHE_LOCK:
+            if len(_FISCAL_SUMMARY_CACHE) >= _FISCAL_SUMMARY_CACHE_MAX_ITEMS:
+                oldest_k = min(_FISCAL_SUMMARY_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                _FISCAL_SUMMARY_CACHE.pop(oldest_k, None)
+            _FISCAL_SUMMARY_CACHE[cache_key] = (time.monotonic(), resp)
+        return resp
     except ValueError as val_err:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -344,6 +427,7 @@ def execute_fiscal_reconciliation(
             auto_commit=False,
         ).get_or_fetch_current_rates(force_refresh=False)
         bcv_val = float(bcv_hist_meta.get("usd") or 0.0) or (bcv_svc.fetch_cached_current_rate() or 0.0)
+        invalidate_fiscal_summary_cache(uid)
         return _to_fiscal_response(res, bcv_val)
     except ValueError as val_err:
         raise HTTPException(

@@ -110,6 +110,16 @@ class FiscalReconciliationResult:
     direct_income_ves: float = 0.0
     operating_expenses_ves: float = 0.0
     non_deductible_penalties_ves: float = 0.0
+    uncovered_date_from: str | None = None
+    uncovered_date_to: str | None = None
+    uncovered_orders_count: int = 0
+    pending_deposits_count: int = 0
+    pending_deposits_crypto: float = 0.0
+    pending_withdrawals_count: int = 0
+    pending_withdrawals_crypto: float = 0.0
+    convert_shortfall_count: int = 0
+    convert_shortfall_crypto: float = 0.0
+    needs_csv_over_180d: bool = False
 
 
 class FiscalReconciler:
@@ -348,15 +358,42 @@ class FiscalReconciler:
                 spe_qualified = getattr(usr, "spe_qualified", None)
 
         # Obtener movimientos de billetera (Depósitos y Retiros ya clasificados) y contar pendientes
+        pending_start = eff_start_dt if not (all_time and date_from_dt is None and date_to_dt is None) else None
+        pending_end = eff_end_dt if not (all_time and date_from_dt is None and date_to_dt is None) else None
         pending_classification_count = self.wallet_repo.count_pending_in_period(
-            start_date=eff_start_dt if not (all_time and date_from_dt is None and date_to_dt is None) else None,
-            end_date=eff_end_dt if not (all_time and date_from_dt is None and date_to_dt is None) else None,
+            start_date=pending_start,
+            end_date=pending_end,
             user_id=self.user_id,
         )
         all_movements = (
             self.wallet_repo.list_completed()
             if (all_time and date_from_dt is None and date_to_dt is None)
             else self.wallet_repo.list_completed(start_date=eff_start_dt, end_date=eff_end_dt)
+        )
+        pending_movs = (
+            [
+                m
+                for m in self.wallet_repo.list_by_period(
+                    start_date=pending_start,
+                    end_date=pending_end,
+                    user_id=self.user_id,
+                )
+                if (asset_norm is None or (m.asset or "").upper() == asset_norm)
+                and is_wallet_movement_pending(m)
+                and str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
+            ]
+            if pending_classification_count > 0
+            else []
+        )
+        pending_deposits_count = sum(1 for m in pending_movs if str(m.movement_type or "").upper() == "DEPOSIT")
+        pending_deposits_crypto = round(
+            sum(float(m.amount or 0.0) for m in pending_movs if str(m.movement_type or "").upper() == "DEPOSIT"),
+            4,
+        )
+        pending_withdrawals_count = sum(1 for m in pending_movs if str(m.movement_type or "").upper() == "WITHDRAWAL")
+        pending_withdrawals_crypto = round(
+            sum(float(m.amount or 0.0) for m in pending_movs if str(m.movement_type or "").upper() == "WITHDRAWAL"),
+            4,
         )
         asset_movements = [
             m
@@ -711,6 +748,41 @@ class FiscalReconciler:
                 f"{pending_classification_count} movimiento(s) cripto en estado PENDIENTE por clasificar fiscalmente (excluidos del Kardex e IGTF)."
             )
 
+        # Desglose exacto de fechas y origen del déficit PEPS (para notificaciones accionables)
+        order_by_num = {str(getattr(o, "order_number", "") or ""): o for o in asset_orders}
+        uncovered_dates: list[date] = []
+        uncovered_orders_count = 0
+        for r in trade_results:
+            if float(getattr(r, "uncovered_usdt", 0.0) or 0.0) > 1e-8:
+                uncovered_orders_count += 1
+                ord_obj = order_by_num.get(str(r.order_number or ""))
+                if ord_obj is not None and getattr(ord_obj, "created_at", None) is not None:
+                    try:
+                        uncovered_dates.append(
+                            hist_svc_wd.to_venezuela_time(cast(datetime, ord_obj.created_at)).date()
+                        )
+                    except (RuntimeError, ValueError, TypeError):
+                        pass
+
+        uncovered_date_from = min(uncovered_dates).isoformat() if uncovered_dates else None
+        uncovered_date_to = max(uncovered_dates).isoformat() if uncovered_dates else None
+        now_vet_day = datetime.now(UTC).astimezone(timezone(timedelta(hours=-4))).date()
+        needs_csv_over_180d = bool(
+            uncovered_dates and min(uncovered_dates) < (now_vet_day - timedelta(days=180))
+        )
+
+        import re as _re
+
+        convert_shortfall_count = 0
+        convert_shortfall_crypto = 0.0
+        for w in calculator.inventory_warnings:
+            if "CONVERT:" in w and "excede inventario PEPS" in w:
+                convert_shortfall_count += 1
+                m_amt = _re.search(r"faltante\s+([0-9]+(?:\.[0-9]+)?)", w)
+                if m_amt:
+                    convert_shortfall_crypto += float(m_amt.group(1))
+        convert_shortfall_crypto = round(convert_shortfall_crypto, 4)
+
         return FiscalReconciliationResult(
             period=period,
             initial_balance=round(initial_balance, 6),
@@ -783,6 +855,16 @@ class FiscalReconciler:
             direct_income_ves=direct_income_ves,
             operating_expenses_ves=operating_expenses_ves,
             non_deductible_penalties_ves=non_deductible_penalties_ves,
+            uncovered_date_from=uncovered_date_from,
+            uncovered_date_to=uncovered_date_to,
+            uncovered_orders_count=uncovered_orders_count,
+            pending_deposits_count=pending_deposits_count,
+            pending_deposits_crypto=pending_deposits_crypto,
+            pending_withdrawals_count=pending_withdrawals_count,
+            pending_withdrawals_crypto=pending_withdrawals_crypto,
+            convert_shortfall_count=convert_shortfall_count,
+            convert_shortfall_crypto=convert_shortfall_crypto,
+            needs_csv_over_180d=needs_csv_over_180d,
         )
 
     def save_snapshot(self, result: FiscalReconciliationResult) -> FiscalPeriodSnapshot:

@@ -219,12 +219,84 @@ def _resolve_user_binance_keys(db: Session, settings: Settings, uid: int | None)
     return api_key, private_key
 
 
+def _sync_convert_365d_chain(bind: Any, uid: int | None, settings: Settings) -> tuple[int, str | None, str | None]:
+    """Ejecuta Convert API últimos 180d + encadenado automático +180d previos hasta cubrir 365d."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from src.api.routes import accounting as acc_routes
+
+    vet_now = datetime.now(UTC).astimezone(timezone(timedelta(hours=-4)))
+    eff_uid = uid or 0
+    acc_routes._BINANCE_PAY_SYNC_COOLDOWN.pop((eff_uid, "convert_180d"), None)
+    acc_routes._BINANCE_PAY_SYNC_COOLDOWN.pop((eff_uid, "convert_prev_180d"), None)
+
+    conv_session_factory = sessionmaker(bind=bind, autocommit=False, autoflush=False)
+    conv_db = conv_session_factory()
+    total_pairs = 0
+    oldest_at: str | None = None
+    warn_msg: str | None = None
+    try:
+        r1 = acc_routes._execute_sync_binance_pay_movements(
+            acc_routes.SyncBinancePayRequest(
+                year=vet_now.year,
+                month=vet_now.month,
+                include_spot_transfers=True,
+                sync_scope="convert_180d",
+            ),
+            conv_db,
+            eff_uid,
+            settings,
+        )
+        total_pairs += int(getattr(r1, "inserted", 0) or 0)
+        oldest_at = getattr(r1, "convert_oldest_at", None) or oldest_at
+        r2 = acc_routes._execute_sync_binance_pay_movements(
+            acc_routes.SyncBinancePayRequest(
+                year=vet_now.year,
+                month=vet_now.month,
+                include_spot_transfers=True,
+                sync_scope="convert_prev_180d",
+            ),
+            conv_db,
+            eff_uid,
+            settings,
+        )
+        total_pairs += int(getattr(r2, "inserted", 0) or 0)
+        oldest_at = getattr(r2, "convert_oldest_at", None) or oldest_at
+    except Exception as exc:  # noqa: BLE001
+        warn_msg = f"Convert 365d parcial: {str(exc)[:140]}"
+    finally:
+        conv_db.close()
+    return total_pairs, oldest_at, warn_msg
+
+
+def _prewarm_fiscal_cache_async(bind: Any, uid: int | None) -> None:
+    """Precalienta /api/fiscal/summary en segundo plano tras sincronizar (solo fuera de SQLite en memoria)."""
+    if bind is None or getattr(getattr(bind, "dialect", None), "name", "") == "sqlite" or uid is None:
+        return
+
+    def _runner() -> None:
+        from src.api.routes.fiscal import get_fiscal_summary
+
+        s = sessionmaker(bind=bind, autocommit=False, autoflush=False)()
+        try:
+            u = s.query(User).filter(User.id == uid).first()
+            if u is not None:
+                get_fiscal_summary(db=s, current_user=u, all_time=True, cost_method="FIFO")
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("orders_route").debug("Prewarm fiscal cache diferido: %s", exc)
+        finally:
+            s.close()
+
+    threading.Thread(target=_runner, name=f"prewarm-fiscal-{uid}", daemon=True).start()
+
+
 def _execute_sync_binance_orders(
     req: SyncOrdersRequest,
     db: Session,
     uid: int | None,
     settings: Settings,
 ) -> SyncOrdersResponse:
+    from concurrent.futures import ThreadPoolExecutor
     from datetime import date as date_cls
 
     from src.core.binance_client import BinanceP2PClient
@@ -251,21 +323,40 @@ def _execute_sync_binance_orders(
             eff_start_date = cfg_row.cutoff_start_date  # type: ignore[assignment]
 
     syncer = BinanceHistorySyncer()
-    with BinanceP2PClient(api_key=api_key, private_key_pem=private_key) as client:
-        result = syncer.sync_orders(
-            client=client,
-            db=db,
-            days=req.days,
-            trade_type=req.trade_type or "ALL",
-            page_size=100,
-            user_id=uid,
-            year=req.year,
-            month=req.month,
-            start_date=eff_start_date,
-            only_completed=req.only_completed,
-            include_exports=False,
-            auto_reconcile=True,
-        )
+    smart_365d = bool(req.days > 180 and req.year is None and req.month is None)
+    bind = db.get_bind()
+    use_parallel = smart_365d and getattr(getattr(bind, "dialect", None), "name", "") != "sqlite"
+
+    convert_pairs_synced = 0
+    convert_oldest_at: str | None = None
+    convert_warn: str | None = None
+
+    def _run_p2p():
+        with BinanceP2PClient(api_key=api_key, private_key_pem=private_key) as client:
+            return syncer.sync_orders(
+                client=client,
+                db=db,
+                days=req.days,
+                trade_type=req.trade_type or "ALL",
+                page_size=100,
+                user_id=uid,
+                year=req.year,
+                month=req.month,
+                start_date=eff_start_date,
+                only_completed=req.only_completed,
+                include_exports=False,
+                auto_reconcile=True,
+            )
+
+    if use_parallel:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_conv = pool.submit(_sync_convert_365d_chain, bind, uid, settings)
+            result = _run_p2p()
+            convert_pairs_synced, convert_oldest_at, convert_warn = f_conv.result()
+    else:
+        result = _run_p2p()
+        if smart_365d:
+            convert_pairs_synced, convert_oldest_at, convert_warn = _sync_convert_365d_chain(bind, uid, settings)
 
     if not result.success:
         raise HTTPException(
@@ -330,17 +421,25 @@ def _execute_sync_binance_orders(
         from src.api.routes.accounting import invalidate_ledger_cache
 
         invalidate_ledger_cache(uid)
+        _prewarm_fiscal_cache_async(bind, uid)
 
-    parts = [f"Sincronización completada ({result.effective_days}d): {result.orders_inserted} nuevas órdenes"]
+    all_warnings = list(result.warnings or [])
+    if convert_warn:
+        all_warnings.append(convert_warn)
+
+    parts = [f"Sincronización completada ({result.effective_days}d P2P): {result.orders_inserted} nuevas órdenes"]
     if result.orders_updated > 0:
         parts.append(f"{result.orders_updated} actualizadas")
     if result.cancelled_skipped > 0:
         parts.append(f"{result.cancelled_skipped} canceladas omitidas")
     if result.reconciled_vouchers > 0:
         parts.append(f"{result.reconciled_vouchers} comprobante(s) auto-conciliado(s)")
+    if smart_365d:
+        cov_hint = f" (desde {convert_oldest_at})" if convert_oldest_at else ""
+        parts.append(f"Convert 365d: {convert_pairs_synced} pares nuevos{cov_hint}")
     summary_msg = ", ".join(parts) + "."
-    if result.warnings:
-        summary_msg = f"{summary_msg} {result.warnings[0]}"
+    if all_warnings:
+        summary_msg = f"{summary_msg} {all_warnings[0]}"
 
     return SyncOrdersResponse(
         success=True,
@@ -356,7 +455,10 @@ def _execute_sync_binance_orders(
         total_volume_fiat=result.total_volume_fiat,
         effective_days=result.effective_days,
         days_clamped=result.days_clamped,
-        warnings=result.warnings,
+        convert_pairs_synced=convert_pairs_synced,
+        convert_oldest_at=convert_oldest_at,
+        needs_csv_over_180d=bool(result.days_clamped or smart_365d),
+        warnings=all_warnings,
         message=summary_msg,
     )
 

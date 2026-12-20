@@ -6,6 +6,7 @@ export interface AppNotificationItem {
   id: string;
   title: string;
   message: string;
+  details?: string[];
   tone: AppNotificationTone;
   status: "pending" | "classified";
   href?: string;
@@ -41,6 +42,7 @@ export function pushAppNotification(input: {
   id?: string;
   title: string;
   message: string;
+  details?: string[];
   tone?: AppNotificationTone;
   status?: "pending" | "classified";
   href?: string;
@@ -51,6 +53,7 @@ export function pushAppNotification(input: {
     id: input.id || `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
     title: input.title,
     message: input.message,
+    details: input.details && input.details.length > 0 ? input.details : undefined,
     tone: input.tone || "info",
     status: input.status || "pending",
     href: input.href,

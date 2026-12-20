@@ -69,5 +69,8 @@ class SyncOrdersResponse(BaseModel):
     total_volume_fiat: float
     effective_days: int = 0
     days_clamped: bool = False
+    convert_pairs_synced: int = 0
+    convert_oldest_at: str | None = None
+    needs_csv_over_180d: bool = False
     warnings: list[str] = Field(default_factory=list)
     message: str

@@ -111,7 +111,7 @@ def test_period_cutoff_start_date_filters_sync_live_balance_fiscal_and_exports()
             current_user=user,
         )
         assert saved.cutoff_start_date == "2026-11-25"
-        assert abs(saved.bcv_day1_rate - 919.8227) < 0.01
+        assert abs(saved.bcv_day1_rate - 922.5637) < 0.01
 
         vet_tz = timezone(timedelta(hours=-4))
         dt_before = datetime(2026, 11, 10, 14, 0, tzinfo=vet_tz).astimezone(UTC).replace(tzinfo=None)

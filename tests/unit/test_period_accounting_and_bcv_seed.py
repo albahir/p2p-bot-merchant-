@@ -36,12 +36,12 @@ def _setup_db():
 
 
 def test_bcv_seed_loads_60_rates_idempotently_and_resolves_october_dates() -> None:
-    """Debe sembrar los 60 días hábiles del BCV sin duplicar y resolver fines de semana al viernes anterior."""
+    """Debe sembrar los días hábiles del BCV 2026 sin duplicar y resolver fines de semana al viernes anterior."""
     db = _setup_db()
     try:
         svc = BCVHistoryService(db)
         inserted_first = svc.seed_historical_rates_if_missing()
-        assert inserted_first == 60
+        assert inserted_first == 234
         inserted_second = svc.seed_historical_rates_if_missing()
         assert inserted_second == 0
 

@@ -174,6 +174,14 @@ class OpeningDiagnosticResponse(BaseModel):
     has_deficit: bool
     suggested_min_initial_usdt: float
     first_deficit_date_vet: str | None = None
+    deficit_date_from: str | None = None
+    deficit_date_to: str | None = None
+    pending_deposits_count: int = 0
+    pending_deposits_usdt: float = 0.0
+    pending_withdrawals_count: int = 0
+    pending_withdrawals_usdt: float = 0.0
+    needs_csv_over_180d: bool = False
+    convert_oldest_at: str | None = None
     current_initial_usdt: float = 0.0
     orders_evaluated: int = 0
     note: str
@@ -762,9 +770,11 @@ _LEDGER_CACHE_TTL_SEC = 300.0
 
 def invalidate_ledger_cache(user_id: int) -> int:
     """Invalida únicamente las claves de caché del usuario indicado (multi-usuario seguro)."""
+    from src.api.routes.fiscal import invalidate_fiscal_summary_cache
     from src.reporting.period_continuity import invalidate_opening_cache
 
     invalidate_opening_cache(user_id)
+    invalidate_fiscal_summary_cache(user_id)
     keys_to_delete = [k for k in _LEDGER_CACHE if k and k[0] == user_id]
     for k in keys_to_delete:
         _LEDGER_CACHE.pop(k, None)
@@ -3778,8 +3788,13 @@ def get_opening_diagnostic(
     running = float(resolved.initial_usdt or 0.0)
     min_running = running
     first_deficit_ts: datetime | None = None
+    deficit_dates: list[date] = []
+    vet_tz = timezone(timedelta(hours=-4))
     for ts_ev, _prio, delta in events:
         running += delta
+        if running < -1e-6:
+            d_ev = (ts_ev.replace(tzinfo=UTC) if ts_ev.tzinfo is None else ts_ev).astimezone(vet_tz).date()
+            deficit_dates.append(d_ev)
         if running < min_running - 1e-6:
             min_running = running
             if running < -1e-6 and first_deficit_ts is None:
@@ -3787,7 +3802,6 @@ def get_opening_diagnostic(
 
     deficit_usdt = round(max(0.0, -min_running), 4)
     has_deficit = deficit_usdt > 1e-4
-    vet_tz = timezone(timedelta(hours=-4))
     first_deficit_vet = (
         (first_deficit_ts.replace(tzinfo=UTC) if first_deficit_ts.tzinfo is None else first_deficit_ts)
         .astimezone(vet_tz)
@@ -3795,13 +3809,28 @@ def get_opening_diagnostic(
         if first_deficit_ts is not None
         else None
     )
+    deficit_date_from = min(deficit_dates).isoformat() if deficit_dates else None
+    deficit_date_to = max(deficit_dates).isoformat() if deficit_dates else None
+    now_vet_day = datetime.now(UTC).astimezone(vet_tz).date()
+    needs_csv_over_180d = bool(
+        deficit_dates and min(deficit_dates) < (now_vet_day - timedelta(days=180))
+    )
+    pending_deps = [
+        m for m in movs
+        if is_wallet_movement_pending(m) and str(getattr(m, "movement_type", "") or "").upper() == "DEPOSIT"
+    ]
+    pending_wdrs = [
+        m for m in movs
+        if is_wallet_movement_pending(m) and str(getattr(m, "movement_type", "") or "").upper() == "WITHDRAWAL"
+    ]
+    conv_oldest_at, _, _ = _get_convert_coverage_stats(db, uid)
 
     if has_deficit:
         suggested_total = round(float(resolved.initial_usdt or 0.0) + deficit_usdt, 4)
+        range_hint = f" entre {deficit_date_from} y {deficit_date_to}" if deficit_date_from and deficit_date_to else ""
         note = (
-            f"Cota mínima orientativa: tus salidas superaron las entradas en {deficit_usdt:.4f} USDT "
-            f"(primer déficit: {first_deficit_vet}). Si ya operabas antes de {period_str} o declaraste años previos "
-            "por fuera del sistema, confirma tu saldo real de billetera con su costo base como Inicial USDT."
+            f"Déficit mínimo de {deficit_usdt:.4f} USDT{range_hint} (primer quiebre: {first_deficit_vet}). "
+            f"Si ya operabas antes de {period_str} o declaraste años previos, confirma tu saldo inicial real."
         )
     else:
         suggested_total = round(float(resolved.initial_usdt or 0.0), 4)
@@ -3812,6 +3841,14 @@ def get_opening_diagnostic(
         has_deficit=has_deficit,
         suggested_min_initial_usdt=suggested_total,
         first_deficit_date_vet=first_deficit_vet,
+        deficit_date_from=deficit_date_from,
+        deficit_date_to=deficit_date_to,
+        pending_deposits_count=len(pending_deps),
+        pending_deposits_usdt=round(sum(float(m.amount or 0.0) for m in pending_deps), 4),
+        pending_withdrawals_count=len(pending_wdrs),
+        pending_withdrawals_usdt=round(sum(float(m.amount or 0.0) for m in pending_wdrs), 4),
+        needs_csv_over_180d=needs_csv_over_180d,
+        convert_oldest_at=conv_oldest_at,
         current_initial_usdt=round(float(resolved.initial_usdt or 0.0), 4),
         orders_evaluated=len([o for o in orders if str(o.asset or "").upper() == "USDT"]),
         note=note,

@@ -411,3 +411,111 @@ def test_background_sync_jobs_orders_and_convert(monkeypatch) -> None:
         time.sleep(0.02)
     else:
         raise AssertionError("binance pay sync job did not complete")
+
+
+def test_detailed_peps_gap_date_range_and_cache(monkeypatch) -> None:
+    """/api/fiscal/summary expone fechas exactas de déficit, desglose pendiente y cachea consultas idénticas."""
+    from src.api.routes import fiscal as fiscal_routes
+    from src.data.models import WalletMovement
+
+    db = _make_session()
+    user = _seed_user(db, "gap_cache_u")
+    client = _make_client(db, user)
+
+    now_utc = datetime.now(UTC).replace(tzinfo=None)
+    old_dt = now_utc - timedelta(days=220)
+    db.add_all([
+        Order(
+            user_id=user.id, order_number="G-SELL-1", trade_type="SELL", asset="USDT", fiat="VES",
+            fiat_amount=400_000.0, crypto_amount=500.0, unit_price=800.0, fee_crypto=0.0, bcv_rate=700.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=old_dt,
+        ),
+        WalletMovement(
+            user_id=user.id, txid="u1:PAY:PEND1", movement_type="DEPOSIT", asset="USDT",
+            amount=100.0, fee=0.0, status="COMPLETED", classification_status="PENDING",
+            timestamp=now_utc - timedelta(days=5),
+        ),
+    ])
+    db.commit()
+
+    calls = 0
+    orig_reconcile = fiscal_routes.FiscalReconciler.reconcile_period
+
+    def _counted_reconcile(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_reconcile(self, *args, **kwargs)
+
+    monkeypatch.setattr(fiscal_routes.FiscalReconciler, "reconcile_period", _counted_reconcile)
+
+    r1 = client.get("/api/fiscal/summary?cost_method=FIFO&all_time=true")
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["uncovered_usdt"] == approx(500.0, abs=0.01)
+    assert d1["uncovered_orders_count"] == 1
+    assert d1["uncovered_date_from"] is not None
+    assert d1["uncovered_date_to"] == d1["uncovered_date_from"]
+    assert d1["pending_deposits_count"] == 1
+    assert d1["pending_deposits_crypto"] == approx(100.0, abs=0.01)
+    assert d1["needs_csv_over_180d"] is True
+    assert calls == 1
+
+    # Segunda llamada idéntica debe servirse de _FISCAL_SUMMARY_CACHE sin recalcular
+    r2 = client.get("/api/fiscal/summary?cost_method=FIFO&all_time=true")
+    assert r2.status_code == 200
+    assert r2.json()["uncovered_usdt"] == approx(500.0, abs=0.01)
+    assert calls == 1
+
+
+def test_orders_sync_365d_chains_convert_and_clamps_p2p(monkeypatch) -> None:
+    """Ventana inteligente 365d ejecuta sync P2P (máx. 180d) y encadena Convert 365d devolviendo cobertura."""
+    from types import SimpleNamespace
+
+    from src.api.routes import orders as ord_route
+    from src.api.schemas.orders import SyncOrdersRequest
+
+    db = _make_session()
+    user = _seed_user(db, "sync365_u")
+    monkeypatch.setattr(ord_route, "_resolve_user_binance_keys", lambda *_a, **_kw: ("k", "p"))
+
+    class FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr("src.core.binance_client.BinanceP2PClient", FakeClient)
+    monkeypatch.setattr(
+        ord_route.BinanceHistorySyncer,
+        "sync_orders",
+        lambda *_a, **_kw: SimpleNamespace(
+            success=True,
+            total_fetched=3,
+            orders_inserted=3,
+            orders_existing=0,
+            orders_updated=0,
+            cancelled_skipped=0,
+            reconciled_vouchers=0,
+            buy_orders=2,
+            sell_orders=1,
+            total_volume_usdt=300.0,
+            total_volume_fiat=300_000.0,
+            effective_days=180,
+            days_clamped=True,
+            orders=[],
+            warnings=["P2P clamped a 180d."],
+        ),
+    )
+    monkeypatch.setattr(ord_route, "_sync_convert_365d_chain", lambda *_a, **_kw: (12, "2026-01-10", None))
+
+    res = ord_route._execute_sync_binance_orders(SyncOrdersRequest(days=365), db, user.id, ord_route.Settings())
+    assert res.days_clamped is True
+    assert res.effective_days == 180
+    assert res.convert_pairs_synced == 12
+    assert res.convert_oldest_at == "2026-01-10"
+    assert res.needs_csv_over_180d is True
+    assert "Convert 365d: 12 pares nuevos (desde 2026-01-10)" in res.message

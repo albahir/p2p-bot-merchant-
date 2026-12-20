@@ -97,12 +97,34 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
   const [notifOpen, setNotifOpen] = useState(false);
   const [notifTab, setNotifTab] = useState<"pending" | "classified">("pending");
   const [activeToasts, setActiveToasts] = useState<AppNotificationItem[]>([]);
+  const toastTimersRef = useRef<Map<string, number>>(new Map());
   const notifDropdownRef = useRef<HTMLDivElement | null>(null);
   const collapseBtnRef = useRef<HTMLButtonElement | null>(null);
   const expandBtnRef = useRef<HTMLButtonElement | null>(null);
 
+  const scheduleToastDismiss = (id: string, delayMs = 7500) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+    }
+    const timerId = window.setTimeout(() => {
+      toastTimersRef.current.delete(id);
+      setActiveToasts((prev) => prev.filter((t) => t.id !== id));
+    }, delayMs);
+    toastTimersRef.current.set(id, timerId);
+  };
+
+  const pauseToastDismiss = (id: string) => {
+    const existing = toastTimersRef.current.get(id);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      toastTimersRef.current.delete(id);
+    }
+  };
+
   useEffect(() => {
     setNotifications(loadNotifications());
+    const timersMap = toastTimersRef.current;
     const onNotify = (ev: Event) => {
       const custom = ev as CustomEvent<{
         item?: AppNotificationItem;
@@ -117,13 +139,15 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
       if (custom.detail?.showToast && custom.detail?.item) {
         const toastItem = custom.detail.item;
         setActiveToasts((prev) => [toastItem, ...prev.filter((t) => t.id !== toastItem.id)].slice(0, 3));
-        window.setTimeout(() => {
-          setActiveToasts((prev) => prev.filter((t) => t.id !== toastItem.id));
-        }, 4500);
+        scheduleToastDismiss(toastItem.id, 7500);
       }
     };
     window.addEventListener(NOTIFY_EVENT, onNotify as EventListener);
-    return () => window.removeEventListener(NOTIFY_EVENT, onNotify as EventListener);
+    return () => {
+      window.removeEventListener(NOTIFY_EVENT, onNotify as EventListener);
+      timersMap.forEach((tid) => window.clearTimeout(tid));
+      timersMap.clear();
+    };
   }, []);
 
   useEffect(() => {
@@ -665,9 +689,16 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                         .filter((n) => n.status === notifTab)
                         .map((item) => (
                           <div key={item.id} className="px-3 py-2.5 hover:bg-white/[0.03] flex items-start justify-between gap-2">
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="text-[11px] font-semibold text-white truncate">{item.title}</div>
+                            <div className="min-w-0 space-y-1 flex-1">
+                              <div className="text-[11px] font-semibold text-white">{item.title}</div>
                               <p className="text-[10.5px] text-slate-300 leading-snug">{item.message}</p>
+                              {item.details && item.details.length > 0 && (
+                                <ul className="space-y-0.5 text-[10px] text-slate-400 pl-2 border-l border-[#283140]">
+                                  {item.details.slice(0, 4).map((d, dIdx) => (
+                                    <li key={dIdx} className="leading-snug">{d}</li>
+                                  ))}
+                                </ul>
+                              )}
                               <div className="flex items-center gap-2 pt-0.5">
                                 {item.href && (
                                   <Link
@@ -889,31 +920,59 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
             return (
               <div
                 key={toast.id}
-                className={`pointer-events-auto rounded-xl bg-[#101724]/95 backdrop-blur-md border ${borderTone} shadow-2xl px-3.5 py-2.5 flex items-start gap-2.5 animate-panel-enter`}
+                onMouseEnter={() => pauseToastDismiss(toast.id)}
+                onMouseLeave={() => scheduleToastDismiss(toast.id, 4500)}
+                onFocus={() => pauseToastDismiss(toast.id)}
+                onBlur={() => scheduleToastDismiss(toast.id, 4500)}
+                className={`pointer-events-auto rounded-xl bg-[#101724]/95 backdrop-blur-md border ${borderTone} shadow-2xl px-3.5 py-3 flex items-start gap-2.5 animate-panel-enter`}
               >
                 <span className={`material-symbols-outlined text-[18px] mt-0.5 shrink-0 ${iconTone}`} aria-hidden="true">
                   {iconName}
                 </span>
-                <div className="flex-1 min-w-0">
-                  <div className="text-[11.5px] font-bold text-white truncate">{toast.title}</div>
-                  <p className="text-[11px] text-slate-300 leading-snug line-clamp-2">{toast.message}</p>
-                  {toast.href && (
-                    <Link
-                      href={toast.href}
+                <div className="flex-1 min-w-0 space-y-1">
+                  <div className="text-[12px] font-bold text-white leading-snug">{toast.title}</div>
+                  <p className="text-[11px] text-slate-200 leading-snug">{toast.message}</p>
+                  {toast.details && toast.details.length > 0 && (
+                    <ul className="space-y-0.5 text-[10px] text-slate-300 pl-2 border-l border-[#2d384c]">
+                      {toast.details.slice(0, 3).map((d, dIdx) => (
+                        <li key={dIdx} className="leading-snug">{d}</li>
+                      ))}
+                    </ul>
+                  )}
+                  <div className="flex items-center gap-3 pt-0.5">
+                    {toast.href && (
+                      <Link
+                        href={toast.href}
+                        onClick={() => {
+                          pauseToastDismiss(toast.id);
+                          setNotifications(markNotificationClassified(toast.id));
+                          setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id));
+                        }}
+                        className="text-[10.5px] font-semibold text-primary hover:underline"
+                      >
+                        Abrir
+                      </Link>
+                    )}
+                    <button
+                      type="button"
                       onClick={() => {
+                        pauseToastDismiss(toast.id);
                         setNotifications(markNotificationClassified(toast.id));
                         setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id));
                       }}
-                      className="inline-block mt-1 text-[10.5px] font-semibold text-primary hover:underline"
+                      className="text-[10.5px] text-slate-400 hover:text-white cursor-pointer"
                     >
-                      Ver detalle
-                    </Link>
-                  )}
+                      Entendido
+                    </button>
+                  </div>
                 </div>
                 <button
                   type="button"
                   aria-label="Cerrar notificación"
-                  onClick={() => setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id))}
+                  onClick={() => {
+                    pauseToastDismiss(toast.id);
+                    setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id));
+                  }}
                   className="text-slate-500 hover:text-white p-0.5 cursor-pointer shrink-0"
                 >
                   <span className="material-symbols-outlined text-[15px]" aria-hidden="true">

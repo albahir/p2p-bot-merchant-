@@ -26,6 +26,7 @@ def test_sync_orders_multi_window_180_days():
     # Simular que cada ventana de 30 días devuelve 2 órdenes
     def mock_get_order_history(trade_type, start_timestamp, end_timestamp, page, rows):
         mock_item1 = MagicMock()
+        mock_item1.order_number = None
         mock_item1.orderNumber = f"ORD-{trade_type}-{start_timestamp}-1"
         mock_item1.tradeType.value = trade_type
         mock_item1.asset = "USDT"

@@ -5,6 +5,7 @@ import Link from "next/link";
 import { AppShell } from "@/components/app-shell";
 import { BankAmountInput } from "@/components/bank-amount-input";
 import { BankLogo } from "@/components/bank-logo";
+import { CryptoIcon } from "@/components/crypto-icon";
 import { StatementImportModal } from "@/components/statement-import-modal";
 import { pushAppNotification } from "@/lib/notifications";
 import {
@@ -370,7 +371,6 @@ export default function AccountingPage() {
   const [ledgerSummaries, setLedgerSummaries] = useState<LedgerSummaryItem[]>([]);
   const [fiscalSummary, setFiscalSummary] = useState<FiscalSummary | null>(null);
   const [costMethod, setCostMethod] = useState<"FIFO" | "AVG">("FIFO");
-  const [showAlertsDetail, setShowAlertsDetail] = useState<boolean>(false);
   const isJournalVerifiedForSelection =
     journalStatus === "verified" && journalScopeKey === currentJournalScopeKey;
   const journalEntries =
@@ -468,6 +468,12 @@ export default function AccountingPage() {
     if (cachedBal) setLiveBalance(cachedBal);
     const cachedJ = getCachedApiResponseByPrefix<JournalEntryItem[]>("/api/accounting/journal?");
     if (cachedJ && cachedJ.length > 0) setRawJournalEntries(cachedJ);
+    const cachedL = getCachedApiResponseByPrefix<LedgerSummaryItem[]>("/api/accounting/ledger?");
+    if (cachedL && cachedL.length > 0) setLedgerSummaries(cachedL);
+    const cachedW = getCachedApiResponseByPrefix<WalletMovementItem[]>("/api/accounting/wallet-movements?");
+    if (cachedW && cachedW.length > 0) setWalletMovements(cachedW);
+    const cachedF = getCachedApiResponseByPrefix<FiscalSummary>("/api/fiscal/summary?");
+    if (cachedF) setFiscalSummary(cachedF);
     setClientReady(true);
   }, []);
 
@@ -1069,6 +1075,79 @@ export default function AccountingPage() {
     });
   }, [year, month]);
 
+  const lastAccNotifRef = useRef<string>("");
+  useEffect(() => {
+    if (!clientReady || loading || !user || user.role === "INVITADO") return;
+    const pendingMovs = walletMovements.filter((m) => m.classification_status === "PENDING");
+    const pendingCnt = Math.max(
+      pendingMovs.length,
+      Number(fiscalSummary?.pending_classification_count ?? 0),
+      Number(periodConfig?.pending_classification_count ?? 0)
+    );
+    const tcmvRate = Number(fiscalSummary?.tcmv_rate_ves ?? 0);
+    const speLim = tcmvRate > 0 ? 50000 * tcmvRate : 0;
+    const spePct = speLim > 0 ? ((fiscalSummary?.gross_revenue_ves ?? 0) / speLim) * 100 : 0;
+    const alertsCount =
+      (fiscalSummary?.inventory_warnings?.length ?? 0) +
+      (fiscalSummary?.ledger_drift_warning ? 1 : 0) +
+      (fiscalSummary?.spe_regime_warning ? 1 : 0) +
+      (spePct >= 75 ? 1 : 0);
+    const uncoveredAmt = Number(fiscalSummary?.uncovered_usdt ?? 0);
+    const convShort = Number(fiscalSummary?.convert_shortfall_count ?? 0);
+    const diagDef = Boolean(openingDiagnostic?.has_deficit);
+    const sig = `${year}-${month}|${pendingCnt}|${uncoveredAmt.toFixed(2)}|${convShort}|${diagDef ? openingDiagnostic?.suggested_min_initial_usdt : 0}|${alertsCount}`;
+    if (sig === lastAccNotifRef.current) return;
+    lastAccNotifRef.current = sig;
+
+    if (pendingCnt === 0 && !diagDef && uncoveredAmt <= 1e-4 && convShort === 0 && alertsCount === 0) {
+      return;
+    }
+
+    const details: string[] = [];
+    if (pendingCnt > 0) {
+      details.push(
+        `Clasificación pendiente: ${pendingCnt} movimiento(s) cripto excluidos del Kardex/IGTF hasta clasificar.`
+      );
+    }
+    if (diagDef && openingDiagnostic) {
+      const dr =
+        openingDiagnostic.deficit_date_from && openingDiagnostic.deficit_date_to
+          ? `entre ${openingDiagnostic.deficit_date_from} y ${openingDiagnostic.deficit_date_to}`
+          : `desde ${openingDiagnostic.first_deficit_date_vet || periodConfig?.period}`;
+      details.push(
+        `Déficit de apertura: ${openingDiagnostic.suggested_min_initial_usdt.toFixed(2)} USDT (${dr}).`
+      );
+    }
+    if (uncoveredAmt > 1e-4) {
+      const rStr =
+        fiscalSummary?.uncovered_date_from && fiscalSummary?.uncovered_date_to
+          ? ` (${fiscalSummary.uncovered_date_from} → ${fiscalSummary.uncovered_date_to})`
+          : "";
+      details.push(`Lote sin costo base: ${uncoveredAmt.toFixed(2)} USDT${rStr}.`);
+    }
+    if (convShort > 0) {
+      details.push(
+        `Convert sin lote previo: ${convShort} salida(s) (~${(fiscalSummary?.convert_shortfall_crypto ?? 0).toFixed(2)} USDC).`
+      );
+    }
+    if (openingDiagnostic?.needs_csv_over_180d || fiscalSummary?.needs_csv_over_180d) {
+      details.push("Se recomienda importar CSV histórico (>180d) de Binance Web para completar lotes previos.");
+    }
+
+    pushAppNotification({
+      id: `acc-audit-${year}-${month}`,
+      title: pendingCnt > 0
+        ? `${pendingCnt} movimientos cripto por clasificar`
+        : "Diagnóstico contable del período",
+      message: `${MONTHS.find((m) => m.value === month)?.label ?? ""} ${year} · Revisa origen y fechas del inventario.`,
+      details,
+      tone: "warning",
+      status: "pending",
+      href: "/accounting",
+      showToast: true,
+    });
+  }, [clientReady, loading, user, year, month, walletMovements, openingDiagnostic, fiscalSummary, periodConfig]);
+
   async function handleCreateManualVoucher(e: React.FormEvent) {
     e.preventDefault();
     const amountNum = Number(manualAmountVes);
@@ -1598,11 +1677,7 @@ export default function AccountingPage() {
                 {detectedFormCode}
               </span>
               <span
-                className={`text-[10px] font-mono px-2 py-0.5 rounded-md border ${
-                  isUserSpe
-                    ? "text-amber-300 bg-amber-500/10 border-amber-500/30"
-                    : "text-slate-400 bg-surface-container border-[#1e2430]"
-                }`}
+                className="text-[10px] font-mono px-2 py-0.5 rounded-md border text-slate-300 bg-surface-container border-[#1e2430]"
                 title={
                   isUserSpe
                     ? "Sujeto Pasivo Especial (SPE · aplica 3% IGTF a pagos en divisas/cripto a terceros)"
@@ -1611,33 +1686,6 @@ export default function AccountingPage() {
               >
                 {isUserSpe ? "SPE · IGTF 3%" : "Contribuyente Ordinario · IGTF 0%"}
               </span>
-              {pendingWalletCount > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab("WALLET")}
-                  className="text-[10px] font-mono font-semibold text-amber-300 bg-amber-500/15 border border-amber-500/40 hover:border-amber-400 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-colors"
-                  title="Haz clic para ir a la bandeja de clasificación fiscal en Movimientos USDT"
-                >
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                  <span>
-                    {pendingWalletCount}{" "}
-                    {pendingWalletCount === 1
-                      ? "movimiento cripto pendiente por clasificar"
-                      : "movimientos cripto pendientes por clasificar"}
-                  </span>
-                </button>
-              )}
-              {discreetAlerts.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAlertsDetail((prev) => !prev)}
-                  className="text-[10px] font-mono text-amber-300/90 bg-amber-500/10 border border-amber-500/25 hover:border-amber-400/50 px-2 py-0.5 rounded-md flex items-center gap-1 cursor-pointer transition-colors"
-                  title="Ver aviso fiscal discreto"
-                >
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
-                  <span>{discreetAlerts.length} aviso</span>
-                </button>
-              )}
             </div>
 
             <div className="flex items-center gap-2 flex-wrap">
@@ -1717,17 +1765,6 @@ export default function AccountingPage() {
               </div>
             ))}
           </div>
-
-          {showAlertsDetail && discreetAlerts.length > 0 && (
-            <div className="px-2.5 py-2 rounded-lg bg-surface-container/90 border border-amber-500/25 text-[11px] font-mono text-slate-300 space-y-1">
-              {discreetAlerts.map((msg, i) => (
-                <div key={i} className="flex items-start gap-1.5">
-                  <span className="text-amber-400 shrink-0">•</span>
-                  <span>{msg}</span>
-                </div>
-              ))}
-            </div>
-          )}
         </section>
 
         {/* 3 Tarjetas Bento de Saldos y Conciliación OCR */}
@@ -1869,8 +1906,9 @@ export default function AccountingPage() {
           <div className="col-span-2 lg:col-span-6 xl:col-span-4 p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0 flex flex-col justify-between gap-2.5 sm:gap-3">
             <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-start justify-between gap-2 min-w-0">
               <div className="min-w-0 max-w-full">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 truncate">
-                  Saldo USDT
+                <div className="text-[10px] font-mono uppercase tracking-wider text-slate-400 truncate flex items-center gap-1.5">
+                  <CryptoIcon asset="USDT" size={13} />
+                  <span>Saldo USDT</span>
                 </div>
                 <div className="mt-0.5 sm:mt-1 text-base sm:text-lg xl:text-xl font-mono font-bold text-white tabular-nums whitespace-nowrap">
                   {displayedTheoreticalUsdt.toFixed(2)} USDT
@@ -1940,36 +1978,31 @@ export default function AccountingPage() {
               )}
 
               {(periodConfig?.convert_total_pairs ?? 0) > 0 && (
-                <div className="px-2 py-1 rounded-md bg-sky-500/10 border border-sky-500/25 flex items-center justify-between gap-2 text-[10px] font-mono text-sky-300 tabular-nums">
+                <div className="px-2 py-1 rounded-md bg-surface-container border border-[#283140] flex items-center justify-between gap-2 text-[10px] font-mono text-slate-300 tabular-nums">
                   <span className="truncate">
-                    Convert cubierto: {periodConfig?.convert_oldest_at || "-"} → {periodConfig?.convert_newest_at || "-"}
+                    Convert: {periodConfig?.convert_oldest_at || "-"} → {periodConfig?.convert_newest_at || "-"}
                   </span>
-                  <span className="shrink-0 font-semibold">{periodConfig?.convert_total_pairs} op.</span>
+                  <span className="shrink-0 font-semibold text-white">{periodConfig?.convert_total_pairs} op.</span>
                 </div>
               )}
 
               {!periodClosed &&
                 openingDiagnostic?.has_deficit &&
                 displayedTheoreticalUsdt < 0 && (
-                  <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-200 space-y-1">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold truncate">
-                        Déficit mínimo previo: {openingDiagnostic.suggested_min_initial_usdt.toFixed(2)} USDT
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setInitialUsdt(openingDiagnostic.suggested_min_initial_usdt);
-                          setCommittedUsdt(openingDiagnostic.suggested_min_initial_usdt);
-                        }}
-                        className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/30 cursor-pointer shrink-0"
-                      >
-                        Aplicar sugerencia
-                      </button>
-                    </div>
-                    <p className="text-amber-200/80 leading-snug">
-                      Si ya operabas o declaraste antes del corte, confirma aquí tu saldo real de arranque.
-                    </p>
+                  <div className="px-2 py-1.5 rounded-lg bg-surface-container border border-[#283140] text-[10px] font-mono text-slate-300 flex items-center justify-between gap-2">
+                    <span className="truncate">
+                      Sugerencia apertura: <strong className="text-white">{openingDiagnostic.suggested_min_initial_usdt.toFixed(2)} USDT</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInitialUsdt(openingDiagnostic.suggested_min_initial_usdt);
+                        setCommittedUsdt(openingDiagnostic.suggested_min_initial_usdt);
+                      }}
+                      className="px-2 py-0.5 rounded bg-surface-container-high border border-[#364256] text-slate-100 hover:border-slate-400 cursor-pointer shrink-0"
+                    >
+                      Aplicar sugerencia
+                    </button>
                   </div>
                 )}
 
@@ -2033,7 +2066,7 @@ export default function AccountingPage() {
                     type="button"
                     disabled={importingConvert}
                     onClick={() => convertFileInputRef.current?.click()}
-                    className="h-8 px-2 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-300 font-medium hover:bg-sky-500/25 disabled:opacity-50 flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
+                    className="h-8 px-2 rounded-lg bg-surface-container-high border border-[#283140] text-slate-200 font-medium hover:border-slate-500 disabled:opacity-50 flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
                     title="Importar historial Binance Convert (.csv / .xlsx)"
                   >
                     <span>{importingConvert ? "Importando…" : "Convert (.csv)"}</span>
@@ -2042,7 +2075,7 @@ export default function AccountingPage() {
                     type="button"
                     disabled={importingWalletHistory}
                     onClick={() => walletHistoryInputRef.current?.click()}
-                    className="h-8 px-2 rounded-lg bg-cyan-500/10 border border-cyan-500/35 text-cyan-300 font-medium hover:bg-cyan-500/20 disabled:opacity-50 flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
+                    className="h-8 px-2 rounded-lg bg-surface-container-high border border-[#283140] text-slate-200 font-medium hover:border-slate-500 disabled:opacity-50 flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
                     title="Importar Depósitos, Retiros o Transacciones de Binance (.csv / .xlsx)"
                   >
                     <span>{importingWalletHistory ? "Importando…" : "Depósitos/Ret. (.csv)"}</span>
@@ -2067,9 +2100,9 @@ export default function AccountingPage() {
                     onClick={() => setShowConvertModal(true)}
                     disabled={periodClosed}
                     title="Registrar permuta interna manual (ej. USDC a USDT) preservando costo PEPS"
-                    className="h-8 px-2 rounded-lg bg-secondary/15 border border-secondary/35 hover:bg-secondary/25 disabled:opacity-50 font-medium text-secondary flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
+                    className="h-8 px-2 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 disabled:opacity-50 font-medium text-slate-200 flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
                   >
-                    <span aria-hidden="true" className="material-symbols-outlined text-[13px]">swap_horiz</span>
+                    <span aria-hidden="true" className="material-symbols-outlined text-[13px] text-slate-400">swap_horiz</span>
                     <span>Permuta Manual</span>
                   </button>
                 </div>
@@ -2157,6 +2190,33 @@ export default function AccountingPage() {
                 </span>
                 <span>{reconciling ? "Cruzando..." : "Auto-conciliar"}</span>
               </button>
+            </div>
+
+            <div className="mt-auto pt-2.5 border-t border-[#1e2430] grid grid-cols-2 gap-1.5 text-[10px] font-mono tabular-nums">
+              <div className="p-2 rounded-lg bg-surface-container border border-[#1e2430]">
+                <div className="text-[9px] text-slate-400 uppercase">Órdenes conciliadas</div>
+                <div className="text-white font-semibold mt-0.5">
+                  {fiscalSummary?.reconciled_orders_count ?? 0} / {fiscalSummary?.orders_count ?? periodConfig?.orders_count_in_period ?? 0}
+                </div>
+              </div>
+              <div className="p-2 rounded-lg bg-surface-container border border-[#1e2430]">
+                <div className="text-[9px] text-slate-400 uppercase">Comisión banco (5.2.01)</div>
+                <div className="text-slate-200 font-semibold mt-0.5">
+                  Bs. {(fiscalSummary?.bank_fees_ves ?? 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                </div>
+              </div>
+              <div className="col-span-2 px-2.5 py-1.5 rounded-lg bg-surface-container/60 border border-[#1e2430] flex items-center justify-between gap-2">
+                <span className="text-slate-400">Pendientes por clasificar</span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("WALLET")}
+                  className={`font-semibold cursor-pointer hover:underline ${
+                    pendingWalletCount > 0 ? "text-amber-300" : "text-tertiary"
+                  }`}
+                >
+                  {pendingWalletCount > 0 ? `${pendingWalletCount} mov. cripto` : "Al día (0)"}
+                </button>
+              </div>
             </div>
           </div>
         </section>
