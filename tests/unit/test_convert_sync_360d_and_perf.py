@@ -1,0 +1,319 @@
+"""Pruebas TDD: Convert API 180d+180d, Multas No Deducibles 5.2.05, Diagnóstico Apertura e Índices/Caché."""
+
+from __future__ import annotations
+
+from datetime import UTC, date, datetime, timedelta, timezone
+
+from fastapi.testclient import TestClient
+from pytest import approx
+from sqlalchemy import create_engine, inspect
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from src.api.deps import get_current_user, get_db, require_authenticated, require_trader
+from src.api.main import create_app
+from src.data.database import Base, ensure_performance_indexes
+from src.data.models import (
+    BCVRateHistory,
+    JournalEntry,
+    Order,
+    User,
+    WalletMovement,
+)
+from src.reporting.fiscal_reconciler import FiscalReconciler
+from src.reporting.period_continuity import resolve_period_opening
+
+VET_TZ = timezone(timedelta(hours=-4))
+
+
+def _vet_utc(y: int, m: int, d: int, hh: int = 12, mm: int = 0) -> datetime:
+    return datetime(y, m, d, hh, mm, tzinfo=VET_TZ).astimezone(UTC).replace(tzinfo=None)
+
+
+def _make_session():
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    ensure_performance_indexes(engine)
+    return sessionmaker(bind=engine)()
+
+
+def _seed_user(db, username: str = "tdd360_u", tax_id: str = "V-19111222-3", spe: bool = False) -> User:
+    u = User(
+        username=username,
+        email=f"{username}@test.local",
+        password_hash="hash",
+        role="TRADER",
+        is_active=True,
+        tax_id=tax_id,
+        spe_qualified=spe,
+    )
+    db.add(u)
+    db.commit()
+    db.refresh(u)
+    return u
+
+
+def _make_client(db, user: User) -> TestClient:
+    app = create_app(skip_lifespan=True)
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_current_user] = lambda: user
+    app.dependency_overrides[require_trader] = lambda: user
+    app.dependency_overrides[require_authenticated] = lambda: user
+    return TestClient(app)
+
+
+def test_convert_api_180d_plus_prev_180d_cursor_and_fifo_reconciliation(monkeypatch) -> None:
+    """Sync Convert 180d recientes + 180d previos desde cursor ajusta costo FIFO cronológico aunque vengan en orden inverso."""
+    from src.api.routes import accounting as acc_routes
+
+    acc_routes._BINANCE_PAY_SYNC_COOLDOWN.clear()
+    db = _make_session()
+    user = _seed_user(db, "conv360_u")
+    client = _make_client(db, user)
+
+    now_utc = datetime.now(UTC).replace(tzinfo=None)
+    mar_dt = now_utc - timedelta(days=270)
+    sep_dt = now_utc - timedelta(days=90)
+    nov_dt = now_utc - timedelta(days=30)
+
+    db.add_all([
+        Order(
+            user_id=user.id, order_number="C360-USDC-OLD", trade_type="BUY", asset="USDC", fiat="VES",
+            fiat_amount=400_000.0, crypto_amount=500.0, unit_price=800.0, fee_crypto=0.0, bcv_rate=700.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=mar_dt - timedelta(days=5),
+        ),
+        Order(
+            user_id=user.id, order_number="C360-USDC-RECENT", trade_type="BUY", asset="USDC", fiat="VES",
+            fiat_amount=525_000.0, crypto_amount=500.0, unit_price=1050.0, fee_crypto=0.0, bcv_rate=880.0,
+            order_status="COMPLETED", payment_method="Mercantil", created_at=sep_dt - timedelta(days=5),
+        ),
+        Order(
+            user_id=user.id, order_number="C360-USDT-SELL", trade_type="SELL", asset="USDT", fiat="VES",
+            fiat_amount=1_200_000.0, crypto_amount=1000.0, unit_price=1200.0, fee_crypto=0.0, bcv_rate=920.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=nov_dt,
+        ),
+    ])
+    db.commit()
+
+    mar_ms = int(mar_dt.replace(tzinfo=UTC).timestamp() * 1000)
+    sep_ms = int(sep_dt.replace(tzinfo=UTC).timestamp() * 1000)
+    all_conv = [
+        {"tranId": "TR-MAR", "fromAsset": "USDC", "toAsset": "USDT", "fromAmount": "500", "toAmount": "500", "createTime": mar_ms, "orderStatus": "SUCCESS"},
+        {"tranId": "TR-SEP", "fromAsset": "USDC", "toAsset": "USDT", "fromAmount": "500", "toAmount": "500", "createTime": sep_ms, "orderStatus": "SUCCESS"},
+    ]
+    recorded_windows: list[tuple[int, int]] = []
+
+    class FakeClient:
+        def __init__(self, **_kw):
+            pass
+
+        def sync_time(self):
+            return None
+
+        def get_pay_transactions(self, **_kw):
+            return []
+
+        def get_deposit_history(self, **_kw):
+            return []
+
+        def get_withdraw_history(self, **_kw):
+            return []
+
+        def get_convert_trade_flow(self, start_timestamp=None, end_timestamp=None, **_kw):
+            s = int(start_timestamp or 0)
+            e = int(end_timestamp or 0)
+            recorded_windows.append((s, e))
+            return [c for c in all_conv if s <= c["createTime"] <= e]
+
+    monkeypatch.setattr("src.security.api_key_manager.ApiKeyManager.get_secret", lambda _self, _k: "fake")
+    monkeypatch.setattr("src.core.binance_client.BinanceP2PClient", FakeClient)
+
+    # 1) Traer últimos 180 días (TR-SEP)
+    r1 = client.post(
+        "/api/accounting/wallet-movements/sync-binance-pay",
+        json={"year": now_utc.year, "month": now_utc.month, "sync_scope": "convert_180d"},
+    )
+    assert r1.status_code == 200
+    b1 = r1.json()
+    assert b1["inserted"] == 2
+    assert b1["convert_total_pairs"] >= 1
+    assert b1["convert_oldest_at"] is not None
+
+    # 2) Inmediatamente traer los 180 días anteriores partiendo desde la fecha más antigua ya traída
+    r2 = client.post(
+        "/api/accounting/wallet-movements/sync-binance-pay",
+        json={"year": now_utc.year, "month": now_utc.month, "sync_scope": "convert_prev_180d"},
+    )
+    assert r2.status_code == 200
+    b2 = r2.json()
+    assert b2["inserted"] == 2
+    assert b2["convert_total_pairs"] == 2
+
+    # Verificar que al completarse ambos bloques FIFO quedó exacto: TR-MAR = Bs 800/USDT, TR-SEP = Bs 1050/USDT!
+    conv_mar = db.query(WalletMovement).filter(WalletMovement.user_id == user.id, WalletMovement.txid == f"u{user.id}:CONVERT:TR-MAR:IN").first()
+    conv_sep = db.query(WalletMovement).filter(WalletMovement.user_id == user.id, WalletMovement.txid == f"u{user.id}:CONVERT:TR-SEP:IN").first()
+    assert conv_mar is not None and float(conv_mar.unit_cost_ves or 0.0) == approx(800.0, abs=0.05)
+    assert conv_sep is not None and float(conv_sep.unit_cost_ves or 0.0) == approx(1050.0, abs=0.05)
+
+    rec = FiscalReconciler(db, user_id=user.id).reconcile_period("2026-11", all_time=True, asset="USDT")
+    assert rec.uncovered_usdt == 0.0
+    assert rec.acquisition_cost_ves == approx(925_000.0, abs=1.0)
+    assert rec.net_profit_ves == approx(275_000.0, abs=1.0)
+
+
+def test_non_deductible_tax_penalty_5205_crypto_and_bank() -> None:
+    """Multas y sanciones fiscales (5.2.05) cuadran banco/wallet sin deducir base imponible ISLR (Art. 27 LISLR)."""
+    db = _make_session()
+    user = _seed_user(db, "penalty_u")
+    client = _make_client(db, user)
+
+    db.add(BCVRateHistory(fecha_valor=date(2026, 11, 1), usd_rate=900.0, eur_rate=960.0, source="BCV_OFFICIAL"))
+    db.add(BCVRateHistory(fecha_valor=date(2026, 11, 10), usd_rate=900.0, eur_rate=960.0, source="BCV_OFFICIAL"))
+    db.add_all([
+        Order(
+            user_id=user.id, order_number="PEN-BUY", trade_type="BUY", asset="USDT", fiat="VES",
+            fiat_amount=100_000.0, crypto_amount=100.0, unit_price=1000.0, fee_crypto=0.0, bcv_rate=900.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=_vet_utc(2026, 11, 3),
+        ),
+        Order(
+            user_id=user.id, order_number="PEN-SELL", trade_type="SELL", asset="USDT", fiat="VES",
+            fiat_amount=115_000.0, crypto_amount=100.0, unit_price=1150.0, fee_crypto=0.0, bcv_rate=900.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=_vet_utc(2026, 11, 6),
+        ),
+    ])
+    db.commit()
+
+    # 1) Pago de multa SENIAT en bolívares desde Banesco (Bs 10,000)
+    r_bank_pen = client.post(
+        "/api/accounting/vouchers/manual",
+        json={
+            "bank_name": "Banesco",
+            "reference_number": "MULTA-SENIAT-01",
+            "amount_ves": 10_000.0,
+            "movement_type": "DEBIT",
+            "payment_method": "TRANSFERENCIA",
+            "concept": "Pago multa extemporaneidad SENIAT 2025",
+            "date_vet": "2026-11-10",
+            "action": "TAX_PENALTY",
+        },
+    )
+    assert r_bank_pen.status_code == 200
+
+    # 2) Pago de multa en USDT (20 USDT) -> también 5.2.05 no deducible y 0% IGTF para Ordinario
+    r_wm_pen = client.post(
+        "/api/accounting/wallet-movements",
+        json={
+            "movement_type": "WITHDRAWAL",
+            "asset": "USDT",
+            "amount": 20.0,
+            "fee": 0.0,
+            "channel": "BINANCE_PAY",
+            "note": "Multa administrativa no deducible",
+            "date_vet": "2026-11-12",
+            "fiscal_category": "NON_DEDUCTIBLE_PENALTY",
+            "igtf_applicable": True,
+        },
+    )
+    assert r_wm_pen.status_code == 200
+    assert r_wm_pen.json()["igtf_applicable"] is False
+
+    j_5205 = db.query(JournalEntry).filter(JournalEntry.user_id == user.id, JournalEntry.account_code == "5.2.05").all()
+    assert len(j_5205) >= 1
+    assert sum(float(e.debit or 0.0) for e in j_5205) >= 10_000.0
+
+    # La utilidad fiscal neta (115,000 - 100,000 = 15,000 Bs) NO debe reducirse por los Bs 10,000 de la multa!
+    rec = FiscalReconciler(db, user_id=user.id).reconcile_period("2026-11", initial_balance=0.0, initial_bcv_rate=900.0, asset="USDT")
+    assert rec.operating_expenses_ves == 0.0
+    assert rec.net_profit_ves == approx(15_000.0, abs=0.01)
+    assert rec.non_deductible_penalties_ves >= 10_000.0
+
+
+def test_opening_diagnostic_prior_year_taxed_merchant() -> None:
+    """Diagnóstico orientativo calcula cota mínima de déficit sin mutar asientos ni capital."""
+    db = _make_session()
+    user = _seed_user(db, "diag_u")
+    client = _make_client(db, user)
+
+    # Comerciante ya operaba en 2025 (ya declarado aparte); carga 2026 desde 01/01 sin poner apertura
+    db.add_all([
+        Order(
+            user_id=user.id, order_number="D-S1", trade_type="SELL", asset="USDT", fiat="VES",
+            fiat_amount=900_000.0, crypto_amount=1000.0, unit_price=900.0, fee_crypto=0.0, bcv_rate=700.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=_vet_utc(2026, 1, 5),
+        ),
+        Order(
+            user_id=user.id, order_number="D-B1", trade_type="BUY", asset="USDT", fiat="VES",
+            fiat_amount=460_000.0, crypto_amount=500.0, unit_price=920.0, fee_crypto=0.0, bcv_rate=710.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=_vet_utc(2026, 1, 10),
+        ),
+        Order(
+            user_id=user.id, order_number="D-S2", trade_type="SELL", asset="USDT", fiat="VES",
+            fiat_amount=665_000.0, crypto_amount=700.0, unit_price=950.0, fee_crypto=0.0, bcv_rate=720.0,
+            order_status="COMPLETED", payment_method="Banesco", created_at=_vet_utc(2026, 1, 15),
+        ),
+    ])
+    db.commit()
+
+    r_diag = client.get("/api/accounting/opening-diagnostic?year=2026&month=1")
+    assert r_diag.status_code == 200
+    body = r_diag.json()
+    assert body["has_deficit"] is True
+    assert body["suggested_min_initial_usdt"] == approx(1200.0, abs=0.01)
+    assert body["first_deficit_date_vet"].startswith("2026-01-05")
+    assert db.query(JournalEntry).filter(JournalEntry.user_id == user.id).count() == 0
+
+
+def test_bcv_cache_no_external_http_and_continuity_cache_and_indexes(monkeypatch) -> None:
+    """BCV en BD no hace scraping en /fiscal/summary, resolve_period_opening cachea e índices existen."""
+    from src.reporting import bcv_service as bcv_mod
+
+    db = _make_session()
+    user = _seed_user(db, "perf_u")
+    client = _make_client(db, user)
+
+    # Sembrar hoy y ayer VET
+    today_vet = datetime.now(VET_TZ).date()
+    for d_off in range(5):
+        d_val = today_vet - timedelta(days=d_off)
+        db.add(BCVRateHistory(fecha_valor=d_val, usd_rate=940.77, eur_rate=1005.73, source="bcv_official"))
+    db.add(
+        Order(
+            user_id=user.id, order_number="PERF-B1", trade_type="BUY", asset="USDT", fiat="VES",
+            fiat_amount=100_000.0, crypto_amount=100.0, unit_price=1000.0, fee_crypto=0.0, bcv_rate=940.77,
+            order_status="COMPLETED", payment_method="Banesco", created_at=_vet_utc(2026, 12, 2),
+        )
+    )
+    db.commit()
+
+    scrape_calls = 0
+
+    def _fail_if_scraped(self):
+        nonlocal scrape_calls
+        scrape_calls += 1
+
+    monkeypatch.setattr(bcv_mod.BCVService, "_scrape_bcv_official", _fail_if_scraped)
+    monkeypatch.setattr(bcv_mod.BCVService, "_fetch_from_fallback_api", _fail_if_scraped)
+
+    r1 = client.get("/api/fiscal/summary?cost_method=FIFO&all_time=true")
+    assert r1.status_code == 200
+    assert r1.json()["bcv_rate"] == approx(940.77, abs=0.01)
+    assert scrape_calls == 0
+
+    # Caché de continuidad y limpieza
+    op1 = resolve_period_opening(db, user, 2026, 12)
+    op2 = resolve_period_opening(db, user, 2026, 12)
+    assert op1.initial_usdt == op2.initial_usdt
+
+    # Índices creados por ensure_performance_indexes
+    insp = inspect(db.get_bind())
+    ord_idx = {ix["name"] for ix in insp.get_indexes("orders")}
+    bv_idx = {ix["name"] for ix in insp.get_indexes("bank_vouchers")}
+    wm_idx = {ix["name"] for ix in insp.get_indexes("wallet_movements")}
+    assert "idx_orders_user_status_created" in ord_idx
+    assert "idx_bank_vouchers_user_status_order" in bv_idx
+    assert "idx_bank_vouchers_user_date" in bv_idx
+    assert "idx_wallet_mov_user_class_ts" in wm_idx

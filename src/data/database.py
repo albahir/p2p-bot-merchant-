@@ -289,6 +289,9 @@ def init_db() -> None:
             except SQLAlchemyError as err:
                 logging.getLogger("database").debug("Constraint PG %s: %s", cname, err)
 
+    # Índices compuestos críticos para acelerar consultas por usuario y rango de fechas (idempotente PG + SQLite)
+    ensure_performance_indexes(engine)
+
     # Sembrar historial oficial BCV local (60 fechas valor) de forma idempotente
     try:
         from src.reporting.bcv_history_service import BCVHistoryService
@@ -300,6 +303,32 @@ def init_db() -> None:
             seed_db.close()
     except (SQLAlchemyError, OSError, ValueError, ImportError) as err:
         logging.getLogger("database").debug("Seed BCV histórico diferido: %s", err)
+
+
+def ensure_performance_indexes(target_engine: Any = None) -> None:
+    """Crea de forma idempotente los índices compuestos esenciales en PostgreSQL y SQLite."""
+    from sqlalchemy import text
+    from sqlalchemy.exc import SQLAlchemyError
+
+    eng = target_engine if target_engine is not None else engine
+    index_ddls = (
+        "CREATE INDEX IF NOT EXISTS idx_orders_user_created ON orders (user_id, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_orders_user_status_asset ON orders (user_id, order_status, asset)",
+        "CREATE INDEX IF NOT EXISTS idx_orders_user_status_created ON orders (user_id, order_status, created_at)",
+        "CREATE INDEX IF NOT EXISTS idx_wallet_mov_user_ts ON wallet_movements (user_id, timestamp)",
+        "CREATE INDEX IF NOT EXISTS idx_wallet_mov_user_class_ts ON wallet_movements (user_id, classification_status, timestamp)",
+        "CREATE INDEX IF NOT EXISTS idx_journal_entries_user_dt ON journal_entries (user_id, date_time)",
+        "CREATE INDEX IF NOT EXISTS idx_journal_entries_user_acct_dt ON journal_entries (user_id, account_code, date_time)",
+        "CREATE INDEX IF NOT EXISTS idx_bank_vouchers_user_status_order ON bank_vouchers (user_id, verification_status, associated_order_number)",
+        "CREATE INDEX IF NOT EXISTS idx_bank_vouchers_user_date ON bank_vouchers (user_id, voucher_date)",
+    )
+    for ddl in index_ddls:
+        try:
+            with eng.connect() as conn:
+                conn.execute(text(ddl))
+                conn.commit()
+        except SQLAlchemyError as err:
+            logging.getLogger("database").debug("Índice DB omitido: %s", err)
 
 
 _RUNTIME_BOT_PAUSED: bool = False

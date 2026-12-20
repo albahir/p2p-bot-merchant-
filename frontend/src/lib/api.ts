@@ -1673,6 +1673,7 @@ export interface FiscalSummary {
   pending_classification_count?: number;
   direct_income_ves?: number;
   operating_expenses_ves?: number;
+  non_deductible_penalties_ves?: number;
 }
 
 export async function getFiscalSummary(
@@ -1852,6 +1853,29 @@ export interface AccountingPeriodConfig {
   bcv_day1_rate: number;
   orders_count_in_period: number;
   pending_classification_count?: number;
+  convert_oldest_at?: string | null;
+  convert_newest_at?: string | null;
+  convert_total_pairs?: number;
+}
+
+export interface OpeningDiagnosticResponse {
+  period: string;
+  has_deficit: boolean;
+  suggested_min_initial_usdt: number;
+  first_deficit_date_vet?: string | null;
+  current_initial_usdt: number;
+  orders_evaluated: number;
+  note: string;
+}
+
+export async function getOpeningDiagnostic(
+  year: number,
+  month: number
+): Promise<OpeningDiagnosticResponse> {
+  const query = new URLSearchParams({ year: String(year), month: String(month) });
+  return apiRequest<OpeningDiagnosticResponse>(`/api/accounting/opening-diagnostic?${query.toString()}`, {
+    fresh: true,
+  });
 }
 
 export async function getAccountingPeriodConfig(
@@ -1892,7 +1916,8 @@ export type WalletFiscalCategory =
   | "BUSINESS_EXPENSE"
   | "THIRD_PARTY_PAYMENT"
   | "OWNER_DRAW"
-  | "LOAN_REPAYMENT";
+  | "LOAN_REPAYMENT"
+  | "NON_DEDUCTIBLE_PENALTY";
 
 export interface WalletMovementItem {
   id: number;
@@ -1948,6 +1973,9 @@ export interface SyncBinancePayResponse {
   withdrawals_count?: number;
   pending_classification_count?: number;
   warnings?: string[];
+  convert_oldest_at?: string | null;
+  convert_newest_at?: string | null;
+  convert_total_pairs?: number;
 }
 
 export async function classifyWalletMovement(
@@ -2008,14 +2036,22 @@ export async function adjustRetroactiveSellCosts(
   );
 }
 
+export type BinanceSyncScope = "month" | "convert_180d" | "convert_prev_180d";
+
 export async function syncBinancePayMovements(
   year: number,
   month: number,
-  includeSpotTransfers = true
+  includeSpotTransfers = true,
+  syncScope: BinanceSyncScope = "month"
 ): Promise<SyncBinancePayResponse> {
   return apiRequest<SyncBinancePayResponse>("/api/accounting/wallet-movements/sync-binance-pay", {
     method: "POST",
-    body: JSON.stringify({ year, month, include_spot_transfers: includeSpotTransfers }),
+    body: JSON.stringify({
+      year,
+      month,
+      include_spot_transfers: includeSpotTransfers,
+      sync_scope: syncScope,
+    }),
   });
 }
 
@@ -2054,7 +2090,7 @@ export interface ManualVoucherPayload {
   bank_fee_ves?: number;
   order_number?: string;
   date_vet?: string;
-  action?: "P2P" | "BANK_FEE" | "INTERNAL_TRANSFER";
+  action?: "P2P" | "BANK_FEE" | "INTERNAL_TRANSFER" | "TAX_PENALTY";
 }
 
 export async function createManualVoucher(
@@ -2550,6 +2586,8 @@ export interface WalletHistoryImportResult {
   imported_movements: number;
   skipped_duplicates: number;
   skipped_invalid: number;
+  skipped_convert?: number;
+  warnings?: string[];
   preview_rows?: WalletHistoryPreviewRow[];
 }
 

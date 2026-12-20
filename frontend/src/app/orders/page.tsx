@@ -187,6 +187,7 @@ export default function OrdersPage() {
   ]);
 
   const [loading, setLoading] = useState<boolean>(!initialOrdersRes);
+  const [summaryLoading, setSummaryLoading] = useState<boolean>(false);
   const [isSyncing, setIsSyncing] = useState<boolean>(false);
   const [liveMode, setLiveMode] = useState<boolean>(false);
   const [liveSyncing, setLiveSyncing] = useState<boolean>(false);
@@ -263,7 +264,10 @@ export default function OrdersPage() {
       }
 
       const requestId = ++latestLoadRef.current;
-      if (!opts?.silent) setLoading(true);
+      if (!opts?.silent) {
+        setLoading(true);
+        setSummaryLoading(true);
+      }
       try {
         const apiMethod = costMethod === "AVERAGE" ? "AVG" : "FIFO";
         const parsedMin = minAmount.trim() !== "" ? Number(minAmount) : undefined;
@@ -291,42 +295,46 @@ export default function OrdersPage() {
           search: cleanSearch,
           asset: assetFilter,
         };
-        let summaryFailed = false;
-        const [ordersRes, summaryRes] = await Promise.all([
-          getOrders({
-            page,
-            page_size: pageSize,
-            ...sharedFilters,
-            sort_by: sortBy,
-            bank_reconciliation: bankReconFilter,
-            fresh: opts?.fresh,
-          }),
-          getFiscalSummary(undefined, undefined, undefined, apiMethod, {
-            ...sharedFilters,
-            all_time: isAllTime,
-          }).catch(() => {
-            summaryFailed = true;
-            return null;
-          }),
-        ]);
-        if (requestId !== latestLoadRef.current) return;
+        const ordersPromise = getOrders({
+          page,
+          page_size: pageSize,
+          ...sharedFilters,
+          sort_by: sortBy,
+          bank_reconciliation: bankReconFilter,
+          fresh: opts?.fresh,
+        }).then((ordersRes) => {
+          if (requestId !== latestLoadRef.current) return;
+          setOrders(ordersRes.items || []);
+          setTotalOrders(ordersRes.total || 0);
+          setFilteredAvgUnitPrice(
+            ordersRes.filtered_avg_unit_price !== undefined
+              ? ordersRes.filtered_avg_unit_price
+              : null
+          );
+          setLoading(false);
+        });
 
-        setOrders(ordersRes.items || []);
-        setTotalOrders(ordersRes.total || 0);
-        setFilteredAvgUnitPrice(
-          ordersRes.filtered_avg_unit_price !== undefined
-            ? ordersRes.filtered_avg_unit_price
-            : null
-        );
-        if (summaryFailed) {
-          setFiscalSummary(null);
-          setFeedback({
-            type: "error",
-            text: "No se pudo actualizar el resumen fiscal para el filtro seleccionado.",
+        const summaryPromise = getFiscalSummary(undefined, undefined, undefined, apiMethod, {
+          ...sharedFilters,
+          all_time: isAllTime,
+        })
+          .then((summaryRes) => {
+            if (requestId !== latestLoadRef.current) return;
+            setFiscalSummary(summaryRes);
+          })
+          .catch(() => {
+            if (requestId !== latestLoadRef.current) return;
+            setFiscalSummary(null);
+            setFeedback({
+              type: "error",
+              text: "No se pudo actualizar el resumen fiscal para el filtro seleccionado.",
+            });
+          })
+          .finally(() => {
+            if (requestId === latestLoadRef.current) setSummaryLoading(false);
           });
-        } else {
-          setFiscalSummary(summaryRes);
-        }
+
+        await Promise.all([ordersPromise, summaryPromise]);
       } catch (err: any) {
         if (requestId !== latestLoadRef.current) return;
         setFeedback({
@@ -334,7 +342,10 @@ export default function OrdersPage() {
           text: err.message || "Error consultando historial de órdenes P2P.",
         });
       } finally {
-        if (requestId === latestLoadRef.current) setLoading(false);
+        if (requestId === latestLoadRef.current) {
+          setLoading(false);
+          setSummaryLoading(false);
+        }
       }
     },
     [
@@ -738,7 +749,9 @@ export default function OrdersPage() {
                   : "text-error"
               }`}
             >
-              {fiscalSummary
+              {summaryLoading && !fiscalSummary
+                ? "Calculando…"
+                : fiscalSummary
                 ? `Bs. ${(fiscalSummary.gross_peps_profit_ves ?? 0).toLocaleString("es-VE", {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,

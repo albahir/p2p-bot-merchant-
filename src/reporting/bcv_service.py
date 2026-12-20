@@ -2,6 +2,7 @@
 
 import logging
 import re
+import time
 from typing import Any
 
 import httpx
@@ -10,6 +11,12 @@ logger = logging.getLogger("bcv_service")
 
 BCV_OFFICIAL_URL = "https://www.bcv.org.ve"
 BCV_FALLBACK_API = "https://pydolarvenezuela-api.vercel.app/api/v1/dollar?page=bcv"
+
+_MODULE_BCV_RATE: tuple[float, float] | None = None
+_MODULE_BCV_DICT: tuple[float, dict[str, Any]] | None = None
+_MODULE_BCV_FAIL_TS: float = 0.0
+_MODULE_BCV_CACHE_TTL_SEC: float = 900.0
+_MODULE_BCV_FAIL_COOLDOWN_SEC: float = 120.0
 
 
 class BCVService:
@@ -44,9 +51,57 @@ class BCVService:
         logger.error("FAIL-CLOSED: No se pudo obtener la tasa oficial del BCV de ninguna fuente ni de caché.")
         return 0.0
 
+    def fetch_cached_current_rate(self) -> float:
+        """Versión con caché de proceso (TTL 15m + cooldown de fallo) para rutas web de baja latencia."""
+        global _MODULE_BCV_RATE, _MODULE_BCV_FAIL_TS
+
+        now_ts = time.monotonic()
+        is_default_urls = self.bcv_url == BCV_OFFICIAL_URL and self.fallback_api_url == BCV_FALLBACK_API
+        if is_default_urls and _MODULE_BCV_RATE is not None and (now_ts - _MODULE_BCV_RATE[0]) < _MODULE_BCV_CACHE_TTL_SEC:
+            self._cached_rate = _MODULE_BCV_RATE[1]
+            return _MODULE_BCV_RATE[1]
+        if is_default_urls and _MODULE_BCV_FAIL_TS > 0.0 and (now_ts - _MODULE_BCV_FAIL_TS) < _MODULE_BCV_FAIL_COOLDOWN_SEC:
+            return float(self._cached_rate or 0.0)
+
+        rate = self.fetch_current_rate()
+        if is_default_urls:
+            if rate > 0:
+                _MODULE_BCV_RATE = (now_ts, rate)
+                _MODULE_BCV_FAIL_TS = 0.0
+            else:
+                _MODULE_BCV_FAIL_TS = now_ts
+        return rate
+
     def get_official_rate(self) -> float:
         """Alias para fetch_current_rate que retorna la tasa oficial vigente."""
         return self.fetch_current_rate()
+
+    def fetch_cached_full_rates(self) -> dict[str, Any]:
+        """Versión con caché de proceso (TTL 15m + cooldown de fallo) para evitar bloqueo HTTP repetitivo."""
+        global _MODULE_BCV_RATE, _MODULE_BCV_DICT, _MODULE_BCV_FAIL_TS
+
+        now_ts = time.monotonic()
+        is_default_urls = self.bcv_url == BCV_OFFICIAL_URL and self.fallback_api_url == BCV_FALLBACK_API
+        if is_default_urls and _MODULE_BCV_DICT is not None and (now_ts - _MODULE_BCV_DICT[0]) < _MODULE_BCV_CACHE_TTL_SEC:
+            self._cached_rates_dict = dict(_MODULE_BCV_DICT[1])
+            if _MODULE_BCV_DICT[1].get("usd"):
+                self._cached_rate = float(_MODULE_BCV_DICT[1]["usd"])
+            return dict(_MODULE_BCV_DICT[1])
+        if is_default_urls and _MODULE_BCV_FAIL_TS > 0.0 and (now_ts - _MODULE_BCV_FAIL_TS) < _MODULE_BCV_FAIL_COOLDOWN_SEC:
+            if self._cached_rates_dict:
+                return self._cached_rates_dict
+            return {"usd": float(self._cached_rate or 0.0)}
+
+        parsed = self.fetch_full_rates()
+        usd_v = float(parsed.get("usd") or 0.0)
+        if is_default_urls:
+            if usd_v > 0:
+                _MODULE_BCV_DICT = (now_ts, dict(parsed))
+                _MODULE_BCV_RATE = (now_ts, usd_v)
+                _MODULE_BCV_FAIL_TS = 0.0
+            else:
+                _MODULE_BCV_FAIL_TS = now_ts
+        return parsed
 
     def fetch_full_rates(self) -> dict[str, Any]:
         """Extrae todas las tasas publicadas por el BCV (USD, EUR, CNY, TRY, RUB y Fecha Valor)."""
@@ -54,7 +109,7 @@ class BCVService:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
         try:
-            with httpx.Client(verify=False, timeout=12.0) as client:
+            with httpx.Client(verify=False, timeout=4.0) as client:
                 res = client.get(self.bcv_url, headers=headers)
                 if res.status_code == 200:
                     html = res.text
@@ -75,7 +130,7 @@ class BCVService:
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         }
         try:
-            with httpx.Client(verify=False, timeout=12.0) as client:
+            with httpx.Client(verify=False, timeout=4.0) as client:
                 res = client.get(self.bcv_url, headers=headers)
                 if res.status_code == 200:
                     parsed = self._parse_bcv_html(res.text)
@@ -112,7 +167,7 @@ class BCVService:
     def _fetch_from_fallback_api(self) -> float | None:
         """Consulta el API secundario de respaldo."""
         try:
-            with httpx.Client(timeout=8.0) as client:
+            with httpx.Client(timeout=3.5) as client:
                 res = client.get(self.fallback_api_url)
                 if res.status_code == 200:
                     data = res.json()

@@ -32,8 +32,19 @@ def setup_test_master_key(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def clear_ledger_cache_between_tests():
-    """Limpia la caché en memoria de /api/accounting/ledger entre pruebas con SQLite aislado."""
-    yield
+    """Limpia cachés en memoria de módulo entre pruebas con SQLite aislado."""
     from src.api.routes import accounting as acc_routes
+    from src.reporting import bcv_service as bcv_mod
+    from src.reporting.period_continuity import invalidate_opening_cache
 
     acc_routes._LEDGER_CACHE.clear()
+    invalidate_opening_cache()
+    bcv_mod._MODULE_BCV_RATE = None
+    bcv_mod._MODULE_BCV_DICT = None
+    bcv_mod._MODULE_BCV_FAIL_TS = 0.0
+    yield
+    acc_routes._LEDGER_CACHE.clear()
+    invalidate_opening_cache()
+    bcv_mod._MODULE_BCV_RATE = None
+    bcv_mod._MODULE_BCV_DICT = None
+    bcv_mod._MODULE_BCV_FAIL_TS = 0.0

@@ -8,9 +8,11 @@ import { BankLogo } from "@/components/bank-logo";
 import { StatementImportModal } from "@/components/statement-import-modal";
 import {
   AccountingPeriodConfig,
+  BinanceSyncScope,
   FiscalSummary,
   JournalEntryItem,
   LedgerSummaryItem,
+  OpeningDiagnosticResponse,
   StatementCommitResponse,
   StatementPreviewResponse,
   UploadVoucherResponse,
@@ -41,6 +43,7 @@ import {
   getLedgerSummaries,
   getLiveBalance,
   getMyProfile,
+  getOpeningDiagnostic,
   getUserBanksSettings,
   listWalletMovements,
   matchVoucherWithOrder,
@@ -192,6 +195,13 @@ const WALLET_WITHDRAWAL_OPTIONS: Array<{
     desc: "Uso personal del socio; separado de gastos y margen P2P.",
     accountHint: "3.1.02 · Patrimonio · 0% IGTF",
   },
+  {
+    value: "NON_DEDUCTIBLE_PENALTY",
+    label: "Multa / Sanción fiscal (No deducible)",
+    desc: "Multas SENIAT o reparos legales; cuadra salida sin deducir ISLR.",
+    accountHint: "5.2.05 · No deducible ISLR (Art. 27)",
+    allowsIgtf: true,
+  },
 ];
 
 const WALLET_CATEGORY_BADGE: Record<WalletFiscalCategory, { label: string; cls: string }> = {
@@ -227,6 +237,10 @@ const WALLET_CATEGORY_BADGE: Record<WalletFiscalCategory, { label: string; cls: 
     label: "Retiro socio 3.1.02",
     cls: "bg-purple-500/10 border-purple-500/35 text-purple-300",
   },
+  NON_DEDUCTIBLE_PENALTY: {
+    label: "Multa 5.2.05 (No ded.)",
+    cls: "bg-rose-500/10 border-rose-500/35 text-rose-300",
+  },
 };
 
 function renderAssetBadge(assetRaw: string) {
@@ -253,30 +267,20 @@ function renderAssetBadge(assetRaw: string) {
 export default function AccountingPage() {
   const voucherInputRef = useRef<HTMLInputElement>(null);
   const statementInputRef = useRef<HTMLInputElement>(null);
-  const now = new Date();
-  const initY = now.getFullYear();
-  const initM = now.getMonth() + 1;
-
-  const initialUser = typeof window !== "undefined" ? getCurrentUser() : null;
-  const cachedUserBanks = typeof window !== "undefined" ? getCachedUserBanks() : null;
-  const defaultBanksList =
-    cachedUserBanks && cachedUserBanks.preferred_banks.length > 0
-      ? cachedUserBanks.preferred_banks
-      : ["Banco de Venezuela", "Mercantil"];
-  const defaultBankBalances: Record<string, number> = (() => {
-    const map: Record<string, number> = {};
-    for (const b of defaultBanksList) {
-      map[b] = Number(cachedUserBanks?.bank_initial_balances?.[b] ?? 0);
-    }
-    return map;
-  })();
+  const defaultBanksList = ["Banco de Venezuela", "Mercantil"];
+  const defaultBankBalances: Record<string, number> = {
+    "Banco de Venezuela": 0,
+    Mercantil: 0,
+  };
 
   const initialBalance: LiveBalanceState | null = null;
   const initialJournal: JournalEntryItem[] | null = null;
 
+  const [clientReady, setClientReady] = useState<boolean>(false);
+  const [hydratedPeriodKey, setHydratedPeriodKey] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
-  const [year, setYear] = useState<number>(initY);
-  const [month, setMonth] = useState<number>(initM);
+  const [year, setYear] = useState<number>(2026);
+  const [month, setMonth] = useState<number>(12);
   const [userBanks, setUserBanks] = useState<string[]>(defaultBanksList);
   const [bankInitialMap, setBankInitialMap] = useState<Record<string, number>>(defaultBankBalances);
   const [committedBankMap, setCommittedBankMap] = useState<Record<string, number>>(defaultBankBalances);
@@ -285,6 +289,8 @@ export default function AccountingPage() {
   const [committedUsdt, setCommittedUsdt] = useState<number>(0);
   const [initialUsdtCostVes, setInitialUsdtCostVes] = useState<number>(0);
   const [periodConfig, setPeriodConfig] = useState<AccountingPeriodConfig | null>(null);
+  const [openingDiagnostic, setOpeningDiagnostic] = useState<OpeningDiagnosticResponse | null>(null);
+  const [binanceSyncScope, setBinanceSyncScope] = useState<BinanceSyncScope>("month");
   const [cutoffStartDate, setCutoffStartDate] = useState<string>("");
   const [syncingPeriodOrders, setSyncingPeriodOrders] = useState<boolean>(false);
   const [syncingBinancePay, setSyncingBinancePay] = useState<boolean>(false);
@@ -325,12 +331,7 @@ export default function AccountingPage() {
   const [classifyNote, setClassifyNote] = useState<string>("");
   const [savingClassify, setSavingClassify] = useState<boolean>(false);
   const [adjustingCosts, setAdjustingCosts] = useState<boolean>(false);
-  const [wmDateVet, setWmDateVet] = useState<string>(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-      d.getDate()
-    ).padStart(2, "0")}`;
-  });
+  const [wmDateVet, setWmDateVet] = useState<string>("");
   const [closeActualUsdt, setCloseActualUsdt] = useState<number>(0);
   const [closeActualBanks, setCloseActualBanks] = useState<Record<string, number>>({});
   const reqSeqRef = useRef<number>(0);
@@ -431,13 +432,8 @@ export default function AccountingPage() {
     "PAGO_MOVIL" | "TRANSFER" | "INTERBANK"
   >("PAGO_MOVIL");
   const [manualOrderLink, setManualOrderLink] = useState<string>("");
-  const [manualDateVet, setManualDateVet] = useState<string>(() => {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
-      d.getDate()
-    ).padStart(2, "0")}`;
-  });
-  const [manualAction, setManualAction] = useState<"P2P" | "BANK_FEE" | "INTERNAL_TRANSFER">("P2P");
+  const [manualDateVet, setManualDateVet] = useState<string>("");
+  const [manualAction, setManualAction] = useState<"P2P" | "BANK_FEE" | "INTERNAL_TRANSFER" | "TAX_PENALTY">("P2P");
   const [manualFeeVes, setManualFeeVes] = useState<string>("");
 
   const [feedback, setFeedback] = useState<{
@@ -445,16 +441,38 @@ export default function AccountingPage() {
     text: string;
   } | null>(null);
 
-  // Hidratación instantánea (0 ms) desde caché SWR al volver de otras pestañas (evita spinner y React #418)
+  // Hidratación post-mount (evita React #418 SSR vs cliente y restaura fechas/bancos reales del navegador)
   useEffect(() => {
+    const now = new Date();
+    const vetStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(
+      now.getDate()
+    ).padStart(2, "0")}`;
+    setYear(now.getFullYear());
+    setMonth(now.getMonth() + 1);
+    setWmDateVet((prev) => prev || vetStr);
+    setManualDateVet((prev) => prev || vetStr);
+
+    const cachedBanks = getCachedUserBanks();
+    if (cachedBanks && cachedBanks.preferred_banks.length > 0) {
+      const nextMap: Record<string, number> = {};
+      for (const b of cachedBanks.preferred_banks) {
+        nextMap[b] = Number(cachedBanks.bank_initial_balances?.[b] ?? 0);
+      }
+      setUserBanks(cachedBanks.preferred_banks);
+      setBankInitialMap(nextMap);
+      setCommittedBankMap(nextMap);
+      setManualBank(cachedBanks.preferred_banks[0]);
+    }
     const cachedBal = getCachedApiResponseByPrefix<LiveBalanceState>("/api/accounting/balances/live?");
     if (cachedBal) setLiveBalance(cachedBal);
     const cachedJ = getCachedApiResponseByPrefix<JournalEntryItem[]>("/api/accounting/journal?");
     if (cachedJ && cachedJ.length > 0) setRawJournalEntries(cachedJ);
+    setClientReady(true);
   }, []);
 
   // Sincronizar bancos y perfil fiscal (SPE vs Ordinario) del usuario al montar
   useEffect(() => {
+    if (!clientReady) return;
     const cached = getCurrentUser();
     setUser(cached);
     if (cached && cached.role !== "INVITADO") {
@@ -474,18 +492,28 @@ export default function AccountingPage() {
         }
       })
       .catch(() => null);
-  }, []);
+  }, [clientReady]);
 
-  // Cargar apertura y arqueo aislados por período (YYYY-MM) con arrastre automático Mes N-1 -> Mes N
+  // Cargar apertura, arqueo y diagnóstico mínimo en una única pasada por período (elimina doble ola)
   useEffect(() => {
+    if (!clientReady) return;
     const current = getCurrentUser();
-    if (!current || current.role === "INVITADO") return;
+    if (!current || current.role === "INVITADO") {
+      setLoading(false);
+      return;
+    }
     let cancelled = false;
+    const targetPeriodKey = `${year}-${month}`;
     periodHydratingRef.current = true;
-    getAccountingPeriodConfig(year, month)
-      .then((cfg) => {
+    setHydratedPeriodKey(null);
+    Promise.all([
+      getAccountingPeriodConfig(year, month),
+      getOpeningDiagnostic(year, month).catch(() => null),
+    ])
+      .then(([cfg, diag]) => {
         if (cancelled) return;
         setPeriodConfig(cfg);
+        setOpeningDiagnostic(diag);
         setCutoffStartDate(cfg.cutoff_start_date || "");
         setBankInitialMap(cfg.initial_banks || {});
         setCommittedBankMap(cfg.initial_banks || {});
@@ -493,8 +521,11 @@ export default function AccountingPage() {
         setCommittedUsdt(cfg.initial_usdt || 0);
         setInitialUsdtCostVes(cfg.initial_usdt_cost_ves || 0);
         setPeriodClosed(Boolean(cfg.is_closed));
+        setHydratedPeriodKey(targetPeriodKey);
       })
-      .catch(() => null)
+      .catch(() => {
+        if (!cancelled) setHydratedPeriodKey(targetPeriodKey);
+      })
       .finally(() => {
         if (!cancelled) {
           setTimeout(() => {
@@ -505,7 +536,7 @@ export default function AccountingPage() {
     return () => {
       cancelled = true;
     };
-  }, [year, month]);
+  }, [clientReady, year, month]);
 
   const persistCurrentPeriodOpening = useCallback(
     (
@@ -649,11 +680,24 @@ export default function AccountingPage() {
     }
   }
 
-  async function handleSyncBinancePay() {
+  async function handleSyncBinancePay(scopeOverride?: BinanceSyncScope) {
+    const scope = scopeOverride ?? binanceSyncScope;
     setFeedback(null);
     setSyncingBinancePay(true);
     try {
-      const res = await syncBinancePayMovements(year, month);
+      const res = await syncBinancePayMovements(year, month, true, scope);
+      if (res.convert_oldest_at !== undefined) {
+        setPeriodConfig((prev) =>
+          prev
+            ? {
+                ...prev,
+                convert_oldest_at: res.convert_oldest_at,
+                convert_newest_at: res.convert_newest_at,
+                convert_total_pairs: res.convert_total_pairs ?? prev.convert_total_pairs,
+              }
+            : prev
+        );
+      }
       setFeedback({
         type: res.warnings && res.warnings.length > 0 ? "warning" : "success",
         text: res.message,
@@ -662,7 +706,7 @@ export default function AccountingPage() {
     } catch (err: any) {
       setFeedback({
         type: "error",
-        text: err.message || "No se pudo sincronizar Binance Pay.",
+        text: err.message || "No se pudo sincronizar Binance.",
       });
     } finally {
       setSyncingBinancePay(false);
@@ -697,7 +741,8 @@ export default function AccountingPage() {
         igtf_applicable:
           isUserSpe &&
           (wmFiscalCategory === "THIRD_PARTY_PAYMENT" ||
-            wmFiscalCategory === "BUSINESS_EXPENSE")
+            wmFiscalCategory === "BUSINESS_EXPENSE" ||
+            wmFiscalCategory === "NON_DEDUCTIBLE_PENALTY")
             ? wmIgtfApplicable
             : false,
       });
@@ -795,7 +840,8 @@ export default function AccountingPage() {
       const allowIgtf =
         isUserSpe &&
         (classifyCategory === "THIRD_PARTY_PAYMENT" ||
-          classifyCategory === "BUSINESS_EXPENSE");
+          classifyCategory === "BUSINESS_EXPENSE" ||
+          classifyCategory === "NON_DEDUCTIBLE_PENALTY");
       await classifyWalletMovement(classifyTarget.id, {
         fiscal_category: classifyCategory,
         igtf_applicable: allowIgtf ? classifyIgtf : false,
@@ -854,18 +900,24 @@ export default function AccountingPage() {
   const handleImportWalletHistory = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setFeedback(null);
     setImportingWalletHistory(true);
     try {
       const res = await importWalletHistoryFile(file);
       const label = res.detected_type ? ` [${res.detected_type}]` : "";
+      const warnSuffix =
+        res.warnings && res.warnings.length > 0 ? ` · ${res.warnings.join(" ")}` : "";
+      setFeedback({
+        type: res.warnings && res.warnings.length > 0 ? "warning" : "success",
+        text: `Historial importado${label}: ${res.imported_movements} nuevos (${res.skipped_duplicates} duplicados, ${res.skipped_invalid} omitidos)${warnSuffix}.`,
+      });
       window.dispatchEvent(new Event("focus"));
-      console.info(
-        `Historial importado${label}: ${res.imported_movements} nuevos | ` +
-          `${res.skipped_duplicates} duplicados | ${res.skipped_invalid} omitidos.`
-      );
       await loadAccountingDataRef.current();
     } catch (err: any) {
-      console.error(err?.message || "Error importando historial de Binance.");
+      setFeedback({
+        type: "error",
+        text: err?.message || "Error importando historial de Binance.",
+      });
     } finally {
       setImportingWalletHistory(false);
       e.target.value = "";
@@ -968,8 +1020,9 @@ export default function AccountingPage() {
 
   useEffect(() => {
     loadAccountingDataRef.current = loadAccountingData;
+    if (!clientReady || hydratedPeriodKey !== `${year}-${month}`) return;
     loadAccountingData();
-  }, [loadAccountingData]);
+  }, [clientReady, hydratedPeriodKey, year, month, loadAccountingData]);
 
   // Atajo de teclado global Alt+N para abrir el Asiento Manual Ultrarrápido en <5s
   useEffect(() => {
@@ -1022,7 +1075,10 @@ export default function AccountingPage() {
         bank_name: manualBank,
         reference_number: manualRef.trim(),
         amount_ves: amountNum,
-        movement_type: manualAction === "BANK_FEE" ? "DEBIT" : manualMovementType,
+        movement_type:
+          manualAction === "BANK_FEE" || manualAction === "TAX_PENALTY"
+            ? "DEBIT"
+            : manualMovementType,
         payment_method: manualPaymentMethod,
         order_number: manualAction === "P2P" && manualOrderLink.trim() ? manualOrderLink.trim() : undefined,
         date_vet: manualDateVet || undefined,
@@ -1323,7 +1379,7 @@ export default function AccountingPage() {
               className="bg-transparent text-primary font-bold focus:outline-hidden"
             >
               {Array.from(
-                { length: Math.min(2100, Math.max(2028, now.getFullYear() + 2, year)) - 2020 + 1 },
+                { length: Math.min(2100, Math.max(2028, year + 2)) - 2020 + 1 },
                 (_, idx) => 2020 + idx
               ).map((y) => (
                 <option key={y} value={y} className="bg-[#141920]">
@@ -1870,50 +1926,80 @@ export default function AccountingPage() {
                 </div>
               )}
 
-              <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
-                <button
-                  type="button"
-                  disabled={periodClosed}
-                  onClick={() => {
-                    setWmType("WITHDRAWAL");
-                    setShowWalletModal(true);
-                  }}
-                  className="px-2 py-1.5 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-200 font-medium flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
-                  title="Registro manual excepcional si una entrada/salida Binance Pay o retiro no aparece tras sincronizar"
-                >
-                  <span className="material-symbols-outlined text-[13px] text-slate-400">
-                    add_circle
-                  </span>
-                  <span>+ Manual Pay</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={syncingBinancePay || periodClosed}
-                  onClick={handleSyncBinancePay}
-                  className="px-2 py-1.5 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-200 font-medium flex items-center justify-center gap-1 cursor-pointer disabled:opacity-50 transition-colors"
-                  title="Sincronizar automáticamente entradas y salidas de Binance Pay, depósitos y retiros cripto USDT (solo lectura)"
-                >
-                  <span
-                    className={`material-symbols-outlined text-[13px] text-slate-400 ${
-                      syncingBinancePay ? "animate-spin" : ""
-                    }`}
-                  >
-                    sync
-                  </span>
+              {(periodConfig?.convert_total_pairs ?? 0) > 0 && (
+                <div className="px-2 py-1 rounded-md bg-sky-500/10 border border-sky-500/25 flex items-center justify-between gap-2 text-[10px] font-mono text-sky-300 tabular-nums">
                   <span className="truncate">
-                    {syncingBinancePay ? "Sincronizando..." : "Sync Pay / Retiros"}
+                    Convert cubierto: {periodConfig?.convert_oldest_at || "-"} → {periodConfig?.convert_newest_at || "-"}
                   </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowConvertModal(true)}
-                  disabled={periodClosed}
-                  title="Registrar permuta / conversión interna (ej. USDC o BTC a USDT) heredando costo histórico PEPS sin generar ganancia ficticia"
-                  className="px-2.5 py-1.5 rounded-lg bg-secondary/15 border border-secondary/35 hover:bg-secondary/25 disabled:opacity-50 text-[11px] font-mono font-semibold text-secondary flex items-center gap-1 whitespace-nowrap cursor-pointer"
-                >
-                  <span className="material-symbols-outlined text-[13px]">swap_horiz</span>
-                  <span>Convertir Cripto</span>
-                </button>
+                  <span className="shrink-0 font-semibold">{periodConfig?.convert_total_pairs} op.</span>
+                </div>
+              )}
+
+              {!periodClosed &&
+                openingDiagnostic?.has_deficit &&
+                displayedTheoreticalUsdt < 0 && (
+                  <div className="p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-200 space-y-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold truncate">
+                        Déficit mínimo previo: {openingDiagnostic.suggested_min_initial_usdt.toFixed(2)} USDT
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInitialUsdt(openingDiagnostic.suggested_min_initial_usdt);
+                          setCommittedUsdt(openingDiagnostic.suggested_min_initial_usdt);
+                        }}
+                        className="px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/30 cursor-pointer shrink-0"
+                      >
+                        Aplicar sugerencia
+                      </button>
+                    </div>
+                    <p className="text-amber-200/80 leading-snug">
+                      Si ya operabas o declaraste antes del corte, confirma aquí tu saldo real de arranque.
+                    </p>
+                  </div>
+                )}
+
+              <div className="space-y-1.5 text-[10px] font-mono">
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
+                  <select
+                    aria-label="Alcance de sincronización Binance"
+                    value={binanceSyncScope}
+                    onChange={(e) => setBinanceSyncScope(e.target.value as BinanceSyncScope)}
+                    disabled={syncingBinancePay || periodClosed}
+                    className="h-8 flex-1 min-w-[140px] px-2 rounded-lg bg-surface-container-lowest border border-[#283140] text-[10px] text-slate-200"
+                  >
+                    <option value="month">Mes actual (Pay · Spot · Convert)</option>
+                    <option value="convert_180d">Convert API: últimos 180 días</option>
+                    <option value="convert_prev_180d">
+                      Convert API: +180d previos{periodConfig?.convert_oldest_at ? ` (antes de ${periodConfig.convert_oldest_at})` : ""}
+                    </option>
+                  </select>
+                  <button
+                    type="button"
+                    disabled={syncingBinancePay || periodClosed}
+                    onClick={() => handleSyncBinancePay()}
+                    className="h-8 px-2.5 shrink-0 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-100 font-semibold flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
+                    title="Ejecutar sincronización seleccionada desde API oficial Binance"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`material-symbols-outlined text-[13px] text-sky-400 ${
+                        syncingBinancePay ? "animate-spin" : ""
+                      }`}
+                    >
+                      sync
+                    </span>
+                    <span>
+                      {syncingBinancePay
+                        ? "Sincr…"
+                        : binanceSyncScope === "month"
+                        ? "Sync Pay / Retiros"
+                        : "Sincr. Convert"}
+                    </span>
+                  </button>
+                </div>
+
                 <input
                   ref={convertFileInputRef}
                   type="file"
@@ -1921,14 +2007,59 @@ export default function AccountingPage() {
                   onChange={handleImportConvertFile}
                   className="hidden"
                 />
-                <button
-                  type="button"
-                  disabled={importingConvert}
-                  onClick={() => convertFileInputRef.current?.click()}
-                  className="w-full py-2 px-3 rounded-lg bg-sky-500/15 border border-sky-500/40 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 disabled:opacity-50 transition-colors flex items-center justify-center gap-1.5"
-                >
-                  <span>{importingConvert ? "Importando Convert..." : "Importar Convert (.csv/.xlsx)"}</span>
-                </button>
+                <input
+                  ref={walletHistoryInputRef}
+                  type="file"
+                  accept=".csv,.xlsx,.xls"
+                  onChange={handleImportWalletHistory}
+                  className="hidden"
+                />
+
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    disabled={importingConvert}
+                    onClick={() => convertFileInputRef.current?.click()}
+                    className="h-8 px-2 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-300 font-medium hover:bg-sky-500/25 disabled:opacity-50 flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
+                    title="Importar historial Binance Convert (.csv / .xlsx)"
+                  >
+                    <span>{importingConvert ? "Importando…" : "Convert (.csv)"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={importingWalletHistory}
+                    onClick={() => walletHistoryInputRef.current?.click()}
+                    className="h-8 px-2 rounded-lg bg-cyan-500/10 border border-cyan-500/35 text-cyan-300 font-medium hover:bg-cyan-500/20 disabled:opacity-50 flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
+                    title="Importar Depósitos, Retiros o Transacciones de Binance (.csv / .xlsx)"
+                  >
+                    <span>{importingWalletHistory ? "Importando…" : "Depósitos/Ret. (.csv)"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={periodClosed}
+                    onClick={() => {
+                      setWmType("WITHDRAWAL");
+                      setShowWalletModal(true);
+                    }}
+                    className="h-8 px-2 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-200 font-medium flex items-center justify-center gap-1 truncate cursor-pointer disabled:opacity-50 transition-colors"
+                    title="Registro manual excepcional de Pay, depósito o salida cripto"
+                  >
+                    <span aria-hidden="true" className="material-symbols-outlined text-[13px] text-slate-400">
+                      add_circle
+                    </span>
+                    <span>+ Manual Pay</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowConvertModal(true)}
+                    disabled={periodClosed}
+                    title="Registrar permuta interna manual (ej. USDC a USDT) preservando costo PEPS"
+                    className="h-8 px-2 rounded-lg bg-secondary/15 border border-secondary/35 hover:bg-secondary/25 disabled:opacity-50 font-medium text-secondary flex items-center justify-center gap-1 truncate cursor-pointer transition-colors"
+                  >
+                    <span aria-hidden="true" className="material-symbols-outlined text-[13px]">swap_horiz</span>
+                    <span>Permuta Manual</span>
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -2133,38 +2264,8 @@ export default function AccountingPage() {
             </div>
 
             {activeTab === "WALLET" && (
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={syncingBinancePay || periodClosed}
-                  onClick={handleSyncBinancePay}
-                  className="px-2.5 py-1 rounded-lg bg-surface-container border border-[#283140] hover:border-slate-500 text-xs font-mono text-slate-200 cursor-pointer disabled:opacity-50"
-                >
-                  {syncingBinancePay ? "Sincronizando..." : "Sincronizar Pay / Retiros"}
-                </button>
-                <input
-                  ref={walletHistoryInputRef}
-                  type="file"
-                  accept=".csv,.xlsx,.xls"
-                  className="hidden"
-                  onChange={handleImportWalletHistory}
-                />
-                <button
-                  type="button"
-                  disabled={importingWalletHistory}
-                  onClick={() => walletHistoryInputRef.current?.click()}
-                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 disabled:opacity-50 transition-colors"
-                >
-                  {importingWalletHistory ? "Importando..." : "Importar Historial (.csv/.xlsx)"}
-                </button>
-                <button
-                  type="button"
-                  disabled={periodClosed}
-                  onClick={() => setShowWalletModal(true)}
-                  className="px-2.5 py-1 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 cursor-pointer disabled:opacity-50"
-                >
-                  + Registrar Pay / Salida
-                </button>
+              <div className="flex items-center gap-2 text-[11px] font-mono text-slate-400">
+                <span>Usa los controles en Saldo USDT para sincronizar o importar CSV.</span>
               </div>
             )}
           </div>
@@ -3322,7 +3423,9 @@ export default function AccountingPage() {
                   {(wmType === "DEPOSIT" ? WALLET_DEPOSIT_OPTIONS : WALLET_WITHDRAWAL_OPTIONS).map((opt) => {
                     const selected = wmFiscalCategory === opt.value;
                     const allowsIgtf =
-                      opt.value === "BUSINESS_EXPENSE" || opt.value === "THIRD_PARTY_PAYMENT";
+                      opt.value === "BUSINESS_EXPENSE" ||
+                      opt.value === "THIRD_PARTY_PAYMENT" ||
+                      opt.value === "NON_DEDUCTIBLE_PENALTY";
                     return (
                       <button
                         key={opt.value}
@@ -3357,7 +3460,8 @@ export default function AccountingPage() {
                     Contribuyente Ordinario · IGTF 0% (Decreto 4.972 3% solo aplica a SPE).
                   </div>
                 ) : wmFiscalCategory === "BUSINESS_EXPENSE" ||
-                  wmFiscalCategory === "THIRD_PARTY_PAYMENT" ? (
+                  wmFiscalCategory === "THIRD_PARTY_PAYMENT" ||
+                  wmFiscalCategory === "NON_DEDUCTIBLE_PENALTY" ? (
                   <div role="group" aria-label="Alícuota IGTF SPE" className="grid grid-cols-2 gap-2 pt-1">
                     <button
                       type="button"
@@ -3641,7 +3745,7 @@ export default function AccountingPage() {
                     value={manualAction}
                     onChange={(e) =>
                       setManualAction(
-                        e.target.value as "P2P" | "BANK_FEE" | "INTERNAL_TRANSFER"
+                        e.target.value as "P2P" | "BANK_FEE" | "INTERNAL_TRANSFER" | "TAX_PENALTY"
                       )
                     }
                     className="w-full px-2.5 py-2 rounded-lg bg-surface-container-lowest border border-[#1e2430] text-xs font-mono text-white"
@@ -3649,6 +3753,7 @@ export default function AccountingPage() {
                     <option value="P2P">Pago / Cobro P2P</option>
                     <option value="BANK_FEE">Comisión Bancaria (5.2.01)</option>
                     <option value="INTERNAL_TRANSFER">Traspaso Propio / Capital</option>
+                    <option value="TAX_PENALTY">Multa / Sanción No Deducible (5.2.05)</option>
                   </select>
                 </div>
               </div>
@@ -3916,7 +4021,8 @@ export default function AccountingPage() {
           const options = isDeposit ? WALLET_DEPOSIT_OPTIONS : WALLET_WITHDRAWAL_OPTIONS;
           const allowsIgtf =
             classifyCategory === "BUSINESS_EXPENSE" ||
-            classifyCategory === "THIRD_PARTY_PAYMENT";
+            classifyCategory === "THIRD_PARTY_PAYMENT" ||
+            classifyCategory === "NON_DEDUCTIBLE_PENALTY";
           const parsedUnitCost = Number(classifyUnitCostVes.replace(",", "."));
           const previewVes =
             isDeposit &&
@@ -3991,7 +4097,8 @@ export default function AccountingPage() {
                       const active = classifyCategory === opt.value;
                       const catIgtfAllowed =
                         opt.value === "BUSINESS_EXPENSE" ||
-                        opt.value === "THIRD_PARTY_PAYMENT";
+                        opt.value === "THIRD_PARTY_PAYMENT" ||
+                        opt.value === "NON_DEDUCTIBLE_PENALTY";
                       return (
                         <button
                           key={opt.value}

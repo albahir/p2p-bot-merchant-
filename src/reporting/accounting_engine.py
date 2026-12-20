@@ -91,6 +91,7 @@ class AccountingEngine:
     LEGACY_ACCOUNT_UNMATCHED_DEBIT = "5.2.02"
     ACCOUNT_PENDING_CRYPTO_FEE = "2.1.08"
     ACCOUNT_UNMATCHED_CREDIT = "2.1.09"
+    ACCOUNT_NON_DEDUCTIBLE_PENALTY = "5.2.05"
     ACCOUNT_COGS_P2P = "6.1.01"
 
     def _resolve_capital_account_name(self, eff_uid: int | None) -> str:
@@ -387,6 +388,12 @@ class AccountingEngine:
                 "5.2.03",
                 "Gastos Operativos del Negocio (Cripto)",
                 "Gasto operativo del negocio pagado en USDT",
+            )
+        if cat == "NON_DEDUCTIBLE_PENALTY":
+            return (
+                AccountingEngine.ACCOUNT_NON_DEDUCTIBLE_PENALTY,
+                "Multas y Sanciones Fiscales No Deducibles (Art. 27)",
+                "Multa o sanción no deducible pagada en USDT",
             )
         if cat == "THIRD_PARTY_PAYMENT":
             return (
@@ -1841,6 +1848,93 @@ class AccountingEngine:
 
         return created
 
+    def record_non_deductible_penalty_voucher(
+        self,
+        voucher: BankVoucher,
+        *,
+        auto_commit: bool = True,
+        entry_number_override: int | None = None,
+        prev_hash_override: str | None = None,
+    ) -> list[JournalEntry]:
+        """Asienta una multa o sanción no deducible (Art. 27 LISLR): DEBE 5.2.05 (+ 5.2.01 comisión) / HABER 1.1.01."""
+        penalty_amt = round(float(voucher.amount_ves or 0.0), 2)
+        bank_fee = round(max(0.0, float(voucher.bank_fee_ves or 0.0)), 2)
+        total_out = round(penalty_amt + bank_fee, 2)
+        if penalty_amt <= 0.0:
+            return []
+
+        if voucher.id is not None:
+            existing = (
+                self.db.query(JournalEntry)
+                .filter(
+                    JournalEntry.voucher_id == voucher.id,
+                    JournalEntry.account_code == self.ACCOUNT_NON_DEDUCTIBLE_PENALTY,
+                )
+                .all()
+            )
+            if existing:
+                return existing
+
+        entry_number = (
+            entry_number_override
+            if entry_number_override is not None
+            else self.journal_repo.get_next_entry_number()
+        )
+        if prev_hash_override is not None:
+            current_prev_hash = prev_hash_override
+        else:
+            last_entry = self.journal_repo.get_last_entry()
+            current_prev_hash = str(last_entry.entry_hash) if last_entry else "0" * 64
+        dt = cast(datetime | None, voucher.voucher_date) or datetime.now(UTC)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(UTC).replace(tzinfo=None)
+
+        safe_ref = str(voucher.reference_number or "MULTA")[:50]
+        concept_txt = str(voucher.concept or "Multa o sanción fiscal no deducible (Art. 27 LISLR)")[:180]
+        lines: list[dict[str, Any]] = [
+            {
+                "account_code": self.ACCOUNT_NON_DEDUCTIBLE_PENALTY,
+                "account_name": "Multas y Sanciones Fiscales No Deducibles (Art. 27)",
+                "debit": penalty_amt,
+                "credit": 0.0,
+                "reference": safe_ref,
+                "description": f"Multa/sanción no deducible ({voucher.bank_name}) - {concept_txt}",
+            }
+        ]
+        if bank_fee > 0.0:
+            lines.append(
+                {
+                    "account_code": self.ACCOUNT_BANK_FEE,
+                    "account_name": "Gastos Financieros - Comisiones Bancarias",
+                    "debit": bank_fee,
+                    "credit": 0.0,
+                    "reference": safe_ref,
+                    "description": f"Comisión bancaria por pago de multa ({voucher.bank_name}) - Ref {safe_ref}",
+                }
+            )
+        lines.append(
+            {
+                "account_code": self.ACCOUNT_BANCO_VES,
+                "account_name": f"Banco Nacional VES - {voucher.bank_name or 'Comercial'}"[:100],
+                "debit": 0.0,
+                "credit": total_out,
+                "reference": safe_ref,
+                "description": f"Egreso bancario por multa/sanción ({voucher.bank_name}) - Ref {safe_ref}",
+            }
+        )
+        _v_uid = getattr(voucher, "user_id", None)
+        eff_uid: int | None = self.user_id if self.user_id is not None else (int(_v_uid) if _v_uid is not None else None)
+        return self._append_journal_lines(
+            lines,
+            dt,
+            safe_ref,
+            eff_uid=eff_uid,
+            voucher_id=cast(int | None, voucher.id),
+            entry_number=entry_number,
+            prev_hash=current_prev_hash,
+            auto_commit=auto_commit,
+        )
+
     def record_capital_transfer_voucher(
         self,
         voucher: BankVoucher,
@@ -2022,6 +2116,7 @@ class AccountingEngine:
             "3.1.02": "Cuenta Personal / Retiros del Dueño",
             "5.2.03": "Gastos Operativos del Negocio (Cripto)",
             "5.2.04": "Pagos a Terceros en Divisas / Cripto",
+            "5.2.05": "Multas y Sanciones Fiscales No Deducibles (Art. 27)",
         }
         if account_code == self.ACCOUNT_BANCO_VES:
             account_name = "Bancos Nacionales (VES)"

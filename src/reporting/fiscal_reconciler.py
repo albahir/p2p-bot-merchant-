@@ -109,6 +109,7 @@ class FiscalReconciliationResult:
     pending_classification_count: int = 0
     direct_income_ves: float = 0.0
     operating_expenses_ves: float = 0.0
+    non_deductible_penalties_ves: float = 0.0
 
 
 class FiscalReconciler:
@@ -230,16 +231,20 @@ class FiscalReconciler:
                     initial_balance = 0.0
 
         if initial_bcv_rate is None or initial_bcv_rate <= 0:
-            try:
-                rate_val = self.bcv_service.fetch_current_rate()
-                initial_bcv_rate = float(rate_val) if rate_val and float(rate_val) > 0 else 0.0
-            except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
-                initial_bcv_rate = 0.0
-        if initial_bcv_rate <= 0:
-            hist_svc = BCVHistoryService(self.db, bcv_live_service=self.bcv_service)
+            hist_svc = BCVHistoryService(self.db, bcv_live_service=self.bcv_service, auto_commit=False)
             hist_rate = hist_svc.get_rate_for_date((eff_start_dt or start_dt).date())
             if hist_rate and hist_rate > 0:
                 initial_bcv_rate = float(hist_rate)
+            else:
+                try:
+                    rate_val = (
+                        self.bcv_service.fetch_cached_current_rate()
+                        if type(self.bcv_service) is BCVService
+                        else self.bcv_service.fetch_current_rate()
+                    )
+                    initial_bcv_rate = float(rate_val) if rate_val and float(rate_val) > 0 else 0.0
+                except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
+                    initial_bcv_rate = 0.0
 
         tcmv_rate = 0.0
         try:
@@ -652,6 +657,15 @@ class FiscalReconciler:
         # Riesgo 3: Detectar desacople entre Libro Diario inmutable (asentado en FIFO al momento) vs AVG o compras retroactivas
         ledger_cost_drift_ves = 0.0
         ledger_drift_warning: str | None = None
+        non_deductible_penalties_ves = 0.0
+        pen_q = self.db.query(JournalEntry).filter(JournalEntry.account_code == "5.2.05")
+        if eff_start_dt is not None:
+            pen_q = pen_q.filter(cast(Any, JournalEntry.date_time) >= eff_start_dt)
+        if eff_end_dt is not None:
+            pen_q = pen_q.filter(cast(Any, JournalEntry.date_time) <= eff_end_dt)
+        for p_row in _apply_user_scope(self.db, pen_q, JournalEntry, self.user_id).all():
+            non_deductible_penalties_ves += float(p_row.debit or 0.0) - float(p_row.credit or 0.0)
+        non_deductible_penalties_ves = round(max(0.0, non_deductible_penalties_ves), 2)
         if not has_custom_slice:
             j_q = self.db.query(JournalEntry).filter(JournalEntry.account_code.in_(["6.1.01", "5.1.02"]))
             if eff_start_dt is not None:
@@ -768,6 +782,7 @@ class FiscalReconciler:
             pending_classification_count=pending_classification_count,
             direct_income_ves=direct_income_ves,
             operating_expenses_ves=operating_expenses_ves,
+            non_deductible_penalties_ves=non_deductible_penalties_ves,
         )
 
     def save_snapshot(self, result: FiscalReconciliationResult) -> FiscalPeriodSnapshot:

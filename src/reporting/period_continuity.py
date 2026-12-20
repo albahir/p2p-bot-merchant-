@@ -8,6 +8,7 @@ para evitar cualquier doble conteo PEPS.
 from __future__ import annotations
 
 import calendar
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, cast
@@ -58,6 +59,50 @@ class ResolvedPeriodOpening:
     actual_final_banks: dict[str, float] | None = None
     bcv_day1_rate: float = 0.0
     history_chain_start_utc: datetime | None = None
+
+
+_OPENING_CACHE: dict[tuple[int | None, int, int, str], tuple[float, ResolvedPeriodOpening]] = {}
+_OPENING_CACHE_TTL_SEC: float = 120.0
+
+
+def invalidate_opening_cache(user_id: int | None = None) -> int:
+    """Invalida la caché de aperturas continuas para el usuario dado (o todos si user_id es None)."""
+    if user_id is None:
+        n = len(_OPENING_CACHE)
+        _OPENING_CACHE.clear()
+        return n
+    keys = [k for k in _OPENING_CACHE if k[0] == user_id]
+    for k in keys:
+        _OPENING_CACHE.pop(k, None)
+    return len(keys)
+
+
+def _clone_opening(op: ResolvedPeriodOpening) -> ResolvedPeriodOpening:
+    return ResolvedPeriodOpening(
+        period=op.period,
+        year=op.year,
+        month=op.month,
+        source=op.source,
+        carried_from=op.carried_from,
+        is_closed=op.is_closed,
+        is_manual_opening=op.is_manual_opening,
+        cutoff_start_date=op.cutoff_start_date,
+        initial_usdt=op.initial_usdt,
+        initial_usdt_cost_ves=op.initial_usdt_cost_ves,
+        initial_banks=dict(op.initial_banks),
+        initial_lots=[
+            TaxLot(
+                crypto_amount=float(l.crypto_amount),
+                total_cost_fiat=float(l.total_cost_fiat),
+                unit_cost_fiat=float(l.unit_cost_fiat),
+            )
+            for l in op.initial_lots
+        ],
+        actual_final_usdt=op.actual_final_usdt,
+        actual_final_banks=dict(op.actual_final_banks) if op.actual_final_banks is not None else None,
+        bcv_day1_rate=op.bcv_day1_rate,
+        history_chain_start_utc=op.history_chain_start_utc,
+    )
 
 
 def prev_year_month(year: int, month: int) -> tuple[int, int]:
@@ -384,6 +429,12 @@ def resolve_period_opening(
 ) -> ResolvedPeriodOpening:
     """Resuelve los saldos iniciales y lotes FIFO reales de un período YYYY-MM con continuidad automática."""
     uid = int(user.id) if user is not None and user.id is not None else None
+    cache_key = (uid, year, month, cost_method.strip().upper())
+    if _depth == 0:
+        cached = _OPENING_CACHE.get(cache_key)
+        if cached is not None and (time.monotonic() - cached[0]) < _OPENING_CACHE_TTL_SEC:
+            return _clone_opening(cached[1])
+
     period = f"{year:04d}-{month:02d}"
     row = _get_period_row(db, uid, period)
     cutoff_date: date | None = cast(date | None, row.cutoff_start_date) if row is not None else None
@@ -464,7 +515,7 @@ def resolve_period_opening(
         else:
             effective_banks = {**base_banks, **row.initial_banks}
         start_utc, _ = period_vet_bounds_utc(year, month, cutoff_date)
-        return ResolvedPeriodOpening(
+        res_manual = ResolvedPeriodOpening(
             period=period,
             year=year,
             month=month,
@@ -482,6 +533,9 @@ def resolve_period_opening(
             bcv_day1_rate=round(bcv_day1, 4),
             history_chain_start_utc=start_utc,
         )
+        if _depth == 0:
+            _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_manual))
+        return res_manual
 
     # Revisar si existe historial anterior para heredar en cadena sin recorrer meses vacíos inútiles
     earliest_ym = _earliest_ym if _earliest_ym is not None else _earliest_user_ym(db, uid)
@@ -514,7 +568,7 @@ def resolve_period_opening(
                 if row is not None
                 else {}
             )
-            return ResolvedPeriodOpening(
+            res_carried = ResolvedPeriodOpening(
                 period=period,
                 year=year,
                 month=month,
@@ -536,6 +590,9 @@ def resolve_period_opening(
                 bcv_day1_rate=round(bcv_day1, 4),
                 history_chain_start_utc=prev_opening.history_chain_start_utc,
             )
+            if _depth == 0:
+                _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_carried))
+            return res_carried
 
     # Fallback para el primer mes sin predecesor
     profile_banks = _canonicalize_bank_map(getattr(user, "bank_initial_balances", {}) or {}) if user is not None else {}
@@ -557,7 +614,7 @@ def resolve_period_opening(
             if row_init_u > 1e-8
             else []
         )
-        return ResolvedPeriodOpening(
+        res_saved = ResolvedPeriodOpening(
             period=period,
             year=year,
             month=month,
@@ -575,8 +632,11 @@ def resolve_period_opening(
             bcv_day1_rate=round(bcv_day1, 4),
             history_chain_start_utc=start_utc,
         )
+        if _depth == 0:
+            _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_saved))
+        return res_saved
 
-    return ResolvedPeriodOpening(
+    res_empty = ResolvedPeriodOpening(
         period=period,
         year=year,
         month=month,
@@ -594,3 +654,6 @@ def resolve_period_opening(
         bcv_day1_rate=round(bcv_day1, 4),
         history_chain_start_utc=start_utc,
     )
+    if _depth == 0:
+        _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_empty))
+    return res_empty

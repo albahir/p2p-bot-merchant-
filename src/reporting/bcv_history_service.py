@@ -133,10 +133,19 @@ class BCVHistoryService:
                 }
 
         # Consultar en vivo solo cuando no exista registro para la fecha valor hábil actual
-        full_rates = self.live_service.fetch_full_rates() if hasattr(self.live_service, "fetch_full_rates") else {}
+        is_real_bcv_service = type(self.live_service) is BCVService
+        if not force_refresh and is_real_bcv_service:
+            full_rates = self.live_service.fetch_cached_full_rates()
+        elif hasattr(self.live_service, "fetch_full_rates"):
+            full_rates = self.live_service.fetch_full_rates()
+        else:
+            full_rates = {}
         usd_val = float(full_rates.get("usd") or 0.0)
         if usd_val <= 0:
-            usd_val = float(self.live_service.fetch_current_rate() or 0.0)
+            if not force_refresh and is_real_bcv_service:
+                usd_val = float(self.live_service.fetch_cached_current_rate() or 0.0)
+            else:
+                usd_val = float(self.live_service.fetch_current_rate() or 0.0)
 
         eur_raw = full_rates.get("eur")
         eur_val = float(eur_raw) if eur_raw is not None and float(eur_raw) > 0 else None

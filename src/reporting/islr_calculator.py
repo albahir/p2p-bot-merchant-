@@ -427,6 +427,7 @@ WALLET_WITHDRAWAL_CATEGORIES: tuple[str, ...] = (
     "BUSINESS_EXPENSE",
     "THIRD_PARTY_PAYMENT",
     "OWNER_DRAW",
+    "NON_DEDUCTIBLE_PENALTY",
 )
 WALLET_ALL_CATEGORIES: tuple[str, ...] = tuple(
     dict.fromkeys([*WALLET_DEPOSIT_CATEGORIES, *WALLET_WITHDRAWAL_CATEGORIES])
@@ -458,7 +459,7 @@ def enforce_wallet_igtf_rule(
     cat = (fiscal_category or "").strip().upper()
     if cat in ("OWN_TRANSFER", "CAPITAL_CONTRIBUTION", "OWNER_DRAW"):
         return False
-    if cat in ("THIRD_PARTY_PAYMENT", "BUSINESS_EXPENSE"):
+    if cat in ("THIRD_PARTY_PAYMENT", "BUSINESS_EXPENSE", "NON_DEDUCTIBLE_PENALTY"):
         return True if requested_igtf is None else bool(requested_igtf)
     if cat == "DIRECT_INCOME":
         return bool(requested_igtf) if requested_igtf is not None else False
@@ -547,6 +548,8 @@ def build_wallet_movement_note(
             tags.append("[Ingreso Directo 4.1.01]")
         elif cat_norm == "BUSINESS_EXPENSE":
             tags.append("[Gasto Negocio · 0% IGTF]")
+        elif cat_norm == "NON_DEDUCTIBLE_PENALTY":
+            tags.append("[Multa No Deducible 5.2.05]")
         elif cat_norm == "THIRD_PARTY_PAYMENT":
             tags.append("[Pago Tercero Exento]")
     elif transfer_scope == "THIRD_PARTY_PAYMENT":

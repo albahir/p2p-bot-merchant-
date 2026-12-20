@@ -96,6 +96,7 @@ class FiscalReconciliationResponse(BaseModel):
     pending_classification_count: int = 0
     direct_income_ves: float = 0.0
     operating_expenses_ves: float = 0.0
+    non_deductible_penalties_ves: float = 0.0
 
 
 def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> FiscalReconciliationResponse:
@@ -167,6 +168,7 @@ def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> Fisc
         pending_classification_count=res.pending_classification_count,
         direct_income_ves=res.direct_income_ves,
         operating_expenses_ves=res.operating_expenses_ves,
+        non_deductible_penalties_ves=getattr(res, "non_deductible_penalties_ves", 0.0),
     )
 
 
@@ -282,7 +284,19 @@ def get_fiscal_summary(
             order_status=order_status,
             initial_lots_override=eff_init_lots,
         )
-        bcv_val = bcv_svc.fetch_current_rate() or 0.0
+        from src.reporting.bcv_history_service import BCVHistoryService
+
+        bcv_hist_meta = BCVHistoryService(
+            db,
+            bcv_live_service=bcv_svc,
+            auto_commit=False,
+        ).get_or_fetch_current_rates(force_refresh=False)
+        bcv_val = (
+            float(bcv_hist_meta.get("usd") or 0.0)
+            or float(getattr(res, "bcv_rate", 0.0) or 0.0)
+            or float(getattr(res, "tcmv_rate_ves", 0.0) or 0.0)
+            or (bcv_svc.fetch_cached_current_rate() or 0.0)
+        )
         return _to_fiscal_response(res, bcv_val)
     except ValueError as val_err:
         raise HTTPException(
@@ -322,7 +336,14 @@ def execute_fiscal_reconciliation(
             cutoff_start_date=cutoff_dt,  # type: ignore[arg-type]
         )
         reconciler.save_snapshot(res)
-        bcv_val = bcv_svc.fetch_current_rate() or 0.0
+        from src.reporting.bcv_history_service import BCVHistoryService
+
+        bcv_hist_meta = BCVHistoryService(
+            db,
+            bcv_live_service=bcv_svc,
+            auto_commit=False,
+        ).get_or_fetch_current_rates(force_refresh=False)
+        bcv_val = float(bcv_hist_meta.get("usd") or 0.0) or (bcv_svc.fetch_cached_current_rate() or 0.0)
         return _to_fiscal_response(res, bcv_val)
     except ValueError as val_err:
         raise HTTPException(
