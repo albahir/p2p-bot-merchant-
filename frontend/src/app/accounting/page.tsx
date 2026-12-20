@@ -11,6 +11,8 @@ import { pushAppNotification } from "@/lib/notifications";
 import {
   AccountingPeriodConfig,
   BinanceSyncScope,
+  ConvertAuditResponse,
+  ConvertPurposeType,
   FiscalSummary,
   JournalEntryItem,
   LedgerSummaryItem,
@@ -26,6 +28,7 @@ import {
   bankMatchesProfile,
   canonicalBankName,
   classifyWalletMovement,
+  classifyWalletMovementsBulk,
   closeFiscalPeriod,
   createManualVoucher,
   createWalletMovement,
@@ -37,6 +40,7 @@ import {
   getCachedApiResponse,
   getCachedApiResponseByPrefix,
   getCachedUserBanks,
+  getConvertAudit,
   getCurrentUser,
   getFiscalSnapshot,
   getFiscalSummary,
@@ -56,6 +60,7 @@ import {
   syncBinancePayMovements,
   syncOrders,
   syncSheetsNow,
+  updateConvertPurpose,
   uploadVoucherFile,
   getCachedApiData,
   setCachedApiData,
@@ -421,6 +426,12 @@ export default function AccountingPage() {
   const [showCloseModal, setShowCloseModal] = useState<boolean>(false);
   const [closeConfirmText, setCloseConfirmText] = useState<string>("");
   const [periodClosed, setPeriodClosed] = useState<boolean>(false);
+  const [showConvertAuditModal, setShowConvertAuditModal] = useState<boolean>(false);
+  const [convertAuditAllTime, setConvertAuditAllTime] = useState<boolean>(false);
+  const [convertAuditData, setConvertAuditData] = useState<ConvertAuditResponse | null>(null);
+  const [loadingConvertAudit, setLoadingConvertAudit] = useState<boolean>(false);
+  const [updatingConvertId, setUpdatingConvertId] = useState<number | null>(null);
+  const [savingBulkClassify, setSavingBulkClassify] = useState<boolean>(false);
 
   // Flujo de Conciliación Manual Ultrarrápido (<5s con atajo Alt+N)
   const [showManualModal, setShowManualModal] = useState<boolean>(false);
@@ -883,6 +894,142 @@ export default function AccountingPage() {
       });
     } finally {
       setSavingClassify(false);
+    }
+  }
+
+  async function loadConvertAuditModal(useAllTime: boolean = convertAuditAllTime) {
+    setShowConvertAuditModal(true);
+    setConvertAuditAllTime(useAllTime);
+    setLoadingConvertAudit(true);
+    try {
+      const data = await getConvertAudit(
+        useAllTime ? undefined : year,
+        useAllTime ? undefined : month
+      );
+      setConvertAuditData(data);
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo cargar la auditoría cronológica de Binance Convert.",
+      });
+    } finally {
+      setLoadingConvertAudit(false);
+    }
+  }
+
+  async function handleUpdateConvertPurpose(movementInId: number, purpose: ConvertPurposeType) {
+    setUpdatingConvertId(movementInId);
+    setFeedback(null);
+    try {
+      await updateConvertPurpose({ movement_in_id: movementInId, purpose });
+      await Promise.all([loadConvertAuditModal(convertAuditAllTime), loadAccountingData()]);
+      setFeedback({
+        type: "success",
+        text:
+          purpose === "WORK_P2P"
+            ? "Conversión marcada como capital operativo P2P (1.1.05) mediante asiento SHA-256."
+            : "Conversión marcada fuera de P2P con asiento compensatorio append-only SHA-256.",
+      });
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo actualizar el propósito de la conversión.",
+      });
+    } finally {
+      setUpdatingConvertId(null);
+    }
+  }
+
+  function handleExportConvertAuditCsv() {
+    if (!convertAuditData || convertAuditData.items.length === 0) return;
+    const esc = (v: unknown) => {
+      let s = String(v ?? "").replace(/"/g, '""');
+      if (s.length > 1 && /^[=+\-@]/.test(s) && !/^[-+]\d/.test(s)) {
+        s = `'${s}`;
+      }
+      return `"${s}"`;
+    };
+    const headers = [
+      "Fecha_Hora_VET",
+      "Tasa_BCV_Dia_VES",
+      "Origen",
+      "Cant_Origen",
+      "Destino",
+      "Cant_Destino",
+      "FIFO_Origen_Previo",
+      "Cubierto_FIFO",
+      "Sin_Origen_BCV_Est",
+      "FIFO_USDT_Previo",
+      "Costo_FIFO_USDT_Previo_VES",
+      "Costo_Convert_VES",
+      "Costo_Unit_Convert_VES",
+      "Ventas_USDT_Posteriores",
+      "Deficit_Post_Convert",
+      "FIFO_USDT_Posterior",
+      "Proposito",
+      "Estado_Auditoria",
+    ];
+    const rows = convertAuditData.items.map((it) =>
+      [
+        it.timestamp_vet,
+        it.bcv_rate_day.toFixed(4),
+        it.from_asset,
+        it.from_amount.toFixed(6),
+        it.to_asset,
+        it.to_amount.toFixed(6),
+        it.src_fifo_before.toFixed(4),
+        it.src_fifo_covered.toFixed(4),
+        it.src_shortfall_bcv.toFixed(4),
+        it.usdt_fifo_before.toFixed(4),
+        it.usdt_fifo_before_cost_ves.toFixed(2),
+        it.convert_total_cost_ves.toFixed(2),
+        it.convert_unit_cost_ves.toFixed(4),
+        it.usdt_sold_after.toFixed(4),
+        it.post_convert_deficit.toFixed(4),
+        it.usdt_fifo_after.toFixed(4),
+        it.purpose,
+        it.audit_status,
+      ]
+        .map(esc)
+        .join(";")
+    );
+    const csvContent = "\uFEFF" + [headers.join(";"), ...rows].join("\r\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `auditoria-convert-fifo-${convertAuditAllTime ? "historico" : `${year}-${String(month).padStart(2, "0")}`}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  async function handleBulkClassifyPending(direction: "DEPOSIT" | "WITHDRAWAL", category: WalletFiscalCategory) {
+    const targets = pendingWalletMovements.filter((m) => m.movement_type === direction);
+    if (targets.length === 0) return;
+    setSavingBulkClassify(true);
+    setFeedback(null);
+    try {
+      const res = await classifyWalletMovementsBulk({
+        movement_ids: targets.map((m) => m.id),
+        fiscal_category: category,
+        igtf_applicable: false,
+        note:
+          category === "OWNER_DRAW"
+            ? "Clasificación en bloque: Retiro personal del dueño (3.1.02)"
+            : "Clasificación en bloque: Traspaso/capital propio P2P (3.1.01)",
+      });
+      setFeedback({
+        type: "success",
+        text: `${res.classified_count} movimiento(s) clasificado(s) en bloque y asentado(s) en Libro Diario SHA-256.`,
+      });
+      await loadAccountingData();
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "Error al clasificar movimientos en bloque.",
+      });
+    } finally {
+      setSavingBulkClassify(false);
     }
   }
 
@@ -1982,7 +2129,17 @@ export default function AccountingPage() {
                   <span className="truncate">
                     Convert: {periodConfig?.convert_oldest_at || "-"} → {periodConfig?.convert_newest_at || "-"}
                   </span>
-                  <span className="shrink-0 font-semibold text-white">{periodConfig?.convert_total_pairs} op.</span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-semibold text-white">{periodConfig?.convert_total_pairs} op.</span>
+                    <button
+                      type="button"
+                      onClick={() => void loadConvertAuditModal(false)}
+                      className="text-sky-300 hover:underline cursor-pointer"
+                      title="Ver auditoría cronológica por fecha/hora VET, tasa BCV y saldo FIFO USDT"
+                    >
+                      Auditar FIFO
+                    </button>
+                  </div>
                 </div>
               )}
 
@@ -2993,13 +3150,39 @@ export default function AccountingPage() {
                         </span>
                       </div>
                       {pendingWalletMovements.length > 0 && !periodClosed && (
-                        <button
-                          type="button"
-                          onClick={() => openClassifyModal(pendingWalletMovements[0])}
-                          className="px-2.5 py-1 rounded-lg bg-amber-500/25 border border-amber-400/50 hover:bg-amber-500/35 text-amber-100 text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap"
-                        >
-                          Clasificar primero
-                        </button>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {pendingWalletMovements.some((m) => m.movement_type === "WITHDRAWAL") && (
+                            <button
+                              type="button"
+                              disabled={savingBulkClassify}
+                              onClick={() => void handleBulkClassifyPending("WITHDRAWAL", "OWNER_DRAW")}
+                              className="px-2.5 py-1 rounded-lg bg-surface-container border border-[#324055] hover:border-slate-400 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                              title="Descarga todas las salidas Binance Pay pendientes como Retiro personal (3.1.02) sin inventar gastos deducibles"
+                            >
+                              {savingBulkClassify
+                                ? "Clasificando…"
+                                : `Salidas pend. → Retiro dueño (${pendingWalletMovements.filter((m) => m.movement_type === "WITHDRAWAL").length})`}
+                            </button>
+                          )}
+                          {pendingWalletMovements.some((m) => m.movement_type === "DEPOSIT") && (
+                            <button
+                              type="button"
+                              disabled={savingBulkClassify}
+                              onClick={() => void handleBulkClassifyPending("DEPOSIT", "OWN_TRANSFER")}
+                              className="px-2.5 py-1 rounded-lg bg-surface-container border border-[#324055] hover:border-slate-400 text-slate-200 text-[11px] font-medium cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                              title="Clasifica todas las entradas Binance Pay pendientes como capital/traspaso propio (3.1.01) a BCV del día"
+                            >
+                              {`Entradas pend. → Traspaso propio (${pendingWalletMovements.filter((m) => m.movement_type === "DEPOSIT").length})`}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => openClassifyModal(pendingWalletMovements[0])}
+                            className="px-2.5 py-1 rounded-lg bg-amber-500/25 border border-amber-400/50 hover:bg-amber-500/35 text-amber-100 text-[11px] font-bold cursor-pointer transition-colors whitespace-nowrap"
+                          >
+                            Clasificar uno a uno
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -4528,6 +4711,186 @@ export default function AccountingPage() {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {showConvertAuditModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Auditoría cronológica Binance Convert vs FIFO USDT"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 sm:p-5"
+        >
+          <div className="w-full max-w-5xl max-h-[88vh] flex flex-col rounded-2xl bg-[#10141d] border border-[#2a3345] shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#1e2430] flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Auditoría Cronológica Convert ↔ FIFO USDT (Soporte Contador)
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Valida por fecha/hora VET el lote de origen, la tasa BCV oficial del día, el saldo FIFO USDT previo y las ventas posteriores. Por defecto toda conversión es operativa de trabajo (1.1.05).
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void loadConvertAuditModal(!convertAuditAllTime)}
+                  className="px-2.5 py-1 rounded-lg bg-surface-container border border-[#2a3345] text-[11px] font-mono text-slate-200 hover:text-white cursor-pointer"
+                >
+                  {convertAuditAllTime ? "Ver solo mes seleccionado" : "Ver histórico completo"}
+                </button>
+                <button
+                  type="button"
+                  disabled={!convertAuditData || convertAuditData.items.length === 0}
+                  onClick={handleExportConvertAuditCsv}
+                  className="px-2.5 py-1 rounded-lg bg-surface-container-high border border-[#324055] text-[11px] font-mono text-slate-100 hover:border-slate-400 disabled:opacity-40 cursor-pointer"
+                >
+                  CSV Contador
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowConvertAuditModal(false)}
+                  aria-label="Cerrar auditoría Convert"
+                  className="text-slate-400 hover:text-white text-sm px-2 py-0.5 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {convertAuditData && (
+              <div className="px-5 py-2.5 bg-surface-container/60 border-b border-[#1e2430] flex flex-wrap items-center gap-4 text-[11px] font-mono tabular-nums">
+                <span className="text-slate-300">
+                  Período: <strong className="text-white">{convertAuditData.period_scope}</strong>
+                </span>
+                <span className="text-slate-300">
+                  Conversiones: <strong className="text-white">{convertAuditData.total_converts}</strong> ({convertAuditData.work_p2p_count} trabajo / {convertAuditData.non_p2p_count} fuera P2P)
+                </span>
+                <span className="text-tertiary">
+                  Cuadradas: <strong>{convertAuditData.squared_count}</strong>
+                </span>
+                {convertAuditData.bcv_fallback_count > 0 && (
+                  <span className="text-amber-300">
+                    Sin soporte origen (BCV est.): <strong>{convertAuditData.bcv_fallback_count}</strong> ({convertAuditData.total_bcv_estimated_crypto.toFixed(2)})
+                  </span>
+                )}
+                {convertAuditData.post_deficit_count > 0 && (
+                  <span className="text-error">
+                    Con déficit en ventas post.: <strong>{convertAuditData.post_deficit_count}</strong>
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="flex-1 overflow-auto p-4">
+              {loadingConvertAudit ? (
+                <div className="py-12 text-center text-xs font-mono text-slate-400">
+                  Calculando trazabilidad FIFO cronológica por fecha VET…
+                </div>
+              ) : !convertAuditData || convertAuditData.items.length === 0 ? (
+                <div className="py-12 text-center text-xs font-mono text-slate-400">
+                  No hay conversiones Binance Convert registradas en este alcance.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-[11px] font-mono tabular-nums">
+                  <thead>
+                    <tr className="border-b border-[#1e2430] text-[10px] uppercase text-slate-400">
+                      <th className="py-2 pr-3">Fecha VET / BCV</th>
+                      <th className="py-2 pr-3">Conversión</th>
+                      <th className="py-2 pr-3 text-right">FIFO USDT previo</th>
+                      <th className="py-2 pr-3 text-right">Respaldo origen</th>
+                      <th className="py-2 pr-3 text-right">Ventas post. / Saldo</th>
+                      <th className="py-2 pr-3">Estado</th>
+                      <th className="py-2 text-right">Propósito</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1e2430]/70">
+                    {convertAuditData.items.map((it) => (
+                      <tr key={it.movement_in_id} className="hover:bg-surface-container/50">
+                        <td className="py-2.5 pr-3 whitespace-nowrap">
+                          <div className="text-white">{it.timestamp_vet}</div>
+                          <div className="text-[10px] text-slate-400">BCV día: Bs. {it.bcv_rate_day.toFixed(4)}</div>
+                        </td>
+                        <td className="py-2.5 pr-3">
+                          <div className="text-slate-100">
+                            {it.from_amount.toLocaleString("es-VE", { maximumFractionDigits: 4 })} {it.from_asset} →{" "}
+                            <strong className="text-tertiary">
+                              {it.to_amount.toLocaleString("es-VE", { maximumFractionDigits: 4 })} {it.to_asset}
+                            </strong>
+                          </div>
+                          <div className="text-[10px] text-slate-400">
+                            Costo: Bs. {it.convert_total_cost_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (@ {it.convert_unit_cost_ves.toFixed(2)})
+                          </div>
+                        </td>
+                        <td className="py-2.5 pr-3 text-right whitespace-nowrap">
+                          <div className="text-white">{it.usdt_fifo_before.toFixed(2)} USDT</div>
+                          <div className="text-[10px] text-slate-400">
+                            Bs. {it.usdt_fifo_before_cost_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </div>
+                        </td>
+                        <td className="py-2.5 pr-3 text-right whitespace-nowrap">
+                          <div className="text-slate-200">
+                            FIFO: {it.src_fifo_covered.toFixed(2)} {it.from_asset}
+                          </div>
+                          {it.src_shortfall_bcv > 1e-6 && (
+                            <div className="text-[10px] text-amber-300">
+                              BCV est.: {it.src_shortfall_bcv.toFixed(2)} {it.from_asset}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 pr-3 text-right whitespace-nowrap">
+                          <div className="text-slate-200">Vtas: -{it.usdt_sold_after.toFixed(2)}</div>
+                          <div className="text-[10px] text-slate-400">
+                            Final FIFO: {it.usdt_fifo_after.toFixed(2)}
+                            {it.post_convert_deficit > 1e-6 ? ` (Faltan ${it.post_convert_deficit.toFixed(2)})` : ""}
+                          </div>
+                        </td>
+                        <td className="py-2.5 pr-3 whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded border text-[10px] ${
+                              it.audit_status === "CUADRADO"
+                                ? "bg-tertiary/15 border-tertiary/35 text-tertiary"
+                                : it.audit_status === "SIN_ORIGEN_SRC_BCV"
+                                ? "bg-amber-500/15 border-amber-500/35 text-amber-300"
+                                : it.audit_status === "DEFICIT_POST_CONVERT"
+                                ? "bg-error/15 border-error/35 text-red-300"
+                                : "bg-slate-700/40 border-slate-600 text-slate-300"
+                            }`}
+                          >
+                            {it.audit_status === "CUADRADO"
+                              ? "Cuadrado"
+                              : it.audit_status === "SIN_ORIGEN_SRC_BCV"
+                              ? "BCV est. origen"
+                              : it.audit_status === "DEFICIT_POST_CONVERT"
+                              ? "Déficit ventas"
+                              : "Fuera P2P"}
+                          </span>
+                        </td>
+                        <td className="py-2.5 text-right whitespace-nowrap">
+                          <select
+                            aria-label={`Propósito de conversión ${it.movement_in_id}`}
+                            disabled={periodClosed || updatingConvertId === it.movement_in_id}
+                            value={it.purpose}
+                            onChange={(e) =>
+                              void handleUpdateConvertPurpose(
+                                it.movement_in_id,
+                                e.target.value as ConvertPurposeType
+                              )
+                            }
+                            className="px-2 py-1 rounded bg-surface-container-lowest border border-[#2a3345] text-[10px] text-slate-100"
+                          >
+                            <option value="WORK_P2P">Trabajo P2P (1.1.05)</option>
+                            <option value="NON_P2P_OWNER_DRAW">Ahorro / Retiro dueño (3.1.02)</option>
+                            <option value="NON_P2P_EXPENSE">Gasto negocio (5.2.03)</option>
+                          </select>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         </div>
       )}

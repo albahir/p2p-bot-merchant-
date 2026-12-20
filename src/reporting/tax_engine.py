@@ -9,7 +9,11 @@ from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any, cast
 
 from src.data.models import Order
-from src.reporting.islr_calculator import extract_wallet_unit_cost_ves, is_wallet_movement_pending
+from src.reporting.islr_calculator import (
+    extract_wallet_unit_cost_ves,
+    is_non_p2p_convert_deposit,
+    is_wallet_movement_pending,
+)
 
 _VET_TZ = timezone(timedelta(hours=-4))
 
@@ -78,7 +82,7 @@ def _build_unified_timeline(
         events.append((_normalize_utc_dt(getattr(order, "created_at", None)), prio, idx, "ORDER", order))
 
     for idx, mov in enumerate(wallet_movements or []):
-        if is_wallet_movement_pending(mov):
+        if is_wallet_movement_pending(mov) or is_non_p2p_convert_deposit(mov):
             continue
         m_status = str(getattr(mov, "status", "COMPLETED") or "COMPLETED").upper()
         if m_status not in ("COMPLETED", "SUCCESS"):

@@ -447,6 +447,18 @@ def is_wallet_movement_pending(movement: Any) -> bool:
     return str(getattr(movement, "classification_status", "") or "CLASSIFIED").strip().upper() == "PENDING"
 
 
+def is_non_p2p_convert_deposit(movement: Any) -> bool:
+    """Retorna True si la pata de entrada (:IN) de Binance Convert fue marcada fuera de operación P2P."""
+    if str(getattr(movement, "network", "") or "").strip().upper() != "BINANCE_CONVERT":
+        return False
+    if str(getattr(movement, "movement_type", "") or "").strip().upper() != "DEPOSIT":
+        return False
+    return str(getattr(movement, "fiscal_category", "") or "").strip().upper() in (
+        "OWNER_DRAW",
+        "BUSINESS_EXPENSE",
+    )
+
+
 def enforce_wallet_igtf_rule(
     fiscal_category: str,
     requested_igtf: bool | None,

@@ -2054,6 +2054,52 @@ export interface SyncBinancePayResponse {
   convert_total_pairs?: number;
 }
 
+export type ConvertPurposeType = "WORK_P2P" | "NON_P2P_OWNER_DRAW" | "NON_P2P_EXPENSE";
+
+export interface ConvertAuditItem {
+  movement_in_id: number;
+  movement_out_id?: number | null;
+  txid_base: string;
+  timestamp_vet: string;
+  date_vet: string;
+  bcv_rate_day: number;
+  from_asset: string;
+  from_amount: number;
+  to_asset: string;
+  to_amount: number;
+  purpose: ConvertPurposeType;
+  fiscal_category: string;
+  src_fifo_before: number;
+  src_fifo_covered: number;
+  src_shortfall_bcv: number;
+  usdt_fifo_before: number;
+  usdt_fifo_before_cost_ves: number;
+  convert_total_cost_ves: number;
+  convert_unit_cost_ves: number;
+  usdt_added_by_convert: number;
+  usdt_bought_after: number;
+  usdt_sold_after: number;
+  usdt_withdrawn_after: number;
+  post_convert_deficit: number;
+  usdt_fifo_after: number;
+  audit_status: "CUADRADO" | "SIN_ORIGEN_SRC_BCV" | "DEFICIT_POST_CONVERT" | "NON_P2P_EXCLUDED";
+}
+
+export interface ConvertAuditResponse {
+  period_scope: string;
+  total_converts: number;
+  work_p2p_count: number;
+  non_p2p_count: number;
+  squared_count: number;
+  bcv_fallback_count: number;
+  post_deficit_count: number;
+  total_from_crypto: number;
+  total_to_usdt: number;
+  total_bcv_estimated_crypto: number;
+  assumptions_note: string;
+  items: ConvertAuditItem[];
+}
+
 export async function classifyWalletMovement(
   movementId: number,
   payload: ClassifyWalletMovementPayload
@@ -2065,6 +2111,56 @@ export async function classifyWalletMovement(
       body: JSON.stringify(payload),
     }
   );
+}
+
+export async function classifyWalletMovementsBulk(payload: {
+  movement_ids: number[];
+  fiscal_category: WalletFiscalCategory;
+  igtf_applicable?: boolean;
+  unit_cost_ves?: number;
+  note?: string;
+}): Promise<{ classified_count: number; items: WalletMovementItem[] }> {
+  return apiRequest<{ classified_count: number; items: WalletMovementItem[] }>(
+    "/api/accounting/wallet-movements/classify-bulk",
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export async function getConvertAudit(
+  year?: number,
+  month?: number
+): Promise<ConvertAuditResponse> {
+  const q = new URLSearchParams();
+  if (year !== undefined && month !== undefined) {
+    q.set("year", String(year));
+    q.set("month", String(month));
+  }
+  const qs = q.toString();
+  return apiRequest<ConvertAuditResponse>(
+    `/api/accounting/convert-audit${qs ? `?${qs}` : ""}`,
+    { fresh: true }
+  );
+}
+
+export async function updateConvertPurpose(payload: {
+  movement_in_id: number;
+  purpose: ConvertPurposeType;
+  igtf_applicable?: boolean;
+  note?: string;
+}): Promise<{
+  movement_in_id: number;
+  purpose: ConvertPurposeType;
+  fiscal_category: WalletFiscalCategory;
+  igtf_applicable: boolean;
+  journal_entries_created: number;
+}> {
+  return apiRequest("/api/accounting/wallet-movements/convert-purpose", {
+    method: "PATCH",
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function listWalletMovements(

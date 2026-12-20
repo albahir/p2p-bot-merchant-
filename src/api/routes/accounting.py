@@ -63,6 +63,7 @@ from src.reporting.islr_calculator import (
     enforce_wallet_igtf_rule,
     extract_wallet_transfer_scope,
     extract_wallet_unit_cost_ves,
+    is_non_p2p_convert_deposit,
     is_user_spe_qualified,
     is_wallet_movement_pending,
 )
@@ -1859,6 +1860,86 @@ class ClassifyWalletMovementRequest(BaseModel):
     note: str | None = Field(default=None, max_length=255)
 
 
+class ClassifyWalletBulkRequest(BaseModel):
+    movement_ids: list[int] = Field(..., min_length=1, max_length=200)
+    fiscal_category: WalletFiscalCategory
+    igtf_applicable: bool | None = None
+    unit_cost_ves: float | None = Field(default=None, ge=0.0, le=1_000_000_000.0)
+    note: str | None = Field(default=None, max_length=255)
+
+
+class ClassifyWalletBulkResponse(BaseModel):
+    classified_count: int
+    items: list[WalletMovementItemResponse]
+
+
+ConvertPurposeType = Literal["WORK_P2P", "NON_P2P_OWNER_DRAW", "NON_P2P_EXPENSE"]
+
+
+class ConvertPurposeRequest(BaseModel):
+    movement_in_id: int = Field(..., gt=0)
+    purpose: ConvertPurposeType
+    igtf_applicable: bool | None = None
+    note: str | None = Field(default=None, max_length=255)
+
+
+class ConvertPurposeResponse(BaseModel):
+    movement_in_id: int
+    purpose: ConvertPurposeType
+    fiscal_category: WalletFiscalCategory
+    igtf_applicable: bool
+    journal_entries_created: int
+
+
+class ConvertAuditItemResponse(BaseModel):
+    movement_in_id: int
+    movement_out_id: int | None = None
+    txid_base: str
+    timestamp_vet: str
+    date_vet: str
+    bcv_rate_day: float
+    from_asset: str
+    from_amount: float
+    to_asset: str
+    to_amount: float
+    purpose: ConvertPurposeType
+    fiscal_category: str
+    src_fifo_before: float
+    src_fifo_covered: float
+    src_shortfall_bcv: float
+    usdt_fifo_before: float
+    usdt_fifo_before_cost_ves: float
+    convert_total_cost_ves: float
+    convert_unit_cost_ves: float
+    usdt_added_by_convert: float
+    usdt_bought_after: float
+    usdt_sold_after: float
+    usdt_withdrawn_after: float
+    post_convert_deficit: float
+    usdt_fifo_after: float
+    audit_status: Literal[
+        "CUADRADO",
+        "SIN_ORIGEN_SRC_BCV",
+        "DEFICIT_POST_CONVERT",
+        "NON_P2P_EXCLUDED",
+    ]
+
+
+class ConvertAuditResponse(BaseModel):
+    period_scope: str
+    total_converts: int
+    work_p2p_count: int
+    non_p2p_count: int
+    squared_count: int
+    bcv_fallback_count: int
+    post_deficit_count: int
+    total_from_crypto: float
+    total_to_usdt: float
+    total_bcv_estimated_crypto: float
+    assumptions_note: str
+    items: list[ConvertAuditItemResponse]
+
+
 class SyncBinancePayRequest(BaseModel):
     year: int = Field(..., ge=2020, le=2100)
     month: int = Field(..., ge=1, le=12)
@@ -2063,6 +2144,84 @@ def create_wallet_movement(
     return _serialize_wallet_movement(saved)
 
 
+def _prepare_and_apply_wallet_classification(
+    row: WalletMovement,
+    *,
+    fiscal_category: WalletFiscalCategory,
+    igtf_applicable: bool | None,
+    unit_cost_ves: float | None,
+    note: str | None,
+    user_is_spe: bool,
+    db: Session,
+    uid: int | None,
+    hist_svc: BCVHistoryService,
+) -> tuple[float | None, tuple[int, int]]:
+    """Valida e inyecta clasificación fiscal sobre un WalletMovement PENDING sin hacer commit."""
+    if not is_wallet_movement_pending(row):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                "Uno o más movimientos ya fueron clasificados y asentados en el Libro Diario SHA-256; "
+                "no pueden editarse directamente."
+            ),
+        )
+
+    m_type = str(row.movement_type or "DEPOSIT").upper()
+    valid_cats = WALLET_DEPOSIT_CATEGORIES if m_type == "DEPOSIT" else WALLET_WITHDRAWAL_CATEGORIES
+    if fiscal_category not in valid_cats:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"La categoría '{fiscal_category}' no es válida para movimientos de tipo {m_type}.",
+        )
+
+    vet_tz = timezone(timedelta(hours=-4))
+    raw_ts = cast(datetime | None, row.timestamp) or datetime.now(UTC)
+    dt_vet = (raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts).astimezone(vet_tz)
+    period_str = f"{dt_vet.year:04d}-{dt_vet.month:02d}"
+    period_row = _get_period_balance_row(db, uid, period_str)
+    snap_q = db.query(FiscalPeriodSnapshot).filter(FiscalPeriodSnapshot.period == period_str)
+    if uid is not None:
+        snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == uid)
+    if (period_row is not None and bool(period_row.is_closed)) or snap_q.first() is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"El período fiscal {period_str} está cerrado; no se pueden clasificar movimientos en él.",
+        )
+
+    resolved_igtf = enforce_wallet_igtf_rule(
+        fiscal_category,
+        igtf_applicable,
+        is_spe=user_is_spe,
+    )
+    unit_cost_val: float | None = None
+    if m_type == "DEPOSIT":
+        if unit_cost_ves is not None and float(unit_cost_ves) > 0.0:
+            unit_cost_val = float(unit_cost_ves)
+        else:
+            existing_uc = float(getattr(row, "unit_cost_ves", 0.0) or 0.0)
+            if existing_uc > 0.0:
+                unit_cost_val = existing_uc
+            else:
+                bcv_day = float(hist_svc.get_rate_for_date(dt_vet.date()) or 0.0)
+                if bcv_day > 0.0:
+                    unit_cost_val = bcv_day
+
+    unit_cost_dec = Decimal(str(round(unit_cost_val, 8))) if unit_cost_val is not None else None
+    base_note = note.strip() if (note and note.strip()) else (str(row.note) if row.note else None)
+    row_obj: Any = row
+    row_obj.classification_status = "CLASSIFIED"
+    row_obj.fiscal_category = fiscal_category
+    row_obj.igtf_applicable = resolved_igtf
+    row_obj.unit_cost_ves = unit_cost_dec
+    row_obj.note = build_wallet_movement_note(
+        base_note,
+        unit_cost_ves=unit_cost_val,
+        fiscal_category=fiscal_category,
+        igtf_applicable=resolved_igtf,
+    )
+    return unit_cost_val, (dt_vet.year, dt_vet.month)
+
+
 @router.patch("/wallet-movements/{movement_id}/classify", response_model=WalletMovementItemResponse)
 def classify_wallet_movement(
     movement_id: int,
@@ -2080,25 +2239,155 @@ def classify_wallet_movement(
             detail="Movimiento de billetera no encontrado.",
         )
 
-    if not is_wallet_movement_pending(row):
+    user_is_spe = is_user_spe_qualified(
+        tax_id=getattr(current_user, "tax_id", None),
+        spe_qualified=getattr(current_user, "spe_qualified", None),
+    )
+    hist_svc = BCVHistoryService(db, auto_commit=False)
+    try:
+        hist_svc.seed_historical_rates_if_missing()
+    except (RuntimeError, ValueError, OSError):
+        pass
+
+    unit_cost_val, (yr, mo) = _prepare_and_apply_wallet_classification(
+        row,
+        fiscal_category=payload.fiscal_category,
+        igtf_applicable=payload.igtf_applicable,
+        unit_cost_ves=payload.unit_cost_ves,
+        note=payload.note,
+        user_is_spe=user_is_spe,
+        db=db,
+        uid=uid,
+        hist_svc=hist_svc,
+    )
+
+    eng = AccountingEngine(db=db, user_id=uid)
+    try:
+        db.flush()
+        eng.record_wallet_movement(row, unit_cost_ves=unit_cost_val, auto_commit=False)
+        db.flush()
+        eng.reconcile_retroactive_sell_adjustments(yr, mo, auto_commit=False)
+        db.commit()
+        db.refresh(row)
+    except Exception:
+        db.rollback()
+        raise
+    if uid is not None:
+        invalidate_ledger_cache(uid)
+    return _serialize_wallet_movement(row)
+
+
+@router.post("/wallet-movements/classify-bulk", response_model=ClassifyWalletBulkResponse)
+def classify_wallet_movements_bulk(
+    payload: ClassifyWalletBulkRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+) -> ClassifyWalletBulkResponse:
+    """Clasifica en bloque movimientos cripto PENDING del operador y emite asientos SHA-256 en transacción única."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    unique_ids = list(dict.fromkeys(payload.movement_ids))
+    q = db.query(WalletMovement).filter(WalletMovement.id.in_(unique_ids))
+    if uid is not None:
+        q = q.filter(WalletMovement.user_id == uid)
+    rows = list(q.order_by(WalletMovement.timestamp.asc(), WalletMovement.id.asc()).all())
+    if len(rows) != len(unique_ids):
         raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=(
-                "Este movimiento ya fue clasificado y asentado en el Libro Diario SHA-256; "
-                "no puede editarse directamente."
-            ),
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Uno o más movimientos solicitados no existen o no pertenecen a tu cuenta.",
         )
 
-    m_type = str(row.movement_type or "DEPOSIT").upper()
-    valid_cats = WALLET_DEPOSIT_CATEGORIES if m_type == "DEPOSIT" else WALLET_WITHDRAWAL_CATEGORIES
-    if payload.fiscal_category not in valid_cats:
+    user_is_spe = is_user_spe_qualified(
+        tax_id=getattr(current_user, "tax_id", None),
+        spe_qualified=getattr(current_user, "spe_qualified", None),
+    )
+    hist_svc = BCVHistoryService(db, auto_commit=False)
+    try:
+        hist_svc.seed_historical_rates_if_missing()
+    except (RuntimeError, ValueError, OSError):
+        pass
+
+    eng = AccountingEngine(db=db, user_id=uid)
+    affected_ym: set[tuple[int, int]] = set()
+    try:
+        for row in rows:
+            unit_cost_val, ym = _prepare_and_apply_wallet_classification(
+                row,
+                fiscal_category=payload.fiscal_category,
+                igtf_applicable=payload.igtf_applicable,
+                unit_cost_ves=payload.unit_cost_ves,
+                note=payload.note,
+                user_is_spe=user_is_spe,
+                db=db,
+                uid=uid,
+                hist_svc=hist_svc,
+            )
+            affected_ym.add(ym)
+            db.flush()
+            eng.record_wallet_movement(row, unit_cost_ves=unit_cost_val, auto_commit=False)
+            db.flush()
+        for yr, mo in sorted(affected_ym):
+            eng.reconcile_retroactive_sell_adjustments(yr, mo, auto_commit=False)
+        db.commit()
+        for row in rows:
+            db.refresh(row)
+    except Exception:
+        db.rollback()
+        raise
+
+    if uid is not None:
+        invalidate_ledger_cache(uid)
+    return ClassifyWalletBulkResponse(
+        classified_count=len(rows),
+        items=[_serialize_wallet_movement(r) for r in rows],
+    )
+
+
+def _find_convert_out_pair(db: Session, uid: int | None, m_in: WalletMovement) -> WalletMovement | None:
+    raw_tx = str(getattr(m_in, "txid", "") or "").strip()
+    out_candidates: list[str] = []
+    if raw_tx.endswith(":IN"):
+        out_candidates.append(raw_tx[:-3] + ":OUT")
+    if ":CNV-IN:" in raw_tx:
+        out_candidates.append(raw_tx.replace(":CNV-IN:", ":CNV-OUT:"))
+    if not out_candidates:
+        return None
+    q = db.query(WalletMovement).filter(WalletMovement.txid.in_(out_candidates))
+    if uid is not None:
+        q = q.filter(WalletMovement.user_id == uid)
+    return q.first()
+
+
+def _resolve_convert_purpose(m_in: WalletMovement) -> ConvertPurposeType:
+    cat = str(getattr(m_in, "fiscal_category", "") or "").strip().upper()
+    if cat == "OWNER_DRAW":
+        return "NON_P2P_OWNER_DRAW"
+    if cat == "BUSINESS_EXPENSE":
+        return "NON_P2P_EXPENSE"
+    return "WORK_P2P"
+
+
+@router.patch("/wallet-movements/convert-purpose", response_model=ConvertPurposeResponse)
+def update_convert_purpose(
+    payload: ConvertPurposeRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+) -> ConvertPurposeResponse:
+    """Actualiza el propósito de una Binance Convert (por defecto WORK_P2P 1.1.05) mediante asiento append-only SHA-256."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    repo = WalletMovementRepository(db, user_id=uid)
+    m_in = repo.get_by_id(payload.movement_in_id, user_id=uid)
+    if (
+        m_in is None
+        or str(getattr(m_in, "network", "") or "").upper() != "BINANCE_CONVERT"
+        or str(getattr(m_in, "movement_type", "") or "").upper() != "DEPOSIT"
+    ):
         raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=f"La categoría '{payload.fiscal_category}' no es válida para movimientos de tipo {m_type}.",
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Conversión Binance Convert no encontrada.",
         )
 
     vet_tz = timezone(timedelta(hours=-4))
-    raw_ts = cast(datetime | None, row.timestamp) or datetime.now(UTC)
+    raw_ts = cast(datetime | None, m_in.timestamp) or datetime.now(UTC)
     dt_vet = (raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts).astimezone(vet_tz)
     period_str = f"{dt_vet.year:04d}-{dt_vet.month:02d}"
     period_row = _get_period_balance_row(db, uid, period_str)
@@ -2108,56 +2397,406 @@ def classify_wallet_movement(
     if (period_row is not None and bool(period_row.is_closed)) or snap_q.first() is not None:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail=f"El período fiscal {period_str} está cerrado; no se pueden clasificar movimientos en él.",
+            detail=f"El período fiscal {period_str} está cerrado; no se puede reclasificar su propósito.",
         )
+
+    m_out = _find_convert_out_pair(db, uid, m_in)
+    if m_out is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No se encontró la pata de salida (:OUT) asociada a esta conversión.",
+        )
+
+    purpose_to_cat: dict[ConvertPurposeType, WalletFiscalCategory] = {
+        "WORK_P2P": "OWN_TRANSFER",
+        "NON_P2P_OWNER_DRAW": "OWNER_DRAW",
+        "NON_P2P_EXPENSE": "BUSINESS_EXPENSE",
+    }
+    prev_cat = str(getattr(m_in, "fiscal_category", "") or "OWN_TRANSFER").strip().upper()
+    next_cat = purpose_to_cat[payload.purpose]
 
     user_is_spe = is_user_spe_qualified(
         tax_id=getattr(current_user, "tax_id", None),
         spe_qualified=getattr(current_user, "spe_qualified", None),
     )
-    resolved_igtf = enforce_wallet_igtf_rule(
-        payload.fiscal_category,
-        payload.igtf_applicable,
-        is_spe=user_is_spe,
-    )
-    unit_cost_val = (
-        float(payload.unit_cost_ves)
-        if (m_type == "DEPOSIT" and payload.unit_cost_ves is not None and float(payload.unit_cost_ves) > 0.0)
-        else None
-    )
-    unit_cost_dec = Decimal(str(round(unit_cost_val, 8))) if unit_cost_val is not None else None
+    resolved_igtf = enforce_wallet_igtf_rule(next_cat, payload.igtf_applicable, is_spe=user_is_spe)
 
-    base_note = payload.note.strip() if (payload.note and payload.note.strip()) else (str(row.note) if row.note else None)
-    row_obj: Any = row
-    row_obj.classification_status = "CLASSIFIED"
-    row_obj.fiscal_category = payload.fiscal_category
-    row_obj.igtf_applicable = resolved_igtf
-    row_obj.unit_cost_ves = unit_cost_dec
-    row_obj.note = build_wallet_movement_note(
-        base_note,
-        unit_cost_ves=unit_cost_val,
-        fiscal_category=payload.fiscal_category,
-        igtf_applicable=resolved_igtf,
-    )
+    in_amt = float(getattr(m_in, "amount", 0.0) or 0.0)
+    unit_cost = float(getattr(m_in, "unit_cost_ves", 0.0) or 0.0)
+    if unit_cost <= 0.0:
+        unit_cost = float(BCVHistoryService(db, auto_commit=False).get_rate_for_date(dt_vet.date()) or 0.0)
+    total_cost_ves = round(in_amt * max(0.0, unit_cost), 2)
+
+    m_in_obj: Any = m_in
+    m_in_obj.classification_status = "CLASSIFIED"
+    m_in_obj.fiscal_category = next_cat
+    m_in_obj.igtf_applicable = resolved_igtf
+    if payload.note and payload.note.strip():
+        m_in_obj.note = build_wallet_movement_note(
+            payload.note.strip(),
+            unit_cost_ves=unit_cost if unit_cost > 0 else None,
+            fiscal_category=next_cat,
+            igtf_applicable=resolved_igtf,
+        )
 
     eng = AccountingEngine(db=db, user_id=uid)
     try:
-        BCVHistoryService(db).seed_historical_rates_if_missing()
-    except (RuntimeError, ValueError, OSError):
-        pass
-    try:
-        db.flush()
-        eng.record_wallet_movement(row, unit_cost_ves=unit_cost_val, auto_commit=False)
-        db.flush()
-        eng.reconcile_retroactive_sell_adjustments(dt_vet.year, dt_vet.month, auto_commit=False)
+        eng.record_convert_pair(m_out, m_in, cost_ves=total_cost_ves, auto_commit=False)
+        created_adj = eng.reclassify_convert_purpose(
+            m_out,
+            m_in,
+            previous_category=prev_cat,
+            new_category=next_cat,
+            cost_ves=total_cost_ves,
+            auto_commit=False,
+        )
         db.commit()
-        db.refresh(row)
     except Exception:
         db.rollback()
         raise
+
     if uid is not None:
         invalidate_ledger_cache(uid)
-    return _serialize_wallet_movement(row)
+    return ConvertPurposeResponse(
+        movement_in_id=int(cast(int, m_in.id)),
+        purpose=payload.purpose,
+        fiscal_category=next_cat,
+        igtf_applicable=resolved_igtf,
+        journal_entries_created=len(created_adj),
+    )
+
+
+@router.get("/convert-audit", response_model=ConvertAuditResponse)
+def get_convert_audit(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    year: Annotated[int | None, Query(ge=2020, le=2100)] = None,
+    month: Annotated[int | None, Query(ge=1, le=12)] = None,
+) -> ConvertAuditResponse:
+    """Auditoría cronológica VET por fecha/hora de conversiones vs tasa BCV, FIFO USDT previo y ventas posteriores."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    vet_tz = timezone(timedelta(hours=-4))
+    hist_svc = BCVHistoryService(db, auto_commit=False)
+    try:
+        hist_svc.seed_historical_rates_if_missing()
+    except (RuntimeError, ValueError, OSError):
+        pass
+
+    scope_label = "Histórico completo"
+    filter_start_utc: datetime | None = None
+    filter_end_utc: datetime | None = None
+    init_usdt_lots: list[TaxLot] = []
+
+    if year is not None and month is not None:
+        scope_label = f"{year:04d}-{month:02d}"
+        resolved_open = resolve_period_opening(db, current_user, year, month, cost_method="FIFO")
+        p_start, p_end = _period_vet_bounds_utc(year, month, resolved_open.cutoff_start_date)
+        filter_start_utc = p_start
+        filter_end_utc = p_end
+        if resolved_open.source == "saved" and resolved_open.cutoff_start_date is not None:
+            init_usdt_lots = [
+                TaxLot(l.crypto_amount, l.total_cost_fiat, l.unit_cost_fiat)
+                for l in resolved_open.initial_lots
+                if float(l.crypto_amount or 0.0) > 1e-8
+            ]
+
+    ord_start_utc = filter_start_utc if init_usdt_lots else None
+    orders_all = OrderRepository(db, user_id=uid).list_completed(
+        start_date=ord_start_utc,
+        end_date=filter_end_utc,
+        user_id=uid,
+    )
+    movs_all = WalletMovementRepository(db, user_id=uid).list_completed(
+        start_date=ord_start_utc,
+        end_date=filter_end_utc,
+        user_id=uid,
+    )
+
+    conv_pairs_by_in_id: dict[int, tuple[WalletMovement, WalletMovement | None]] = {}
+    conv_out_ids_paired: set[int] = set()
+    by_txid: dict[str, WalletMovement] = {
+        str(getattr(m, "txid", "") or ""): m for m in movs_all if getattr(m, "txid", None)
+    }
+    for m in movs_all:
+        if str(getattr(m, "network", "") or "").upper() != "BINANCE_CONVERT":
+            continue
+        if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT":
+            continue
+        raw_tx = str(getattr(m, "txid", "") or "")
+        m_out: WalletMovement | None = None
+        if raw_tx.endswith(":IN") and (raw_tx[:-3] + ":OUT") in by_txid:
+            m_out = by_txid[raw_tx[:-3] + ":OUT"]
+        elif ":CNV-IN:" in raw_tx and raw_tx.replace(":CNV-IN:", ":CNV-OUT:") in by_txid:
+            m_out = by_txid[raw_tx.replace(":CNV-IN:", ":CNV-OUT:")]
+        mid = int(cast(int, m.id))
+        conv_pairs_by_in_id[mid] = (m, m_out)
+        if m_out is not None and getattr(m_out, "id", None) is not None:
+            conv_out_ids_paired.add(int(cast(int, m_out.id)))
+
+    # Construir línea de tiempo unificada (órdenes + movimientos no convert + pares convert atómicos)
+    def _norm_dt(dt_val: Any) -> datetime:
+        if dt_val is None:
+            return datetime.min.replace(tzinfo=UTC)
+        return dt_val.replace(tzinfo=UTC) if getattr(dt_val, "tzinfo", None) is None else dt_val.astimezone(UTC)
+
+    events: list[tuple[datetime, int, int, str, Any]] = []
+    for idx, o in enumerate(orders_all):
+        t_type = str(getattr(o, "trade_type", "") or "").upper()
+        prio = 0 if t_type == "BUY" else 1
+        events.append((_norm_dt(o.created_at), prio, idx, "ORDER", o))
+
+    for idx, m in enumerate(movs_all):
+        if is_wallet_movement_pending(m):
+            continue
+        mid = int(cast(int, getattr(m, "id", 0) or 0))
+        if mid in conv_out_ids_paired:
+            continue
+        if mid in conv_pairs_by_in_id:
+            m_in_c, m_out_c = conv_pairs_by_in_id[mid]
+            ts_c = cast(datetime | None, getattr(m_out_c, "timestamp", None)) or cast(datetime | None, m_in_c.timestamp)
+            events.append((_norm_dt(ts_c), 0, 500_000 + idx, "CONVERT", (m_in_c, m_out_c)))
+            continue
+        m_type = str(getattr(m, "movement_type", "") or "").upper()
+        prio = 0 if m_type == "DEPOSIT" else 2
+        events.append((_norm_dt(m.timestamp), prio, 1_000_000 + idx, "MOV", m))
+
+    events.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    lots_by_asset: dict[str, list[TaxLot]] = {}
+    if init_usdt_lots:
+        lots_by_asset["USDT"] = list(init_usdt_lots)
+    last_valid_bcv = float(hist_svc.get_or_fetch_current_rates(force_refresh=False).get("usd") or 0.0)
+
+    def _consume_asset(asset_code: str, qty: float) -> tuple[float, float]:
+        queue = lots_by_asset.setdefault(asset_code, [])
+        rem = max(0.0, float(qty or 0.0))
+        cost_acc = 0.0
+        while rem > 1e-9 and queue:
+            lot = queue[0]
+            if lot.crypto_amount <= rem:
+                cost_acc += lot.total_cost_fiat
+                rem -= lot.crypto_amount
+                queue.pop(0)
+            else:
+                prop = rem / lot.crypto_amount
+                used_c = lot.total_cost_fiat * prop
+                cost_acc += used_c
+                lot.crypto_amount -= rem
+                lot.total_cost_fiat -= used_c
+                rem = 0.0
+        return cost_acc, max(0.0, rem)
+
+    pending_trackers: list[dict[str, Any]] = []
+    active_tracker: dict[str, Any] | None = None
+
+    def _finalize_tracker(tr: dict[str, Any]) -> None:
+        u_lots = lots_by_asset.get("USDT", [])
+        tr["usdt_fifo_after"] = round(sum(l.crypto_amount for l in u_lots), 4)
+        if tr["purpose"] != "WORK_P2P":
+            tr["audit_status"] = "NON_P2P_EXCLUDED"
+        elif tr["post_convert_deficit"] > 1e-6:
+            tr["audit_status"] = "DEFICIT_POST_CONVERT"
+        elif tr["src_shortfall_bcv"] > 1e-6:
+            tr["audit_status"] = "SIN_ORIGEN_SRC_BCV"
+        else:
+            tr["audit_status"] = "CUADRADO"
+
+    for ev_dt, _, _, kind, payload_obj in events:
+        if kind == "ORDER":
+            ord_o = cast(Order, payload_obj)
+            o_asset = str(getattr(ord_o, "asset", "USDT") or "USDT").strip().upper() or "USDT"
+            c_amt = float(ord_o.crypto_amount or 0.0)
+            f_amt = float(ord_o.fiat_amount or 0.0)
+            fee_c = max(0.0, float(getattr(ord_o, "fee_crypto", 0.0) or 0.0))
+            fee_f = max(0.0, float(getattr(ord_o, "fee_fiat", 0.0) or 0.0))
+            obcv = float(getattr(ord_o, "bcv_rate", 0.0) or 0.0)
+            if obcv > 0.0:
+                last_valid_bcv = obcv
+            if ord_o.trade_type == "BUY":
+                net_c = max(0.0, c_amt - fee_c) if fee_c > 0.0 else c_amt
+                tot_c = f_amt if fee_c > 0.0 else (f_amt + fee_f)
+                if net_c > 0.0:
+                    lots_by_asset.setdefault(o_asset, []).append(
+                        TaxLot(net_c, tot_c, tot_c / net_c)
+                    )
+                    if o_asset == "USDT" and active_tracker is not None:
+                        active_tracker["usdt_bought_after"] += net_c
+            elif ord_o.trade_type == "SELL":
+                _, miss_u = _consume_asset(o_asset, c_amt)
+                miss_f = 0.0
+                if fee_c > 0.0:
+                    _, miss_f = _consume_asset(o_asset, fee_c)
+                if o_asset == "USDT" and active_tracker is not None:
+                    active_tracker["usdt_sold_after"] += c_amt
+                    active_tracker["post_convert_deficit"] += miss_u + miss_f
+            continue
+
+        if kind == "MOV":
+            mov = cast(WalletMovement, payload_obj)
+            m_asset = str(getattr(mov, "asset", "USDT") or "USDT").strip().upper() or "USDT"
+            m_type = str(getattr(mov, "movement_type", "") or "").upper()
+            amt = float(mov.amount or 0.0)
+            fee_m = max(0.0, float(mov.fee or 0.0))
+            vet_d = ev_dt.astimezone(vet_tz).date()
+            day_bcv = float(hist_svc.get_rate_for_date(vet_d) or 0.0)
+            if day_bcv > 0.0:
+                last_valid_bcv = day_bcv
+            if m_type == "DEPOSIT" and amt > 0.0:
+                uc = float(getattr(mov, "unit_cost_ves", 0.0) or 0.0)
+                if uc <= 0.0:
+                    uc = float(extract_wallet_unit_cost_ves(cast(str | None, mov.note)) or 0.0)
+                if uc <= 0.0:
+                    uc = day_bcv if day_bcv > 0.0 else last_valid_bcv
+                lots_by_asset.setdefault(m_asset, []).append(TaxLot(amt, amt * uc, uc))
+            elif m_type == "WITHDRAWAL" and (amt + fee_m) > 0.0:
+                _, miss_w = _consume_asset(m_asset, amt + fee_m)
+                if m_asset == "USDT" and active_tracker is not None:
+                    active_tracker["usdt_withdrawn_after"] += amt + fee_m
+                    active_tracker["post_convert_deficit"] += miss_w
+            continue
+
+        if kind == "CONVERT":
+            m_in_c, m_out_c = cast(tuple[WalletMovement, WalletMovement | None], payload_obj)
+            if active_tracker is not None:
+                _finalize_tracker(active_tracker)
+                active_tracker = None
+
+            from_asset = (
+                str(getattr(m_out_c, "asset", "") or "").strip().upper()
+                if m_out_c is not None
+                else "CRYPTO"
+            )
+            to_asset = str(getattr(m_in_c, "asset", "") or "USDT").strip().upper()
+            from_amt = float(getattr(m_out_c, "amount", 0.0) or 0.0) if m_out_c is not None else float(m_in_c.amount or 0.0)
+            to_amt = float(m_in_c.amount or 0.0)
+            dt_vet_c = ev_dt.astimezone(vet_tz)
+            day_bcv = float(hist_svc.get_rate_for_date(dt_vet_c.date()) or 0.0)
+            if day_bcv > 0.0:
+                last_valid_bcv = day_bcv
+            eff_bcv_day = day_bcv if day_bcv > 0.0 else last_valid_bcv
+
+            usdt_queue = lots_by_asset.get("USDT", [])
+            usdt_before_qty = sum(l.crypto_amount for l in usdt_queue)
+            usdt_before_cost = sum(l.total_cost_fiat for l in usdt_queue)
+
+            src_queue = lots_by_asset.get(from_asset, [])
+            src_before_qty = sum(l.crypto_amount for l in src_queue)
+            src_cost_ves, src_shortfall = _consume_asset(from_asset, from_amt)
+            src_covered = max(0.0, from_amt - src_shortfall)
+
+            purpose = _resolve_convert_purpose(m_in_c)
+            stored_uc = float(getattr(m_in_c, "unit_cost_ves", 0.0) or 0.0)
+            if stored_uc > 0.0:
+                conv_total_cost = round(stored_uc * to_amt, 2)
+                conv_unit_cost = round(stored_uc, 4)
+            else:
+                conv_total_cost = round(src_cost_ves + (src_shortfall * eff_bcv_day), 2)
+                conv_unit_cost = round((conv_total_cost / to_amt) if to_amt > 0.0 else 0.0, 4)
+
+            usdt_added = 0.0
+            if purpose == "WORK_P2P" and not is_non_p2p_convert_deposit(m_in_c):
+                if to_amt > 0.0:
+                    lots_by_asset.setdefault(to_asset, []).append(
+                        TaxLot(to_amt, conv_total_cost, conv_total_cost / to_amt)
+                    )
+                if to_asset == "USDT":
+                    usdt_added = to_amt
+
+            raw_tx_base = str(getattr(m_in_c, "txid", "") or "")
+            raw_tx_base = raw_tx_base.removesuffix(":IN")
+            ev_naive = ev_dt.astimezone(UTC).replace(tzinfo=None)
+            in_scope = True
+            if filter_start_utc is not None and ev_naive < filter_start_utc:
+                in_scope = False
+            if filter_end_utc is not None and ev_naive > filter_end_utc:
+                in_scope = False
+
+            tr_obj: dict[str, Any] = {
+                "in_scope": in_scope,
+                "movement_in_id": int(cast(int, m_in_c.id)),
+                "movement_out_id": int(cast(int, m_out_c.id)) if m_out_c is not None and m_out_c.id is not None else None,
+                "txid_base": raw_tx_base,
+                "timestamp_vet": dt_vet_c.strftime("%Y-%m-%d %H:%M:%S"),
+                "date_vet": dt_vet_c.date().isoformat(),
+                "bcv_rate_day": round(eff_bcv_day, 4),
+                "from_asset": from_asset,
+                "from_amount": round(from_amt, 6),
+                "to_asset": to_asset,
+                "to_amount": round(to_amt, 6),
+                "purpose": purpose,
+                "fiscal_category": str(getattr(m_in_c, "fiscal_category", "OWN_TRANSFER") or "OWN_TRANSFER"),
+                "src_fifo_before": round(src_before_qty, 4),
+                "src_fifo_covered": round(src_covered, 4),
+                "src_shortfall_bcv": round(src_shortfall, 4),
+                "usdt_fifo_before": round(usdt_before_qty, 4),
+                "usdt_fifo_before_cost_ves": round(usdt_before_cost, 2),
+                "convert_total_cost_ves": round(conv_total_cost, 2),
+                "convert_unit_cost_ves": round(conv_unit_cost, 4),
+                "usdt_added_by_convert": round(usdt_added, 4),
+                "usdt_bought_after": 0.0,
+                "usdt_sold_after": 0.0,
+                "usdt_withdrawn_after": 0.0,
+                "post_convert_deficit": 0.0,
+                "usdt_fifo_after": round(sum(l.crypto_amount for l in lots_by_asset.get("USDT", [])), 4),
+                "audit_status": "CUADRADO",
+            }
+            pending_trackers.append(tr_obj)
+            active_tracker = tr_obj
+
+    if active_tracker is not None:
+        _finalize_tracker(active_tracker)
+
+    scoped_items = [t for t in pending_trackers if t["in_scope"]]
+    resp_items = [
+        ConvertAuditItemResponse(
+            movement_in_id=t["movement_in_id"],
+            movement_out_id=t["movement_out_id"],
+            txid_base=t["txid_base"],
+            timestamp_vet=t["timestamp_vet"],
+            date_vet=t["date_vet"],
+            bcv_rate_day=t["bcv_rate_day"],
+            from_asset=t["from_asset"],
+            from_amount=t["from_amount"],
+            to_asset=t["to_asset"],
+            to_amount=t["to_amount"],
+            purpose=t["purpose"],
+            fiscal_category=t["fiscal_category"],
+            src_fifo_before=t["src_fifo_before"],
+            src_fifo_covered=t["src_fifo_covered"],
+            src_shortfall_bcv=t["src_shortfall_bcv"],
+            usdt_fifo_before=t["usdt_fifo_before"],
+            usdt_fifo_before_cost_ves=t["usdt_fifo_before_cost_ves"],
+            convert_total_cost_ves=t["convert_total_cost_ves"],
+            convert_unit_cost_ves=t["convert_unit_cost_ves"],
+            usdt_added_by_convert=t["usdt_added_by_convert"],
+            usdt_bought_after=round(t["usdt_bought_after"], 4),
+            usdt_sold_after=round(t["usdt_sold_after"], 4),
+            usdt_withdrawn_after=round(t["usdt_withdrawn_after"], 4),
+            post_convert_deficit=round(t["post_convert_deficit"], 4),
+            usdt_fifo_after=t["usdt_fifo_after"],
+            audit_status=t["audit_status"],
+        )
+        for t in scoped_items
+    ]
+
+    return ConvertAuditResponse(
+        period_scope=scope_label,
+        total_converts=len(resp_items),
+        work_p2p_count=sum(1 for it in resp_items if it.purpose == "WORK_P2P"),
+        non_p2p_count=sum(1 for it in resp_items if it.purpose != "WORK_P2P"),
+        squared_count=sum(1 for it in resp_items if it.audit_status == "CUADRADO"),
+        bcv_fallback_count=sum(1 for it in resp_items if it.src_shortfall_bcv > 1e-6),
+        post_deficit_count=sum(1 for it in resp_items if it.post_convert_deficit > 1e-6),
+        total_from_crypto=round(sum(it.from_amount for it in resp_items), 4),
+        total_to_usdt=round(sum(it.usdt_added_by_convert for it in resp_items), 4),
+        total_bcv_estimated_crypto=round(sum(it.src_shortfall_bcv for it in resp_items), 4),
+        assumptions_note=(
+            "Por defecto todas las conversiones se tratan como capital operativo P2P (1.1.05). "
+            "Si falta soporte de compras previas del activo origen, el faltante se valora al BCV oficial VET del día; "
+            "cualquier operación ajena al P2P puede marcarse como Retiro del dueño (3.1.02) o Gasto (5.2.03)."
+        ),
+        items=resp_items,
+    )
 
 
 @router.post("/adjust-retroactive-costs")
@@ -3374,6 +4013,8 @@ async def import_binance_convert_file(
     imported_pairs = 0
     skipped_duplicates = 0
     skipped_invalid = 0
+    earliest_csv_ts: datetime | None = None
+    newly_inserted_in_ids: set[int] = set()
 
     for idx, r in enumerate(rows_dicts):
         status_val = (r.get("Estado") or r.get("Status") or "").upper()
@@ -3462,9 +4103,20 @@ async def import_binance_convert_file(
         )
         db.add_all([m_out, m_in])
         db.flush()
+        if m_in.id is not None:
+            newly_inserted_in_ids.add(int(m_in.id))
+        if earliest_csv_ts is None or ts_conv < earliest_csv_ts:
+            earliest_csv_ts = ts_conv
         eng.record_convert_pair(m_out, m_in, cost_ves=fifo_cost_total_ves, auto_commit=False)
         imported_pairs += 1
 
+    if earliest_csv_ts is not None:
+        _recompute_subsequent_convert_costs(
+            db,
+            uid,
+            earliest_csv_ts,
+            exclude_in_ids=newly_inserted_in_ids,
+        )
     db.commit()
     invalidate_ledger_cache(uid)
     return {

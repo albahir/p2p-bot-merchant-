@@ -25,7 +25,11 @@ from src.data.models import (
 )
 from src.data.repositories import JournalEntryRepository, _apply_user_scope
 from src.reporting.bcv_history_service import BCVHistoryService
-from src.reporting.islr_calculator import extract_wallet_unit_cost_ves, is_wallet_movement_pending
+from src.reporting.islr_calculator import (
+    extract_wallet_unit_cost_ves,
+    is_non_p2p_convert_deposit,
+    is_wallet_movement_pending,
+)
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot
 
 logger = logging.getLogger("accounting_engine")
@@ -225,6 +229,7 @@ class AccountingEngine:
             for m in wm_q.order_by(WalletMovement.timestamp.asc(), WalletMovement.id.asc()).all()
             if str(getattr(m, "status", "") or "").upper() in ("COMPLETED", "SUCCESS")
             and not is_wallet_movement_pending(m)
+            and not is_non_p2p_convert_deposit(m)
         ]
 
         bcv_map: dict[date, float] = {}
@@ -477,6 +482,85 @@ class AccountingEngine:
             lines,
             dt_utc,
             safe_ref,
+            eff_uid=eff_uid,
+            auto_commit=auto_commit,
+        )
+
+    def reclassify_convert_purpose(
+        self,
+        mov_out: WalletMovement,
+        mov_in: WalletMovement,
+        *,
+        previous_category: str,
+        new_category: str,
+        cost_ves: float,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Emite asiento compensatorio append-only SHA-256 al cambiar propósito de Convert sin mutar asientos previos."""
+        prev_cat = (previous_category or "OWN_TRANSFER").strip().upper()
+        next_cat = (new_category or "OWN_TRANSFER").strip().upper()
+        if prev_cat == next_cat:
+            return []
+        rounded_cost = round(max(0.0, float(cost_ves or 0.0)), 2)
+        if rounded_cost <= 0.0:
+            return []
+
+        eff_uid = (
+            self.user_id
+            if self.user_id is not None
+            else cast(int | None, getattr(mov_in, "user_id", None) or getattr(mov_out, "user_id", None))
+        )
+        to_asset = str(getattr(mov_in, "asset", "") or "USDT").upper()
+        to_amt = float(getattr(mov_in, "amount", 0.0) or 0.0)
+        mov_in_id = int(cast(int, getattr(mov_in, "id", 0) or 0))
+        adj_q = self.db.query(JournalEntry).filter(
+            JournalEntry.reference.like(f"CNV-ADJ-{mov_in_id}-%"),
+        )
+        if eff_uid is not None:
+            adj_q = adj_q.filter(JournalEntry.user_id == eff_uid)
+        existing_adj_cnt = adj_q.count()
+        adj_ref = f"CNV-ADJ-{mov_in_id}-{existing_adj_cnt + 1}"[:50]
+
+        def _acc_for_cat(cat: str) -> tuple[str, str]:
+            if cat == "OWNER_DRAW":
+                return ("3.1.02", "Cuenta Personal / Retiros del Dueño")
+            if cat == "BUSINESS_EXPENSE":
+                return ("5.2.03", "Gastos Operativos del Negocio (Cripto)")
+            return (self.ACCOUNT_USDT_ASSET, f"Activos Criptográficos - {to_asset}")
+
+        prev_code, prev_name = _acc_for_cat(prev_cat)
+        next_code, next_name = _acc_for_cat(next_cat)
+        if prev_code == next_code:
+            return []
+
+        raw_ts = cast(datetime | None, mov_in.timestamp) or cast(datetime | None, mov_out.timestamp) or datetime.now(UTC)
+        dt_utc = raw_ts.astimezone(UTC).replace(tzinfo=None) if raw_ts.tzinfo is not None else raw_ts
+        lines = [
+            {
+                "account_code": next_code,
+                "account_name": next_name,
+                "debit": rounded_cost,
+                "credit": 0.0,
+                "reference": adj_ref,
+                "description": (
+                    f"Reclasificación propósito Convert ({to_amt:.4f} {to_asset}): {prev_cat} -> {next_cat}"
+                ),
+            },
+            {
+                "account_code": prev_code,
+                "account_name": prev_name,
+                "debit": 0.0,
+                "credit": rounded_cost,
+                "reference": adj_ref,
+                "description": (
+                    f"Contrapartida propósito Convert ({to_amt:.4f} {to_asset}): {prev_cat} -> {next_cat}"
+                ),
+            },
+        ]
+        return self._append_journal_lines(
+            lines,
+            dt_utc,
+            adj_ref,
             eff_uid=eff_uid,
             auto_commit=auto_commit,
         )
@@ -2248,7 +2332,7 @@ class AccountingEngine:
         for m in wm_rows:
             if str(m.status or "").upper() not in ("COMPLETED", "SUCCESS"):
                 continue
-            if is_wallet_movement_pending(m):
+            if is_wallet_movement_pending(m) or is_non_p2p_convert_deposit(m):
                 continue
             m_asset = str(m.asset or "").strip().upper() or "USDT"
             m_type = str(m.movement_type or "").upper()
