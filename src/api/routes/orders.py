@@ -280,6 +280,11 @@ def sync_binance_orders(
                     db.delete(pending_row)
                 db.commit()
 
+    if uid is not None:
+        from src.api.routes.accounting import invalidate_ledger_cache
+
+        invalidate_ledger_cache(uid)
+
     parts = [f"Sincronización completada ({result.effective_days}d): {result.orders_inserted} nuevas órdenes"]
     if result.orders_updated > 0:
         parts.append(f"{result.orders_updated} actualizadas")
@@ -335,6 +340,11 @@ def upload_orders_file(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=result.error_message or "Error procesando archivo de órdenes.",
         )
+
+    if uid is not None:
+        from src.api.routes.accounting import invalidate_ledger_cache
+
+        invalidate_ledger_cache(uid)
 
     parts = [f"Archivo importado: {result.orders_inserted} órdenes completadas nuevas"]
     if result.orders_updated > 0:

@@ -395,6 +395,8 @@ def save_period_config(
         if payload.mark_closed is not None:
             row_obj.is_closed = bool(payload.mark_closed)
     db.commit()
+    if uid is not None:
+        invalidate_ledger_cache(uid)
 
     # Al cerrar el mes N, propagar automáticamente el saldo final hacia el mes N+1 si no tiene apertura manual
     if payload.mark_closed is True:
@@ -425,6 +427,8 @@ def save_period_config(
             next_obj.initial_banks_json = json.dumps(_canonicalize_bank_map(c_banks), ensure_ascii=False)
             next_obj.carried_from_period = period
             db.commit()
+        if uid is not None:
+            invalidate_ledger_cache(uid)
 
     return get_period_config(year=payload.year, month=payload.month, db=db, current_user=current_user)
 
@@ -1149,6 +1153,8 @@ def match_voucher_with_order(
 
     # Registrar partida doble contable
     entries = acct_engine.record_p2p_trade(order=order, voucher=voucher)
+    if uid is not None:
+        invalidate_ledger_cache(uid)
 
     return {
         "voucher_id": voucher.id,
@@ -1170,6 +1176,8 @@ def reconcile_orphan_vouchers_endpoint(
     ocr = BankReceiptOCR()
     count = ocr.reconcile_orphan_vouchers(db=db, tolerance_hours=tolerance_hours, user_id=uid)
     wallet_entries = AccountingEngine(db=db, user_id=uid).backfill_missing_wallet_entries()
+    if uid is not None:
+        invalidate_ledger_cache(uid)
     return {
         "status": "SUCCESS",
         "reconciled_count": count,
@@ -1322,6 +1330,8 @@ def create_manual_voucher(
         entries = acct_engine.record_p2p_trade(order=matched_order, voucher=saved_voucher)
     else:
         entries = acct_engine.record_unmatched_voucher(voucher=saved_voucher)
+    if uid is not None:
+        invalidate_ledger_cache(uid)
 
     return {
         "voucher_id": saved_voucher.id,
@@ -2001,6 +2011,8 @@ def create_wallet_movement(
     except Exception:
         db.rollback()
         raise
+    if uid is not None:
+        invalidate_ledger_cache(uid)
     return _serialize_wallet_movement(saved)
 
 
@@ -2096,6 +2108,8 @@ def classify_wallet_movement(
     except Exception:
         db.rollback()
         raise
+    if uid is not None:
+        invalidate_ledger_cache(uid)
     return _serialize_wallet_movement(row)
 
 
@@ -2111,6 +2125,8 @@ def adjust_retroactive_sell_costs(
     eng = AccountingEngine(db=db, user_id=uid)
     wallet_entries = eng.backfill_missing_wallet_entries(year=year, month=month)
     created = eng.reconcile_retroactive_sell_adjustments(year, month)
+    if uid is not None:
+        invalidate_ledger_cache(uid)
     return {
         "adjusted_entries": len(created),
         "wallet_entries_created": len(wallet_entries),
@@ -2133,6 +2149,8 @@ def backfill_wallet_entries_endpoint(
     scoped_month = month if scoped_year is not None else None
     eng = AccountingEngine(db=db, user_id=uid)
     created = eng.backfill_missing_wallet_entries(year=scoped_year, month=scoped_month)
+    if uid is not None:
+        invalidate_ledger_cache(uid)
     return {
         "success": True,
         "journal_entries_created": len(created),
@@ -2172,7 +2190,41 @@ def delete_wallet_movement(
     if row_ts is not None:
         dt_vet_del = (row_ts.replace(tzinfo=UTC) if row_ts.tzinfo is None else row_ts).astimezone(vet_tz)
         eng.reconcile_retroactive_sell_adjustments(dt_vet_del.year, dt_vet_del.month)
+    if uid is not None:
+        invalidate_ledger_cache(uid)
     return {"deleted": True, "id": movement_id}
+
+
+def _resolve_convert_fifo_cost_ves(
+    db: Session,
+    *,
+    uid: int | None,
+    from_asset: str,
+    from_amt: float,
+    ts_conv: datetime,
+) -> tuple[float, float]:
+    """Calcula el costo FIFO real disponible de `from_asset` hasta `ts_conv`, valorando faltante a BCV oficial."""
+    from src.data.repositories import OrderRepository
+    from src.reporting.tax_engine import FIFOCostMethod
+
+    repo = WalletMovementRepository(db, user_id=uid)
+    prior_orders = OrderRepository(db, user_id=uid).list_completed(end_date=ts_conv, user_id=uid)
+    prior_movs = repo.list_completed(end_date=ts_conv, user_id=uid)
+
+    fifo_sim = FIFOCostMethod()
+    fifo_sim.process_orders(
+        orders=prior_orders,
+        wallet_movements=prior_movs or None,
+        asset=from_asset,
+    )
+    fifo_cost_total_ves, rem_to_consume = FIFOCostMethod._consume_fifo_lots(fifo_sim.open_lots, from_amt)
+    if rem_to_consume > 1e-8:
+        vet_day = (ts_conv.replace(tzinfo=UTC) if ts_conv.tzinfo is None else ts_conv).astimezone(
+            timezone(timedelta(hours=-4))
+        ).date()
+        bcv_rem = BCVHistoryService(db, auto_commit=False).get_rate_for_date(vet_day) or 0.0
+        fifo_cost_total_ves += rem_to_consume * float(bcv_rem)
+    return round(fifo_cost_total_ves, 2), round(rem_to_consume, 8)
 
 
 @router.post("/wallet-movements/sync-binance-pay", response_model=SyncBinancePayResponse)
@@ -2552,8 +2604,6 @@ def sync_binance_pay_movements(
 
     # 3) Sincronizar Binance Convert History (/sapi/v1/convert/tradeFlow) en ventanas de 30 días
     try:
-        from src.reporting.tax_engine import _build_unified_timeline
-
         conv_eng = AccountingEngine(db=db, user_id=uid)
 
         conv_cursor = start_ms
@@ -2579,49 +2629,28 @@ def sync_binance_pay_movements(
                 if from_asset == to_asset:
                     continue
 
-                out_txid = f"CONVERT:{tran_id}:OUT"
-                in_txid = f"CONVERT:{tran_id}:IN"
+                out_txid = f"u{uid}:CONVERT:{tran_id}:OUT"[:128]
+                in_txid = f"u{uid}:CONVERT:{tran_id}:IN"[:128]
+                legacy_out_txid = f"CONVERT:{tran_id}:OUT"[:128]
                 exists_conv = (
                     db.query(WalletMovement)
-                    .filter(WalletMovement.user_id == uid, WalletMovement.txid == out_txid)
+                    .filter(
+                        WalletMovement.user_id == uid,
+                        WalletMovement.txid.in_([out_txid, legacy_out_txid]),
+                    )
                     .first()
                 )
                 if exists_conv is not None:
                     continue
 
                 ts_conv = datetime.fromtimestamp(create_ms / 1000.0, tz=UTC).replace(tzinfo=None)
-                # Calcular costo FIFO histórico disponible del activo origen hasta ts_conv
-                prior_orders = OrderRepository(db, user_id=uid).list_completed(end_date=ts_conv, user_id=uid)
-                prior_movs = repo.list_by_period(end_date=ts_conv, user_id=uid)
-                fifo_cost_total_ves = 0.0
-                rem_to_consume = from_amt
-                for _ev_dt, _prio, _idx, ev_kind, ev_obj in _build_unified_timeline(prior_orders, prior_movs):
-                    if ev_kind == "ORDER":
-                        o_asset = str(getattr(ev_obj, "asset", "USDT") or "USDT").upper()
-                        if o_asset != from_asset:
-                            continue
-                        t_type = str(getattr(ev_obj, "trade_type", "") or "").upper()
-                        c_amt = float(getattr(ev_obj, "crypto_amount", 0.0) or 0.0)
-                        f_amt = float(getattr(ev_obj, "fiat_amount", 0.0) or 0.0)
-                        if t_type == "BUY" and c_amt > 0 and rem_to_consume > 1e-8:
-                            take = min(rem_to_consume, c_amt)
-                            fifo_cost_total_ves += take * (f_amt / c_amt)
-                            rem_to_consume -= take
-                    elif ev_kind == "MOVEMENT":
-                        m_asset = str(getattr(ev_obj, "asset", "USDT") or "USDT").upper()
-                        if m_asset != from_asset:
-                            continue
-                        m_type = str(getattr(ev_obj, "movement_type", "") or "").upper()
-                        m_amt = float(getattr(ev_obj, "amount", 0.0) or 0.0)
-                        u_cost = float(getattr(ev_obj, "unit_cost_ves", 0.0) or 0.0)
-                        if m_type == "DEPOSIT" and m_amt > 0 and u_cost > 0 and rem_to_consume > 1e-8:
-                            take = min(rem_to_consume, m_amt)
-                            fifo_cost_total_ves += take * u_cost
-                            rem_to_consume -= take
-
-                if fifo_cost_total_ves <= 0.0:
-                    bcv_conv = BCVHistoryService(db).get_rate_for_date(ts_conv.date()) or 0.0
-                    fifo_cost_total_ves = from_amt * float(bcv_conv)
+                fifo_cost_total_ves, _ = _resolve_convert_fifo_cost_ves(
+                    db,
+                    uid=uid,
+                    from_asset=from_asset,
+                    from_amt=from_amt,
+                    ts_conv=ts_conv,
+                )
 
                 src_unit_ves = round(fifo_cost_total_ves / from_amt, 8) if from_amt > 0 else 0.0
                 dst_unit_ves = round(fifo_cost_total_ves / to_amt, 8) if to_amt > 0 else 0.0
@@ -2636,11 +2665,11 @@ def sync_binance_pay_movements(
                     txid=out_txid,
                     address=f"CONVERT->{to_asset}",
                     note=f"Conversión Binance Convert {from_amt:g} {from_asset} -> {to_amt:g} {to_asset}",
-                    status="Completed",
+                    status="COMPLETED",
                     classification_status="CLASSIFIED",
                     fiscal_category="OWN_TRANSFER",
                     igtf_applicable=False,
-                    unit_cost_ves=src_unit_ves,
+                    unit_cost_ves=Decimal(str(src_unit_ves)),
                     timestamp=ts_conv,
                 )
                 m_in = WalletMovement(
@@ -2653,21 +2682,26 @@ def sync_binance_pay_movements(
                     txid=in_txid,
                     address=f"CONVERT<-{from_asset}",
                     note=f"Conversión Binance Convert {from_amt:g} {from_asset} -> {to_amt:g} {to_asset}",
-                    status="Completed",
+                    status="COMPLETED",
                     classification_status="CLASSIFIED",
                     fiscal_category="OWN_TRANSFER",
                     igtf_applicable=False,
-                    unit_cost_ves=dst_unit_ves,
-                    timestamp=ts_conv,
+                    unit_cost_ves=Decimal(str(dst_unit_ves)),
+                    timestamp=ts_conv + timedelta(milliseconds=1),
                 )
                 db.add_all([m_out, m_in])
                 db.flush()
-                conv_eng.record_wallet_movement(m_out, unit_cost_ves=src_unit_ves, fifo_cost_ves=fifo_cost_total_ves)
-                conv_eng.record_wallet_movement(m_in, unit_cost_ves=dst_unit_ves)
+                conv_eng.record_convert_pair(
+                    m_out,
+                    m_in,
+                    cost_ves=fifo_cost_total_ves,
+                    auto_commit=False,
+                )
             conv_cursor = conv_chunk_end + 1
         db.commit()
     except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
         pass
+    invalidate_ledger_cache(uid)
 
     return SyncBinancePayResponse(
         success=True,
@@ -2867,8 +2901,7 @@ def convert_crypto_movement(
         saved_out = repo.create(mov_out, auto_commit=False)
         saved_in = repo.create(mov_in, auto_commit=False)
         db.flush()
-        eng.record_wallet_movement(saved_out, unit_cost_ves=round(historical_cost_ves / float(payload.from_amount), 8), auto_commit=False)
-        eng.record_wallet_movement(saved_in, unit_cost_ves=implied_unit_cost_ves, auto_commit=False)
+        eng.record_convert_pair(saved_out, saved_in, cost_ves=historical_cost_ves, auto_commit=False)
         db.flush()
         eng.reconcile_retroactive_sell_adjustments(dt_vet_saved.year, dt_vet_saved.month, auto_commit=False)
         db.commit()
@@ -2877,6 +2910,8 @@ def convert_crypto_movement(
     except Exception:
         db.rollback()
         raise
+    if uid is not None:
+        invalidate_ledger_cache(uid)
 
     return ConvertCryptoResponse(
         withdrawal=_serialize_wallet_movement(saved_out),
@@ -2941,16 +2976,29 @@ async def import_binance_convert_file(
         except ValueError:
             return 0.0, ""
 
-    def _parse_dt(cell: str) -> datetime | None:
+    def _parse_dt(cell: str, *, is_local_vet: bool) -> datetime | None:
         clean = cell.strip()
+        if not clean:
+            return None
+        try:
+            iso_dt = datetime.fromisoformat(clean)
+            if iso_dt.tzinfo is not None:
+                return iso_dt.astimezone(UTC).replace(tzinfo=None)
+            if is_local_vet:
+                return iso_dt.replace(tzinfo=timezone(timedelta(hours=-4))).astimezone(UTC).replace(tzinfo=None)
+            return iso_dt
+        except ValueError:
+            pass
         for fmt in ("%d/%m/%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M"):
             try:
-                return datetime.strptime(clean, fmt)
+                parsed = datetime.strptime(clean, fmt)
+                if is_local_vet:
+                    return parsed.replace(tzinfo=timezone(timedelta(hours=-4))).astimezone(UTC).replace(tzinfo=None)
+                return parsed
             except ValueError:
                 continue
         return None
 
-    repo = WalletMovementRepository(db, user_id=uid)
     eng = AccountingEngine(db, user_id=uid)
     imported_pairs = 0
     skipped_duplicates = 0
@@ -2964,11 +3012,14 @@ async def import_binance_convert_file(
 
         sell_raw = r.get("Vender") or r.get("Sell") or r.get("From") or ""
         buy_raw = r.get("Comprar") or r.get("Buy") or r.get("To") or ""
-        time_raw = r.get("Hora") or r.get("Date(UTC)") or r.get("Time") or r.get("Fecha actualizada") or ""
+        utc_time_raw = r.get("Date(UTC)") or r.get("UTC_Time") or ""
+        local_time_raw = r.get("Hora") or r.get("Time") or r.get("Fecha actualizada") or ""
+        time_raw = utc_time_raw or local_time_raw
+        is_local_vet = not bool(utc_time_raw)
 
         from_amt, from_asset = _parse_amt_asset(sell_raw)
         to_amt, to_asset = _parse_amt_asset(buy_raw)
-        ts_conv = _parse_dt(time_raw)
+        ts_conv = _parse_dt(time_raw, is_local_vet=is_local_vet)
 
         if from_amt <= 0 or to_amt <= 0 or not from_asset or not to_asset or from_asset == to_asset or ts_conv is None:
             skipped_invalid += 1
@@ -2992,20 +3043,13 @@ async def import_binance_convert_file(
             skipped_duplicates += 1
             continue
 
-        from src.reporting.tax_engine import FIFOCostMethod
-
-        prior_orders = OrderRepository(db, user_id=uid).list_completed(end_date=ts_conv, user_id=uid)
-        prior_movs = repo.list_by_period(end_date=ts_conv, user_id=uid)
-        fifo_sim = FIFOCostMethod()
-        fifo_sim.process_orders(
-            orders=prior_orders,
-            wallet_movements=prior_movs,
-            asset=from_asset,
+        fifo_cost_total_ves, _ = _resolve_convert_fifo_cost_ves(
+            db,
+            uid=uid,
+            from_asset=from_asset,
+            from_amt=from_amt,
+            ts_conv=ts_conv,
         )
-        fifo_cost_total_ves, rem_to_consume = FIFOCostMethod._consume_fifo_lots(fifo_sim.open_lots, from_amt)
-        if rem_to_consume > 1e-8:
-            bcv_rem = BCVHistoryService(db).get_rate_for_date(ts_conv.date()) or 0.0
-            fifo_cost_total_ves += rem_to_consume * float(bcv_rem)
 
         src_unit_ves = round(fifo_cost_total_ves / from_amt, 8)
         dst_unit_ves = round(fifo_cost_total_ves / to_amt, 8)
@@ -3018,14 +3062,14 @@ async def import_binance_convert_file(
             amount=round(from_amt, 8),
             fee=0.0,
             network="BINANCE_CONVERT",
-            txid=f"CONVERT:{tag_id}:OUT",
+            txid=f"u{uid}:CONVERT:{tag_id}:OUT"[:128],
             address=f"CONVERT->{to_asset}",
             note=f"Conversión Binance Convert (CSV) {from_amt:g} {from_asset} -> {to_amt:g} {to_asset}",
-            status="Completed",
+            status="COMPLETED",
             classification_status="CLASSIFIED",
             fiscal_category="OWN_TRANSFER",
             igtf_applicable=False,
-            unit_cost_ves=src_unit_ves,
+            unit_cost_ves=Decimal(str(src_unit_ves)),
             timestamp=ts_conv,
         )
         m_in = WalletMovement(
@@ -3035,23 +3079,23 @@ async def import_binance_convert_file(
             amount=round(to_amt, 8),
             fee=0.0,
             network="BINANCE_CONVERT",
-            txid=f"CONVERT:{tag_id}:IN",
+            txid=f"u{uid}:CONVERT:{tag_id}:IN"[:128],
             address=f"CONVERT<-{from_asset}",
             note=f"Conversión Binance Convert (CSV) {from_amt:g} {from_asset} -> {to_amt:g} {to_asset}",
-            status="Completed",
+            status="COMPLETED",
             classification_status="CLASSIFIED",
             fiscal_category="OWN_TRANSFER",
             igtf_applicable=False,
-            unit_cost_ves=dst_unit_ves,
-            timestamp=ts_conv,
+            unit_cost_ves=Decimal(str(dst_unit_ves)),
+            timestamp=ts_conv + timedelta(milliseconds=1),
         )
         db.add_all([m_out, m_in])
         db.flush()
-        eng.record_wallet_movement(m_out, unit_cost_ves=src_unit_ves, fifo_cost_ves=fifo_cost_total_ves)
-        eng.record_wallet_movement(m_in, unit_cost_ves=dst_unit_ves)
+        eng.record_convert_pair(m_out, m_in, cost_ves=fifo_cost_total_ves, auto_commit=False)
         imported_pairs += 1
 
     db.commit()
+    invalidate_ledger_cache(uid)
     return {
         "imported_conversions": imported_pairs,
         "skipped_duplicates": skipped_duplicates,
@@ -3060,9 +3104,21 @@ async def import_binance_convert_file(
 
 def _detect_binance_history_format(headers: list[str], filename: str = "") -> str | None:
     norm = {h.strip().lower() for h in headers if h}
-    if {"tarifa", "id de transacción (txid)", "cantidad"}.issubset(norm) or {
-        "transaction fee", "txid", "amount"
-    }.issubset(norm):
+    has_fee_col = bool(
+        norm
+        & {
+            "tarifa",
+            "transaction fee",
+            "comisión de transacción",
+            "comision de transaccion",
+            "comisión",
+            "comision",
+            "fee",
+        }
+    )
+    if has_fee_col and (
+        {"id de transacción (txid)", "cantidad"}.issubset(norm) or {"txid", "amount"}.issubset(norm)
+    ):
         return "WITHDRAWALS"
     if {"id de transacción (txid)", "cantidad", "dirección"}.issubset(norm) or {
         "txid", "amount", "address"
@@ -3092,7 +3148,7 @@ async def import_wallet_history_file(
     filename = (file.filename or "").lower()
     rows: list[dict[str, Any]] = []
     headers: list[str] = []
-    if filename.endswith(".xlsx") or filename.endswith(".xls"):
+    if filename.endswith((".xlsx", ".xls")):
         import openpyxl
         wb = openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
         ws = wb.active
@@ -3110,82 +3166,172 @@ async def import_wallet_history_file(
     if not file_type:
         raise HTTPException(status_code=400, detail="Formato CSV/XLSX de Binance no reconocido.")
 
-    uid = current_user.id
+    uid = int(cast(Any, current_user.id)) if current_user and current_user.id is not None else None
     repo = WalletMovementRepository(db, user_id=uid)
-    imported_movements = skipped_duplicates = skipped_invalid = 0
+    imported_movements = skipped_duplicates = skipped_invalid = skipped_convert = 0
+
+    def _parse_hist_ts(raw_str: str, *, assume_vet: bool) -> datetime:
+        clean_s = raw_str.strip()
+        dt: datetime | None = None
+        try:
+            dt = datetime.fromisoformat(clean_s)
+        except ValueError:
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    dt = datetime.strptime(clean_s, fmt)
+                    break
+                except ValueError:
+                    continue
+        if dt is None:
+            raise ValueError(f"Fecha inválida: {clean_s}")
+        if dt.tzinfo is not None:
+            return dt.astimezone(UTC).replace(tzinfo=None)
+        if assume_vet:
+            return dt.replace(tzinfo=timezone(timedelta(hours=-4))).astimezone(UTC).replace(tzinfo=None)
+        return dt
+
+    def _pick(row_map: dict[str, Any], *keys: str) -> str:
+        for k in keys:
+            val = row_map.get(k)
+            if val is not None and str(val).strip() != "":
+                return str(val).strip()
+        return ""
 
     for row in rows:
         try:
+            rci = {str(k or "").strip().lower(): v for k, v in row.items()}
+
             if file_type in ("WITHDRAWALS", "DEPOSITS"):
-                st = str(row.get("Estado") or row.get("Status") or "").strip().lower()
+                st = _pick(rci, "estado", "status").lower()
                 if st and st not in ("completed", "completado", "success", "éxito", "exito"):
                     skipped_invalid += 1
                     continue
-                raw_ts = str(row.get("Hora") or row.get("Date(UTC)") or "").strip()
-                asset = str(row.get("Moneda") or row.get("Coin") or "USDT").strip().upper()
-                network = str(row.get("Red") or row.get("Network") or "BINANCE").strip().upper()
-                amount_val = abs(Decimal(str(row.get("Cantidad") or row.get("Amount") or "0").replace(",", "")))
-                fee_val = abs(Decimal(str(row.get("Tarifa") or row.get("Transaction Fee") or "0").replace(",", ""))) if file_type == "WITHDRAWALS" else Decimal("0")
-                address = str(row.get("Dirección") or row.get("Address") or "").strip()
-                txid = str(row.get("ID de transacción (TXID)") or row.get("TXID") or "").strip()
+                utc_raw = _pick(rci, "date(utc)", "utc_time")
+                local_raw = _pick(rci, "hora")
+                raw_ts = utc_raw or local_raw
+                asset = (_pick(rci, "moneda", "coin") or "USDT").upper()[:20]
+                network = (_pick(rci, "red", "network") or "BINANCE").upper()[:30]
+                amount_val = abs(float((_pick(rci, "cantidad", "amount") or "0").replace(",", "")))
+                fee_val = (
+                    abs(
+                        float(
+                            (
+                                _pick(
+                                    rci,
+                                    "tarifa",
+                                    "transaction fee",
+                                    "comisión de transacción",
+                                    "comision de transaccion",
+                                    "comisión",
+                                    "comision",
+                                    "fee",
+                                )
+                                or "0"
+                            ).replace(",", "")
+                        )
+                    )
+                    if file_type == "WITHDRAWALS"
+                    else 0.0
+                )
+                address = _pick(rci, "dirección", "address")
+                txid = _pick(rci, "id de transacción (txid)", "txid")
                 if not raw_ts or amount_val <= 0:
                     skipped_invalid += 1
                     continue
-                ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone(timedelta(hours=-4)))
-                direction = "OUT" if file_type == "WITHDRAWALS" else "IN"
-                ext_id = txid or f"{file_type}:{asset}:{raw_ts}:{amount_val}"
-                if repo.exists_by_txid(ext_id):
+                ts_utc = _parse_hist_ts(raw_ts, assume_vet=not bool(utc_raw))
+                m_type = "WITHDRAWAL" if file_type == "WITHDRAWALS" else "DEPOSIT"
+                prefix = "WDR" if m_type == "WITHDRAWAL" else "DEP"
+                base_id = txid or f"{file_type}:{asset}:{raw_ts}:{amount_val}"
+                ext_id = f"u{uid or 0}:{prefix}:{base_id}"[:128]
+                if repo.get_by_txid(ext_id, user_id=uid) is not None or (
+                    txid and repo.get_by_txid(txid[:128], user_id=uid) is not None
+                ):
                     skipped_duplicates += 1
                     continue
-                repo.create(
-                    timestamp=ts, direction=direction, channel=network, asset=asset,
-                    amount=float(amount_val), network_fee=float(fee_val),
-                    counterparty=address[:120] if address else f"{file_type} {network}",
-                    note=f"Importado CSV Binance ({file_type}) - {network}",
-                    txid=ext_id, status="PENDING_CLASSIFICATION",
+                mov = WalletMovement(
+                    user_id=uid,
+                    movement_type=m_type,
+                    asset=asset,
+                    amount=round(amount_val, 8),
+                    fee=round(fee_val, 8),
+                    network=network,
+                    txid=ext_id,
+                    address=address[:128] if address else f"{file_type} {network}"[:128],
+                    note=f"Importado CSV Binance ({file_type}) - {network}"[:255],
+                    status="COMPLETED",
+                    classification_status="PENDING",
+                    fiscal_category=None,
+                    igtf_applicable=False,
+                    unit_cost_ves=None,
+                    timestamp=ts_utc,
                 )
+                repo.create(mov, auto_commit=False)
                 imported_movements += 1
             else:
-                op = str(row.get("Operación") or row.get("Operation") or "").strip().lower()
+                op = _pick(rci, "operación", "operation").lower()
                 if any(k in op for k in ("p2p", "c2c", "transfer between", "transferencia entre")):
                     skipped_invalid += 1
                     continue
-                if not any(k in op for k in ("deposit", "depósito", "deposito", "withdraw", "retiro", "convert", "conversión")):
+                if any(k in op for k in ("convert", "conversión", "conversion")):
+                    # Las conversiones requieren par OUT/IN y arrastre FIFO (usar Importar Convert o Sync API).
+                    skipped_convert += 1
+                    continue
+                if not any(k in op for k in ("deposit", "depósito", "deposito", "withdraw", "retiro")):
                     skipped_invalid += 1
                     continue
-                raw_ts = str(row.get("Hora") or row.get("UTC_Time") or "").strip()
-                asset = str(row.get("Moneda") or row.get("Coin") or "USDT").strip().upper()
-                change_val = Decimal(str(row.get("Cambiar") or row.get("Change") or "0").replace(",", ""))
-                remark = str(row.get("Comentario") or row.get("Remark") or "").strip()
+                utc_raw = _pick(rci, "utc_time", "date(utc)")
+                local_raw = _pick(rci, "hora")
+                raw_ts = utc_raw or local_raw
+                asset = (_pick(rci, "moneda", "coin") or "USDT").upper()[:20]
+                change_val = float((_pick(rci, "cambiar", "change") or "0").replace(",", ""))
+                remark = _pick(rci, "comentario", "remark")
                 if not raw_ts or change_val == 0:
                     skipped_invalid += 1
                     continue
-                ts = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone(timedelta(hours=-4)))
-                ext_id = f"TXHIST:{asset}:{raw_ts}:{change_val}:{op[:20]}"
-                if repo.exists_by_txid(ext_id):
+                ts_utc = _parse_hist_ts(raw_ts, assume_vet=not bool(utc_raw))
+                ext_id = f"u{uid or 0}:TXHIST:{asset}:{raw_ts}:{change_val}:{op[:20]}"[:128]
+                if repo.get_by_txid(ext_id, user_id=uid) is not None:
                     skipped_duplicates += 1
                     continue
-                repo.create(
-                    timestamp=ts, direction="IN" if change_val > 0 else "OUT",
-                    channel="BINANCE_HISTORY", asset=asset, amount=float(abs(change_val)),
-                    network_fee=0.0, counterparty=remark[:120] if remark else op.title(),
-                    note=f"Historial Transacciones ({op})", txid=ext_id, status="PENDING_CLASSIFICATION",
+                m_type = "DEPOSIT" if change_val > 0 else "WITHDRAWAL"
+                mov = WalletMovement(
+                    user_id=uid,
+                    movement_type=m_type,
+                    asset=asset,
+                    amount=round(abs(change_val), 8),
+                    fee=0.0,
+                    network="BINANCE_HISTORY",
+                    txid=ext_id,
+                    address=remark[:128] if remark else op.title()[:128],
+                    note=f"Historial Transacciones ({op})"[:255],
+                    status="COMPLETED",
+                    classification_status="PENDING",
+                    fiscal_category=None,
+                    igtf_applicable=False,
+                    unit_cost_ves=None,
+                    timestamp=ts_utc,
                 )
+                repo.create(mov, auto_commit=False)
                 imported_movements += 1
-        except Exception:
+        except (ValueError, TypeError, ArithmeticError):
             skipped_invalid += 1
 
     db.commit()
-    invalidate_ledger_cache(uid)
+    if uid is not None:
+        invalidate_ledger_cache(uid)
+    warnings: list[str] = []
+    if skipped_convert > 0:
+        warnings.append(
+            f"Se omitieron {skipped_convert} fila(s) de Convert en Transacciones para preservar el arrastre FIFO; "
+            "impórtalas vía 'Sincronizar Binance' o 'Importar Convert CSV'."
+        )
     return {
         "detected_type": file_type,
         "imported_movements": imported_movements,
         "skipped_duplicates": skipped_duplicates,
         "skipped_invalid": skipped_invalid,
+        "skipped_convert": skipped_convert,
+        "warnings": warnings,
     }
 
 
@@ -3202,6 +3348,7 @@ def get_islr_projection(
     retentions_ves: float = Query(default=0.0, ge=0.0),
     missing_cost_basis_qty: float = Query(default=0.0, ge=0.0),
     bank_reconciled: bool = Query(default=True),
+    period_days: int | None = Query(default=None, ge=1, le=3660),
 ) -> dict[str, Any]:
     """Proyección orientativa de ISLR (Venezuela, ordinarios) en UT y Bs."""
     from src.core.islr_calculator import calculate_islr_projection
@@ -3216,5 +3363,6 @@ def get_islr_projection(
         retentions_ves=retentions_ves,
         missing_cost_basis_qty=missing_cost_basis_qty,
         bank_reconciled=bank_reconciled,
+        period_days=period_days,
     )
     return result.to_dict()

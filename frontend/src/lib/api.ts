@@ -2594,6 +2594,9 @@ export interface IslrProjection {
   effective_rate_pct: number;
   is_preliminary: boolean;
   warnings: string[];
+  period_days?: number | null;
+  annualized_net_profit_ves?: number | null;
+  annualized_estimated_tax_ves?: number | null;
 }
 
 export async function getIslrProjection(params: {
@@ -2606,6 +2609,7 @@ export async function getIslrProjection(params: {
   retentions_ves?: number;
   missing_cost_basis_qty?: number;
   bank_reconciled?: boolean;
+  period_days?: number;
 }): Promise<IslrProjection> {
   const qs = new URLSearchParams();
   Object.entries(params).forEach(([k, v]) => {

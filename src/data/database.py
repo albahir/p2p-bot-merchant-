@@ -175,6 +175,7 @@ def init_db() -> None:
                 )
 
     for backfill_sql in (
+        "UPDATE wallet_movements SET status = 'COMPLETED' WHERE UPPER(status) = 'COMPLETED' AND status != 'COMPLETED'",
         "UPDATE wallet_movements SET classification_status = 'CLASSIFIED' WHERE classification_status IS NULL",
         "UPDATE wallet_movements SET igtf_applicable = FALSE WHERE igtf_applicable IS NULL",
         (

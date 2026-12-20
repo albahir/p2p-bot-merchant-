@@ -8,7 +8,7 @@ así como la consolidación mensual del Libro Mayor con saldos iniciales y final
 import calendar
 import hashlib
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
@@ -75,6 +75,7 @@ class LiveBalanceSummary:
     other_inflow_usdt: float = 0.0
     other_outflow_usdt: float = 0.0
     p2p_fee_usdt: float = 0.0
+    crypto_balances_by_asset: dict[str, float] = field(default_factory=dict)
 
 
 
@@ -399,6 +400,80 @@ class AccountingEngine:
             "Retiro / Salida USDT",
         )
 
+    def record_convert_pair(
+        self,
+        mov_out: WalletMovement,
+        mov_in: WalletMovement,
+        *,
+        cost_ves: float,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Asienta conversión interna entre criptoactivos como reclasificación dentro de 1.1.05 (sin duplicar ni tocar 3.1.01/3.1.02)."""
+        eff_uid = (
+            self.user_id
+            if self.user_id is not None
+            else cast(int | None, getattr(mov_in, "user_id", None) or getattr(mov_out, "user_id", None))
+        )
+        rounded_cost = round(max(0.0, float(cost_ves or 0.0)), 2)
+        if rounded_cost <= 0.0:
+            return []
+
+        raw_tx_in = str(getattr(mov_in, "txid", "") or "").strip()
+        base_ref = raw_tx_in[:-3] if raw_tx_in.endswith(":IN") else (raw_tx_in or f"CONVERT:{getattr(mov_in, 'id', 0)}")
+        safe_ref = base_ref[:50]
+        ref_candidates = list(
+            dict.fromkeys([
+                safe_ref,
+                *self._wallet_movement_ref_candidates(mov_in),
+                *self._wallet_movement_ref_candidates(mov_out),
+            ])
+        )
+        existing_q = self.db.query(JournalEntry).filter(
+            JournalEntry.reference.in_(ref_candidates),
+            JournalEntry.account_code == self.ACCOUNT_USDT_ASSET,
+        )
+        existing_rows = list(_apply_user_scope(self.db, existing_q, JournalEntry, eff_uid).all())
+        if existing_rows:
+            return existing_rows
+
+        from_asset = str(getattr(mov_out, "asset", "") or "CRYPTO").upper()
+        to_asset = str(getattr(mov_in, "asset", "") or "USDT").upper()
+        from_amt = float(getattr(mov_out, "amount", 0.0) or 0.0)
+        to_amt = float(getattr(mov_in, "amount", 0.0) or 0.0)
+
+        raw_ts = cast(datetime | None, mov_in.timestamp) or cast(datetime | None, mov_out.timestamp) or datetime.now(UTC)
+        dt_utc = raw_ts.astimezone(UTC).replace(tzinfo=None) if raw_ts.tzinfo is not None else raw_ts
+
+        lines = [
+            {
+                "account_code": self.ACCOUNT_USDT_ASSET,
+                "account_name": f"Activos Criptográficos - {to_asset}",
+                "debit": rounded_cost,
+                "credit": 0.0,
+                "reference": safe_ref,
+                "description": (
+                    f"Reclasificación Convert entrada ({to_amt:.4f} {to_asset} <- {from_amt:.4f} {from_asset})"
+                ),
+            },
+            {
+                "account_code": self.ACCOUNT_USDT_ASSET,
+                "account_name": f"Activos Criptográficos - {from_asset}",
+                "debit": 0.0,
+                "credit": rounded_cost,
+                "reference": safe_ref,
+                "description": (
+                    f"Reclasificación Convert salida ({from_amt:.4f} {from_asset} -> {to_amt:.4f} {to_asset})"
+                ),
+            },
+        ]
+        return self._append_journal_lines(
+            lines,
+            dt_utc,
+            safe_ref,
+            eff_uid=eff_uid,
+            auto_commit=auto_commit,
+        )
+
     def record_wallet_movement(
         self,
         movement: WalletMovement,
@@ -410,11 +485,42 @@ class AccountingEngine:
         auto_commit: bool = True,
     ) -> list[JournalEntry]:
         """Asienta en Libro Diario (1.1.05 <-> contrapartida fiscal) los movimientos USDT ya clasificados."""
-        if str(getattr(movement, "asset", "") or "").upper() != "USDT":
-            return []
         if str(getattr(movement, "status", "") or "").upper() not in ("COMPLETED", "SUCCESS"):
             return []
         if is_wallet_movement_pending(movement):
+            return []
+
+        if str(getattr(movement, "network", "") or "").upper() == "BINANCE_CONVERT":
+            if str(getattr(movement, "movement_type", "") or "").upper() == "WITHDRAWAL":
+                return []
+            raw_tx = str(getattr(movement, "txid", "") or "").strip()
+            out_candidates = []
+            if raw_tx.endswith(":IN"):
+                out_candidates.append(raw_tx[:-3] + ":OUT")
+            if ":CNV-IN:" in raw_tx:
+                out_candidates.append(raw_tx.replace(":CNV-IN:", ":CNV-OUT:"))
+            mov_out = None
+            if out_candidates:
+                out_q = self.db.query(WalletMovement).filter(WalletMovement.txid.in_(out_candidates))
+                mov_out = _apply_user_scope(
+                    self.db,
+                    out_q,
+                    WalletMovement,
+                    self.user_id if self.user_id is not None else cast(int | None, movement.user_id),
+                ).first()
+            if mov_out is not None:
+                eff_uc = float(unit_cost_ves or getattr(movement, "unit_cost_ves", 0.0) or 0.0)
+                total_conv_cost = round(float(movement.amount or 0.0) * eff_uc, 2)
+                if total_conv_cost > 0.0:
+                    return self.record_convert_pair(
+                        mov_out,
+                        movement,
+                        cost_ves=total_conv_cost,
+                        auto_commit=auto_commit,
+                    )
+            return []
+
+        if str(getattr(movement, "asset", "") or "").upper() != "USDT":
             return []
 
         eff_uid = self.user_id if self.user_id is not None else cast(int | None, movement.user_id)
@@ -2019,19 +2125,25 @@ class AccountingEngine:
         inflow_usdt = 0.0
         outflow_usdt = 0.0
         p2p_crypto_fees = 0.0
+        asset_balances: dict[str, float] = {"USDT": init_usdt}
         for o in orders:
-            if str(getattr(o, "asset", "USDT") or "USDT").upper() != "USDT":
-                continue
+            o_asset = str(getattr(o, "asset", "USDT") or "USDT").strip().upper() or "USDT"
             t_type = getattr(o, "trade_type", getattr(o, "order_type", ""))
             c_amount = float(getattr(o, "crypto_amount", getattr(o, "amount_crypto", 0.0)))
             f_crypto = float(getattr(o, "fee_crypto", 0.0) or 0.0)
+            if t_type == "BUY":
+                asset_balances[o_asset] = asset_balances.get(o_asset, 0.0) + max(0.0, c_amount - f_crypto)
+            elif t_type == "SELL":
+                asset_balances[o_asset] = asset_balances.get(o_asset, 0.0) - c_amount - f_crypto
+            if o_asset != "USDT":
+                continue
             p2p_crypto_fees += f_crypto
             if t_type == "BUY":
                 inflow_usdt += c_amount
             elif t_type == "SELL":
                 outflow_usdt += c_amount
 
-        # 1b. Movimientos Cripto no-P2P (Binance Pay / Binance ID / Depósitos / Retiros)
+        # 1b. Movimientos Cripto no-P2P (Binance Pay / Binance ID / Depósitos / Retiros / Convert)
         wm_q = self.db.query(WalletMovement).filter(
             WalletMovement.timestamp.between(start_date, end_date),
         )
@@ -2039,19 +2151,30 @@ class AccountingEngine:
         other_inflow_usdt = 0.0
         other_outflow_usdt = 0.0
         for m in wm_rows:
-            if str(m.asset or "").upper() != "USDT":
-                continue
             if str(m.status or "").upper() not in ("COMPLETED", "SUCCESS"):
                 continue
             if is_wallet_movement_pending(m):
                 continue
+            m_asset = str(m.asset or "").strip().upper() or "USDT"
             m_type = str(m.movement_type or "").upper()
             amt = float(m.amount or 0.0)
             fee_amt = float(m.fee or 0.0)
             if m_type == "DEPOSIT":
+                asset_balances[m_asset] = asset_balances.get(m_asset, 0.0) + amt
+            elif m_type == "WITHDRAWAL":
+                asset_balances[m_asset] = asset_balances.get(m_asset, 0.0) - (amt + fee_amt)
+            if m_asset != "USDT":
+                continue
+            if m_type == "DEPOSIT":
                 other_inflow_usdt += amt
             elif m_type == "WITHDRAWAL":
                 other_outflow_usdt += amt + fee_amt
+
+        crypto_balances_clean = {
+            k: round(v, 6)
+            for k, v in sorted(asset_balances.items())
+            if abs(v) > 1e-8 or k == "USDT"
+        }
 
         theoretical_usdt = round(
             init_usdt + inflow_usdt + other_inflow_usdt - outflow_usdt - other_outflow_usdt - p2p_crypto_fees,
@@ -2158,4 +2281,5 @@ class AccountingEngine:
             other_inflow_usdt=round(other_inflow_usdt, 2),
             other_outflow_usdt=round(other_outflow_usdt, 2),
             p2p_fee_usdt=round(p2p_crypto_fees, 4),
+            crypto_balances_by_asset=crypto_balances_clean,
         )

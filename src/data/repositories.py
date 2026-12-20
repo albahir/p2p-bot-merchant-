@@ -359,7 +359,7 @@ class WalletMovementRepository:
     ) -> list[WalletMovement]:
         uid = user_id if user_id is not None else self.user_id
         query = self.db.query(WalletMovement).filter(
-            WalletMovement.status.in_(["COMPLETED", "SUCCESS"]),
+            func.upper(WalletMovement.status).in_(["COMPLETED", "SUCCESS"]),
             or_(
                 WalletMovement.classification_status == "CLASSIFIED",
                 WalletMovement.classification_status.is_(None),

@@ -152,13 +152,21 @@ export default function OrdersPage() {
       setIslrProjection(null);
       return;
     }
+    let periodDays: number | undefined;
+    if (dateFrom && dateTo) {
+      const ms = new Date(`${dateTo}T00:00:00Z`).getTime() - new Date(`${dateFrom}T00:00:00Z`).getTime();
+      if (Number.isFinite(ms) && ms >= 0) {
+        periodDays = Math.max(1, Math.round(ms / 86_400_000) + 1);
+      }
+    }
     let cancelled = false;
     getIslrProjection({
       net_profit_ves: netProfit,
       taxpayer_type: "NATURAL",
       ut_value_ves: 43,
-      missing_cost_basis_qty: fiscalSummary?.has_missing_cost_basis ? 1 : 0,
+      missing_cost_basis_qty: fiscalSummary?.uncovered_usdt ?? (fiscalSummary?.has_missing_cost_basis ? 1 : 0),
       bank_reconciled: Boolean((fiscalSummary?.bank_fees_ves ?? 0) > 0),
+      period_days: periodDays,
     })
       .then((res) => {
         if (!cancelled) setIslrProjection(res);
@@ -172,7 +180,10 @@ export default function OrdersPage() {
   }, [
     fiscalSummary?.net_profit_ves,
     fiscalSummary?.has_missing_cost_basis,
+    fiscalSummary?.uncovered_usdt,
     fiscalSummary?.bank_fees_ves,
+    dateFrom,
+    dateTo,
   ]);
 
   const [loading, setLoading] = useState<boolean>(!initialOrdersRes);
@@ -885,6 +896,11 @@ export default function OrdersPage() {
                       maximumFractionDigits: 2,
                     })}{" "}
                     UT · {islrProjection.rate_pct}%
+                    {islrProjection.annualized_estimated_tax_ves != null &&
+                      islrProjection.annualized_estimated_tax_ves > 0 &&
+                      islrProjection.estimated_tax_ves === 0 && (
+                        <> · Anual ref. Bs. {islrProjection.annualized_estimated_tax_ves.toLocaleString("es-VE", { maximumFractionDigits: 0 })}</>
+                      )}
                   </span>
                   {islrProjection.is_preliminary && (
                     <span
