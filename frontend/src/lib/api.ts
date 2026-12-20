@@ -514,9 +514,9 @@ export async function apiRequest<T>(
         errorDetail = "El archivo supera el tamaño máximo permitido (HTTP 413).";
       } else if (response.status === 502 || response.status === 503) {
         errorDetail =
-          "El servidor está reiniciando o saturado temporalmente (HTTP " +
+          "Reconectando con el servicio (HTTP " +
           response.status +
-          "). Intenta nuevamente en unos segundos.";
+          "). Reintentando automáticamente...";
       } else if (response.status === 504 || response.status === 524) {
         errorDetail =
           "La operación excedió el tiempo de espera del servidor/proxy (HTTP " +

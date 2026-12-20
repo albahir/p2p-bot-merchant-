@@ -695,11 +695,13 @@ export function P2PWatchBoard({
           return { ok: true, fallbackRatio: 0 };
         }
         if (reqId !== latestReqRef.current) return { ok: false, fallbackRatio: 1 };
-        setBoardError(
+        const msg =
           err instanceof Error
             ? err.message
-            : "No se pudo consultar el libro multipanel de Binance P2P."
-        );
+            : "No se pudo consultar el libro multipanel de Binance P2P.";
+        if (!/HTTP\s*50[23]|Reconectando/i.test(msg)) {
+          setBoardError(msg);
+        }
         return { ok: false, fallbackRatio: 1 };
       } finally {
         if (inFlightControllerRef.current === controller) {
