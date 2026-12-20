@@ -120,6 +120,15 @@ class FiscalReconciliationResult:
     convert_shortfall_count: int = 0
     convert_shortfall_crypto: float = 0.0
     needs_csv_over_180d: bool = False
+    aged_peps_lots_warning: bool = False
+    max_consumed_lot_age_days: float = 0.0
+    avg_consumed_lot_age_days: float = 0.0
+    aged_lots_pct: float = 0.0
+    has_period_operating_ref: bool = False
+    period_operating_margin_ves: float = 0.0
+    period_operating_margin_pct: float = 0.0
+    period_buy_avg_price: float = 0.0
+    period_sell_avg_price: float = 0.0
 
 
 class FiscalReconciler:
@@ -742,11 +751,107 @@ class FiscalReconciler:
                         "El Libro Diario append-only SHA-256 conserva su historial intacto; registra un asiento de ajuste si deseas reclasificarlo."
                     )
 
-        inv_warnings = list(calculator.inventory_warnings) + list(calculator.bcv_warnings)
+        raw_inv_records = list(getattr(calculator, "inventory_warning_records", []) or [])
+        raw_bcv_records = list(getattr(calculator, "bcv_warning_records", []) or [])
+        scoped_movement_ids = {id(m) for m in asset_movements}
+        if has_custom_slice and (raw_inv_records or raw_bcv_records):
+            scoped_inv_msgs = [
+                msg
+                for r_kind, r_key, msg in raw_inv_records
+                if (r_kind == "ORDER" and str(r_key) in scoped_order_numbers)
+                or (r_kind == "MOV" and r_key in scoped_movement_ids)
+            ]
+            scoped_bcv_msgs = [
+                msg
+                for r_kind, r_key, msg in raw_bcv_records
+                if (r_kind == "ORDER" and str(r_key) in scoped_order_numbers)
+                or (r_kind == "MOV" and r_key in scoped_movement_ids)
+            ]
+            inv_warnings = scoped_inv_msgs + scoped_bcv_msgs
+        elif has_custom_slice:
+            inv_warnings = [
+                w
+                for w in (list(calculator.inventory_warnings) + list(calculator.bcv_warnings))
+                if not w.startswith("Orden ") or any(f"Orden {num}:" in w for num in scoped_order_numbers)
+            ]
+        else:
+            inv_warnings = list(calculator.inventory_warnings) + list(calculator.bcv_warnings)
+
         if pending_classification_count > 0:
             inv_warnings.append(
                 f"{pending_classification_count} movimiento(s) cripto en estado PENDIENTE por clasificar fiscalmente (excluidos del Kardex e IGTF)."
             )
+
+        # Detección de "Cola PEPS envejecida" (>30 días) en ventas del rango activo
+        total_sell_u_aged = sum(
+            float(r.crypto_amount or 0.0) for r in trade_results if float(r.crypto_amount or 0.0) > 0.0
+        )
+        aged_crypto_sum = sum(float(getattr(r, "aged_lots_crypto", 0.0) or 0.0) for r in trade_results)
+        max_consumed_lot_age_days = round(
+            max((float(getattr(r, "max_lot_age_days", 0.0) or 0.0) for r in trade_results), default=0.0),
+            1,
+        )
+        avg_consumed_lot_age_days = (
+            round(
+                sum(
+                    float(getattr(r, "avg_lot_age_days", 0.0) or 0.0) * float(r.crypto_amount or 0.0)
+                    for r in trade_results
+                    if float(r.crypto_amount or 0.0) > 0.0
+                )
+                / total_sell_u_aged,
+                1,
+            )
+            if total_sell_u_aged > 1e-8
+            else 0.0
+        )
+        aged_lots_pct = (
+            round(min(100.0, (aged_crypto_sum / total_sell_u_aged) * 100.0), 1)
+            if total_sell_u_aged > 1e-8
+            else 0.0
+        )
+        aged_peps_lots_warning = bool(
+            aged_crypto_sum > 1e-6 and (max_consumed_lot_age_days >= 30.0 or aged_lots_pct >= 25.0)
+        )
+        if aged_peps_lots_warning:
+            inv_warnings.append(
+                f"Cola PEPS envejecida: {aged_lots_pct:.1f}% de las ventas en este rango consumió lotes de hasta "
+                f"{round(max_consumed_lot_age_days)} días. Sincroniza Pay/Retiros/Convert o fija una fecha de corte."
+            )
+
+        # Referencia gerencial del período (spread compras vs ventas del rango, sin alterar PEPS fiscal ni ISLR)
+        period_buy_net_u = 0.0
+        period_buy_cost_v = 0.0
+        for b_ord in p2p_buys:
+            b_crypto = float(getattr(b_ord, "crypto_amount", 0.0) or 0.0)
+            b_fee_c = max(0.0, float(getattr(b_ord, "fee_crypto", 0.0) or 0.0))
+            b_fiat = float(getattr(b_ord, "fiat_amount", 0.0) or 0.0)
+            b_fee_f = max(0.0, float(getattr(b_ord, "fee_fiat", 0.0) or 0.0))
+            if b_fee_c > 0.0:
+                period_buy_net_u += max(0.0, b_crypto - b_fee_c)
+                period_buy_cost_v += b_fiat
+            else:
+                period_buy_net_u += b_crypto
+                period_buy_cost_v += b_fiat + b_fee_f
+
+        has_period_operating_ref = bool(
+            period_buy_net_u > 1e-8 and outflows_p2p_sells > 1e-8 and gross_revenue_ves > 0.0
+        )
+        if has_period_operating_ref:
+            raw_buy_avg = period_buy_cost_v / period_buy_net_u
+            period_buy_avg_price = round(raw_buy_avg, 4)
+            period_sell_avg_price = round(gross_revenue_ves / outflows_p2p_sells, 4)
+            period_operating_cost_ves = outflows_p2p_sells * raw_buy_avg
+            period_operating_margin_ves = round(
+                gross_revenue_ves - period_operating_cost_ves - deductible_fees_ves, 2
+            )
+            period_operating_margin_pct = round(
+                (period_operating_margin_ves / gross_revenue_ves) * 100.0, 2
+            )
+        else:
+            period_buy_avg_price = 0.0
+            period_sell_avg_price = 0.0
+            period_operating_margin_ves = 0.0
+            period_operating_margin_pct = 0.0
 
         # Desglose exacto de fechas y origen del déficit PEPS (para notificaciones accionables)
         order_by_num = {str(getattr(o, "order_number", "") or ""): o for o in asset_orders}
@@ -775,8 +880,8 @@ class FiscalReconciler:
 
         convert_shortfall_count = 0
         convert_shortfall_crypto = 0.0
-        for w in calculator.inventory_warnings:
-            if "CONVERT:" in w and "excede inventario PEPS" in w:
+        for w in inv_warnings:
+            if "CONVERT:" in w and "excede inventario" in w:
                 convert_shortfall_count += 1
                 m_amt = _re.search(r"faltante\s+([0-9]+(?:\.[0-9]+)?)", w)
                 if m_amt:
@@ -865,6 +970,15 @@ class FiscalReconciler:
             convert_shortfall_count=convert_shortfall_count,
             convert_shortfall_crypto=convert_shortfall_crypto,
             needs_csv_over_180d=needs_csv_over_180d,
+            aged_peps_lots_warning=aged_peps_lots_warning,
+            max_consumed_lot_age_days=max_consumed_lot_age_days,
+            avg_consumed_lot_age_days=avg_consumed_lot_age_days,
+            aged_lots_pct=aged_lots_pct,
+            has_period_operating_ref=has_period_operating_ref,
+            period_operating_margin_ves=period_operating_margin_ves,
+            period_operating_margin_pct=period_operating_margin_pct,
+            period_buy_avg_price=period_buy_avg_price,
+            period_sell_avg_price=period_sell_avg_price,
         )
 
     def save_snapshot(self, result: FiscalReconciliationResult) -> FiscalPeriodSnapshot:

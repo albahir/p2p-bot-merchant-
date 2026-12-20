@@ -138,6 +138,15 @@ class FiscalReconciliationResponse(BaseModel):
     convert_shortfall_count: int = 0
     convert_shortfall_crypto: float = 0.0
     needs_csv_over_180d: bool = False
+    aged_peps_lots_warning: bool = False
+    max_consumed_lot_age_days: float = 0.0
+    avg_consumed_lot_age_days: float = 0.0
+    aged_lots_pct: float = 0.0
+    has_period_operating_ref: bool = False
+    period_operating_margin_ves: float = 0.0
+    period_operating_margin_pct: float = 0.0
+    period_buy_avg_price: float = 0.0
+    period_sell_avg_price: float = 0.0
 
 
 def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> FiscalReconciliationResponse:
@@ -220,6 +229,15 @@ def _to_fiscal_response(res: FiscalReconciliationResult, bcv_val: float) -> Fisc
         convert_shortfall_count=getattr(res, "convert_shortfall_count", 0),
         convert_shortfall_crypto=getattr(res, "convert_shortfall_crypto", 0.0),
         needs_csv_over_180d=getattr(res, "needs_csv_over_180d", False),
+        aged_peps_lots_warning=getattr(res, "aged_peps_lots_warning", False),
+        max_consumed_lot_age_days=getattr(res, "max_consumed_lot_age_days", 0.0),
+        avg_consumed_lot_age_days=getattr(res, "avg_consumed_lot_age_days", 0.0),
+        aged_lots_pct=getattr(res, "aged_lots_pct", 0.0),
+        has_period_operating_ref=getattr(res, "has_period_operating_ref", False),
+        period_operating_margin_ves=getattr(res, "period_operating_margin_ves", 0.0),
+        period_operating_margin_pct=getattr(res, "period_operating_margin_pct", 0.0),
+        period_buy_avg_price=getattr(res, "period_buy_avg_price", 0.0),
+        period_sell_avg_price=getattr(res, "period_sell_avg_price", 0.0),
     )
 
 

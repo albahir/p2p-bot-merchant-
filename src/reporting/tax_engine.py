@@ -104,6 +104,7 @@ class TaxLot:
     crypto_amount: float
     total_cost_fiat: float
     unit_cost_fiat: float
+    acquired_at: datetime | None = None
 
 
 @dataclass
@@ -133,7 +134,14 @@ def _coerce_initial_inventory(initial_inventory: Any) -> list[TaxLot]:
         return []
     if isinstance(initial_inventory, TaxLot):
         return (
-            [TaxLot(initial_inventory.crypto_amount, initial_inventory.total_cost_fiat, initial_inventory.unit_cost_fiat)]
+            [
+                TaxLot(
+                    initial_inventory.crypto_amount,
+                    initial_inventory.total_cost_fiat,
+                    initial_inventory.unit_cost_fiat,
+                    initial_inventory.acquired_at,
+                )
+            ]
             if float(initial_inventory.crypto_amount or 0.0) > 1e-9
             else []
         )
@@ -195,6 +203,9 @@ class TradeResult:
     has_missing_cost_basis: bool = False
     gross_operating_profit_usdt: float = 0.0
     sell_binance_fee_usdt: float = 0.0
+    max_lot_age_days: float = 0.0
+    avg_lot_age_days: float = 0.0
+    aged_lots_crypto: float = 0.0
 
 
 def _build_sell_trade_result(
@@ -208,6 +219,7 @@ def _build_sell_trade_result(
     fee_matched_cost: float,
     rem_fee: float,
     rate: float,
+    consumed_lot_ages: Sequence[tuple[float, float]] | None = None,
 ) -> TradeResult:
     """Construye un TradeResult unificado aplicando proporción cubierta PEPS y poder de reposición en USDT."""
     revenue = float(order.fiat_amount or 0.0)
@@ -246,6 +258,12 @@ def _build_sell_trade_result(
         else (fee_cost_fiat / sell_price if sell_price > 0.0 else 0.0)
     )
 
+    age_entries = list(consumed_lot_ages or [])
+    known_qty = sum(q for q, _ in age_entries if q > 0.0)
+    max_lot_age = max((age for _, age in age_entries), default=0.0)
+    avg_lot_age = (sum(q * age for q, age in age_entries) / known_qty) if known_qty > 1e-12 else 0.0
+    aged_lots_crypto = sum(q for q, age in age_entries if age > 30.0)
+
     return TradeResult(
         order_number=str(order.order_number),
         trade_type="SELL",
@@ -268,6 +286,9 @@ def _build_sell_trade_result(
         has_missing_cost_basis=has_missing,
         gross_operating_profit_usdt=gross_operating_usdt,
         sell_binance_fee_usdt=sell_fee_usdt,
+        max_lot_age_days=round(max_lot_age, 2),
+        avg_lot_age_days=round(avg_lot_age, 2),
+        aged_lots_crypto=round(aged_lots_crypto, 6),
     )
 
 
@@ -365,6 +386,8 @@ class FIFOCostMethod(CostMethod):
         )
         self.inventory_warnings: list[str] = []
         self.bcv_warnings: list[str] = []
+        self.inventory_warning_records: list[tuple[str, str | int, str]] = []
+        self.bcv_warning_records: list[tuple[str, str | int, str]] = []
         self.open_lots: list[TaxLot] = []
         self.open_crypto_total: float = 0.0
         self.open_cost_total_ves: float = 0.0
@@ -377,12 +400,22 @@ class FIFOCostMethod(CostMethod):
         self.summary: PEPSSummary = PEPSSummary()
 
     @staticmethod
-    def _consume_fifo_lots(inventory: list[TaxLot], amount: float) -> tuple[float, float]:
-        """Consume `amount` USDT desde los lotes FIFO más antiguos y devuelve (costo_ves, faltante_usdt)."""
+    def _consume_fifo_lots_with_meta(
+        inventory: list[TaxLot],
+        amount: float,
+        sell_dt: datetime | None = None,
+    ) -> tuple[float, float, list[tuple[float, float]]]:
+        """Consume `amount` USDT desde lotes FIFO y devuelve (costo_ves, faltante_usdt, [(qty, edad_dias)])."""
         remaining = max(0.0, float(amount or 0.0))
         matched_cost = 0.0
+        consumed_ages: list[tuple[float, float]] = []
+        norm_sell = _normalize_utc_dt(sell_dt) if sell_dt is not None else None
         while remaining > 1e-9 and inventory:
             lot = inventory[0]
+            used = min(lot.crypto_amount, remaining)
+            if norm_sell is not None and lot.acquired_at is not None and used > 1e-12:
+                age_days = max(0.0, (norm_sell - _normalize_utc_dt(lot.acquired_at)).total_seconds() / 86400.0)
+                consumed_ages.append((used, age_days))
             if lot.crypto_amount <= remaining:
                 matched_cost += lot.total_cost_fiat
                 remaining -= lot.crypto_amount
@@ -394,7 +427,13 @@ class FIFOCostMethod(CostMethod):
                 lot.crypto_amount -= remaining
                 lot.total_cost_fiat -= cost_used
                 remaining = 0.0
-        return matched_cost, max(0.0, remaining)
+        return matched_cost, max(0.0, remaining), consumed_ages
+
+    @staticmethod
+    def _consume_fifo_lots(inventory: list[TaxLot], amount: float) -> tuple[float, float]:
+        """Consume `amount` USDT desde los lotes FIFO más antiguos y devuelve (costo_ves, faltante_usdt)."""
+        matched_cost, remaining, _ = FIFOCostMethod._consume_fifo_lots_with_meta(inventory, amount)
+        return matched_cost, remaining
 
     def process_orders(
         self,
@@ -406,6 +445,8 @@ class FIFOCostMethod(CostMethod):
     ) -> list[TradeResult]:
         self.inventory_warnings = []
         self.bcv_warnings = []
+        self.inventory_warning_records = []
+        self.bcv_warning_records = []
         self.deposit_cost_total_ves = 0.0
         self.withdrawal_cost_total_ves = 0.0
         self.withdrawal_cost_by_item_id = {}
@@ -425,6 +466,8 @@ class FIFOCostMethod(CostMethod):
             combined_results: list[TradeResult] = []
             combined_inv_warn: list[str] = []
             combined_bcv_warn: list[str] = []
+            combined_inv_rec: list[tuple[str, str | int, str]] = []
+            combined_bcv_rec: list[tuple[str, str | int, str]] = []
             tot_dep_cost = 0.0
             tot_wd_cost = 0.0
             combined_wd_map: dict[int, float] = {}
@@ -440,12 +483,16 @@ class FIFOCostMethod(CostMethod):
                 combined_results.extend(sub_res)
                 combined_inv_warn.extend(self.inventory_warnings)
                 combined_bcv_warn.extend(self.bcv_warnings)
+                combined_inv_rec.extend(self.inventory_warning_records)
+                combined_bcv_rec.extend(self.bcv_warning_records)
                 tot_dep_cost += self.deposit_cost_total_ves
                 tot_wd_cost += self.withdrawal_cost_total_ves
                 combined_wd_map.update(self.withdrawal_cost_by_item_id)
             combined_results.sort(key=lambda r: r.created_at or datetime.min)
             self.inventory_warnings = combined_inv_warn
             self.bcv_warnings = combined_bcv_warn
+            self.inventory_warning_records = combined_inv_rec
+            self.bcv_warning_records = combined_bcv_rec
             self.deposit_cost_total_ves = tot_dep_cost
             self.withdrawal_cost_total_ves = tot_wd_cost
             self.withdrawal_cost_by_item_id = combined_wd_map
@@ -461,6 +508,7 @@ class FIFOCostMethod(CostMethod):
                 crypto_amount=lot.crypto_amount,
                 total_cost_fiat=lot.total_cost_fiat,
                 unit_cost_fiat=lot.unit_cost_fiat,
+                acquired_at=lot.acquired_at,
             )
             for lot in starting_lots
         ]
@@ -482,16 +530,18 @@ class FIFOCostMethod(CostMethod):
                     if official_r > 0.0:
                         last_valid_bcv = official_r
                     if eff_rate <= 0.0:
-                        self.bcv_warnings.append(
-                            f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
-                        )
+                        bcv_msg = f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
+                        self.bcv_warnings.append(bcv_msg)
+                        self.bcv_warning_records.append(("MOV", id(item), bcv_msg))
                     dep_cost = amt * eff_rate
                     self.deposit_cost_total_ves += dep_cost
+                    dep_ts = cast(datetime | None, getattr(item, "timestamp", None))
                     inventory.append(
                         TaxLot(
                             crypto_amount=amt,
                             total_cost_fiat=dep_cost,
                             unit_cost_fiat=eff_rate,
+                            acquired_at=_normalize_utc_dt(dep_ts) if dep_ts is not None else None,
                         )
                     )
                 elif m_type == "WITHDRAWAL":
@@ -502,10 +552,12 @@ class FIFOCostMethod(CostMethod):
                         self.withdrawal_cost_by_item_id[id(item)] = wdr_cost
                         if missing > 1e-6:
                             mov_asset = str(getattr(item, "asset", "") or asset or "USDT").upper()
-                            self.inventory_warnings.append(
+                            wdr_msg = (
                                 f"Retiro/Pago {getattr(item, 'txid', '') or 'WALLET'}: excede inventario PEPS "
                                 f"(faltante {missing:.4f} {mov_asset})."
                             )
+                            self.inventory_warnings.append(wdr_msg)
+                            self.inventory_warning_records.append(("MOV", id(item), wdr_msg))
                 continue
 
             order = cast(Order, item)
@@ -536,25 +588,33 @@ class FIFOCostMethod(CostMethod):
                     total_cost = fiat_amount + raw_fee_fiat
                 unit_cost = total_cost / net_crypto if net_crypto > 0 else 0.0
                 if net_crypto > 0:
+                    ord_ts = cast(datetime | None, getattr(order, "created_at", None))
                     inventory.append(TaxLot(
                         crypto_amount=net_crypto,
                         total_cost_fiat=total_cost,
                         unit_cost_fiat=unit_cost,
+                        acquired_at=_normalize_utc_dt(ord_ts) if ord_ts is not None else None,
                     ))
             elif order.trade_type == "SELL":
                 sell_amount = crypto_amount
-                matched_cost_fiat, remaining_sell = self._consume_fifo_lots(inventory, sell_amount)
+                sell_ts = cast(datetime | None, getattr(order, "created_at", None))
+                matched_cost_fiat, remaining_sell, sell_ages = self._consume_fifo_lots_with_meta(
+                    inventory, sell_amount, sell_dt=sell_ts
+                )
                 rem_fee = 0.0
                 fee_matched_cost = 0.0
+                fee_ages: list[tuple[float, float]] = []
                 if fee_crypto > 0.0:
-                    fee_matched_cost, rem_fee = self._consume_fifo_lots(inventory, fee_crypto)
+                    fee_matched_cost, rem_fee, fee_ages = self._consume_fifo_lots_with_meta(
+                        inventory, fee_crypto, sell_dt=sell_ts
+                    )
 
                 rate = raw_bcv if raw_bcv > 0.0 else last_valid_bcv
                 if rate <= 0.0:
                     rate = 0.0
-                    self.bcv_warnings.append(
-                        f"Orden {order.order_number}: sin tasa oficial BCV (>0); contravalor USD omitido."
-                    )
+                    bcv_ord_msg = f"Orden {order.order_number}: sin tasa oficial BCV (>0); contravalor USD omitido."
+                    self.bcv_warnings.append(bcv_ord_msg)
+                    self.bcv_warning_records.append(("ORDER", str(order.order_number), bcv_ord_msg))
 
                 trade_res = _build_sell_trade_result(
                     order=order,
@@ -566,12 +626,15 @@ class FIFOCostMethod(CostMethod):
                     fee_matched_cost=fee_matched_cost,
                     rem_fee=rem_fee,
                     rate=rate,
+                    consumed_lot_ages=[*sell_ages, *fee_ages],
                 )
                 if trade_res.inventory_shortfall_crypto > 0.0:
-                    self.inventory_warnings.append(
+                    inv_ord_msg = (
                         f"Orden {order.order_number}: inventario insuficiente en PEPS "
                         f"(faltante de {trade_res.inventory_shortfall_crypto:.4f} {norm_asset} sin lote previo). Registra el saldo inicial."
                     )
+                    self.inventory_warnings.append(inv_ord_msg)
+                    self.inventory_warning_records.append(("ORDER", str(order.order_number), inv_ord_msg))
                 results.append(trade_res)
 
         self.open_lots = [
@@ -608,6 +671,8 @@ class WeightedAverageCostMethod(CostMethod):
         )
         self.inventory_warnings: list[str] = []
         self.bcv_warnings: list[str] = []
+        self.inventory_warning_records: list[tuple[str, str | int, str]] = []
+        self.bcv_warning_records: list[tuple[str, str | int, str]] = []
         self.open_lots: list[TaxLot] = []
         self.open_crypto_total: float = 0.0
         self.open_cost_total_ves: float = 0.0
@@ -629,6 +694,8 @@ class WeightedAverageCostMethod(CostMethod):
     ) -> list[TradeResult]:
         self.inventory_warnings = []
         self.bcv_warnings = []
+        self.inventory_warning_records = []
+        self.bcv_warning_records = []
         self.deposit_cost_total_ves = 0.0
         self.withdrawal_cost_total_ves = 0.0
         norm_asset = (asset or "USDT").strip().upper() or "USDT"
@@ -657,9 +724,9 @@ class WeightedAverageCostMethod(CostMethod):
                     if official_r > 0.0:
                         last_valid_bcv = official_r
                     if eff_rate <= 0.0:
-                        self.bcv_warnings.append(
-                            f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
-                        )
+                        bcv_dep_avg = f"Depósito {getattr(item, 'txid', '') or 'WALLET'}: sin tasa BCV (>0); costo inicial Bs. 0.00."
+                        self.bcv_warnings.append(bcv_dep_avg)
+                        self.bcv_warning_records.append(("MOV", id(item), bcv_dep_avg))
                     dep_cost = amt * eff_rate
                     self.deposit_cost_total_ves += dep_cost
                     total_crypto += amt
@@ -674,10 +741,12 @@ class WeightedAverageCostMethod(CostMethod):
                         total_crypto = max(0.0, total_crypto - covered)
                         total_cost_fiat = max(0.0, total_cost_fiat - wdr_cost)
                         if out_qty > covered + 1e-6:
-                            self.inventory_warnings.append(
+                            wdr_avg_msg = (
                                 f"Retiro/Pago {getattr(item, 'txid', '') or 'WALLET'}: excede inventario Promedio "
                                 f"(faltante {out_qty - covered:.4f} USDT)."
                             )
+                            self.inventory_warnings.append(wdr_avg_msg)
+                            self.inventory_warning_records.append(("MOV", id(item), wdr_avg_msg))
                 continue
 
             order = cast(Order, item)
@@ -724,9 +793,9 @@ class WeightedAverageCostMethod(CostMethod):
                 rate = raw_bcv if raw_bcv > 0.0 else last_valid_bcv
                 if rate <= 0.0:
                     rate = 0.0
-                    self.bcv_warnings.append(
-                        f"Orden {order.order_number}: sin tasa oficial BCV (>0); contravalor USD omitido."
-                    )
+                    bcv_ord_avg = f"Orden {order.order_number}: sin tasa oficial BCV (>0); contravalor USD omitido."
+                    self.bcv_warnings.append(bcv_ord_avg)
+                    self.bcv_warning_records.append(("ORDER", str(order.order_number), bcv_ord_avg))
 
                 trade_res = _build_sell_trade_result(
                     order=order,
@@ -740,10 +809,12 @@ class WeightedAverageCostMethod(CostMethod):
                     rate=rate,
                 )
                 if trade_res.inventory_shortfall_crypto > 0.0:
-                    self.inventory_warnings.append(
+                    inv_ord_avg = (
                         f"Orden {order.order_number}: inventario insuficiente en Costo Promedio "
                         f"(faltante de {trade_res.inventory_shortfall_crypto:.4f} {norm_asset} sin lote previo)."
                     )
+                    self.inventory_warnings.append(inv_ord_avg)
+                    self.inventory_warning_records.append(("ORDER", str(order.order_number), inv_ord_avg))
                 results.append(trade_res)
 
         self.open_crypto_total = round(max(0.0, total_crypto), 8)

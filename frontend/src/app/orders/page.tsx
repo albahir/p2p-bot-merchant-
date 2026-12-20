@@ -202,6 +202,7 @@ export default function OrdersPage() {
   const [statementPreview, setStatementPreview] = useState<StatementPreviewResponse | null>(null);
   const [statementSourceFile, setStatementSourceFile] = useState<File | null>(null);
   const [reconcilingBank, setReconcilingBank] = useState<boolean>(false);
+  const [showSupportGuideModal, setShowSupportGuideModal] = useState<boolean>(false);
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -257,6 +258,7 @@ export default function OrdersPage() {
   }
 
   const latestLoadRef = useRef<number>(0);
+  const activeAbortRef = useRef<AbortController | null>(null);
 
   const loadOrdersAndSummary = useCallback(
     async (opts?: { silent?: boolean; fresh?: boolean }) => {
@@ -266,6 +268,10 @@ export default function OrdersPage() {
         setLoading(false);
         return;
       }
+
+      activeAbortRef.current?.abort();
+      const controller = new AbortController();
+      activeAbortRef.current = controller;
 
       const requestId = ++latestLoadRef.current;
       const apiMethod = costMethod === "AVERAGE" ? "AVG" : "FIFO";
@@ -316,8 +322,9 @@ export default function OrdersPage() {
           sort_by: sortBy,
           bank_reconciliation: bankReconFilter,
           fresh: opts?.fresh,
+          signal: controller.signal,
         }).then((ordersRes) => {
-          if (requestId !== latestLoadRef.current) return;
+          if (requestId !== latestLoadRef.current || controller.signal.aborted) return;
           setOrders(ordersRes.items || []);
           setTotalOrders(ordersRes.total || 0);
           setFilteredAvgUnitPrice(
@@ -328,16 +335,25 @@ export default function OrdersPage() {
           setLoading(false);
         });
 
-        const summaryPromise = getFiscalSummary(undefined, undefined, undefined, apiMethod, {
-          ...sharedFilters,
-          all_time: isAllTime,
-        })
+        const summaryPromise = getFiscalSummary(
+          undefined,
+          undefined,
+          undefined,
+          apiMethod,
+          {
+            ...sharedFilters,
+            all_time: isAllTime,
+          },
+          { signal: controller.signal, fresh: opts?.fresh }
+        )
           .then((summaryRes) => {
-            if (requestId !== latestLoadRef.current) return;
+            if (requestId !== latestLoadRef.current || controller.signal.aborted) return;
             setFiscalSummary(summaryRes);
           })
-          .catch(() => {
-            if (requestId !== latestLoadRef.current) return;
+          .catch((err: any) => {
+            if (err?.name === "AbortError" || controller.signal.aborted || requestId !== latestLoadRef.current) {
+              return;
+            }
             setFiscalSummary(null);
             setFeedback({
               type: "error",
@@ -345,18 +361,22 @@ export default function OrdersPage() {
             });
           })
           .finally(() => {
-            if (requestId === latestLoadRef.current) setSummaryLoading(false);
+            if (requestId === latestLoadRef.current && !controller.signal.aborted) {
+              setSummaryLoading(false);
+            }
           });
 
         await Promise.all([ordersPromise, summaryPromise]);
       } catch (err: any) {
-        if (requestId !== latestLoadRef.current) return;
+        if (err?.name === "AbortError" || controller.signal.aborted || requestId !== latestLoadRef.current) {
+          return;
+        }
         setFeedback({
           type: "error",
           text: err.message || "Error consultando historial de órdenes P2P.",
         });
       } finally {
-        if (requestId === latestLoadRef.current) {
+        if (requestId === latestLoadRef.current && !controller.signal.aborted) {
           setLoading(false);
           setSummaryLoading(false);
         }
@@ -382,22 +402,26 @@ export default function OrdersPage() {
 
   useEffect(() => {
     loadOrdersAndSummary();
+    return () => {
+      activeAbortRef.current?.abort();
+    };
   }, [loadOrdersAndSummary]);
 
   const lastPepsNotifKeyRef = useRef<string>("");
   useEffect(() => {
-    if (!fiscalSummary) return;
+    if (!fiscalSummary || summaryLoading) return;
     const uncoveredAmt = Number(fiscalSummary.uncovered_usdt ?? 0);
     const hasMissing = Boolean(fiscalSummary.has_missing_cost_basis) || uncoveredAmt > 1e-4;
     const pendingDep = Number(fiscalSummary.pending_deposits_count ?? 0);
     const pendingWdr = Number(fiscalSummary.pending_withdrawals_count ?? 0);
     const convShort = Number(fiscalSummary.convert_shortfall_count ?? 0);
+    const agedLots = Boolean(fiscalSummary.aged_peps_lots_warning);
     const invWarnings = fiscalSummary.inventory_warnings ?? [];
-    const notifKey = `${uncoveredAmt.toFixed(2)}|${fiscalSummary.uncovered_date_from ?? ""}|${fiscalSummary.uncovered_date_to ?? ""}|${pendingDep}|${pendingWdr}|${convShort}|${invWarnings.length}`;
+    const notifKey = `${uncoveredAmt.toFixed(2)}|${fiscalSummary.uncovered_date_from ?? ""}|${fiscalSummary.uncovered_date_to ?? ""}|${pendingDep}|${pendingWdr}|${convShort}|${agedLots ? fiscalSummary.max_consumed_lot_age_days : 0}|${invWarnings.length}`;
     if (notifKey === lastPepsNotifKeyRef.current) return;
     lastPepsNotifKeyRef.current = notifKey;
 
-    if (!hasMissing && pendingDep === 0 && pendingWdr === 0 && convShort === 0 && invWarnings.length === 0) return;
+    if (!hasMissing && pendingDep === 0 && pendingWdr === 0 && convShort === 0 && !agedLots && invWarnings.length === 0) return;
 
     const details: string[] = [];
     if (hasMissing) {
@@ -407,6 +431,11 @@ export default function OrdersPage() {
           : "en ventas históricas";
       details.push(
         `Vacío PEPS: ${uncoveredAmt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} USDT en ${fiscalSummary.uncovered_orders_count ?? 0} venta(s) ${rangeStr}.`
+      );
+    }
+    if (agedLots) {
+      details.push(
+        `Cola PEPS envejecida: ${(fiscalSummary.aged_lots_pct ?? 0).toFixed(1)}% de ventas consumió lotes de hasta ${Math.round(fiscalSummary.max_consumed_lot_age_days ?? 0)} días (salidas Pay/on-chain sin descargar o corte pendiente).`
       );
     }
     if (convShort > 0) {
@@ -432,10 +461,14 @@ export default function OrdersPage() {
       id: "orders-peps-diagnostic",
       title: hasMissing
         ? `Faltan ${uncoveredAmt.toLocaleString("es-VE", { maximumFractionDigits: 2 })} USDT de costo base PEPS`
+        : agedLots
+        ? "Cola PEPS con lotes antiguos (>30d)"
         : "Movimientos cripto pendientes en Kardex",
       message:
         fiscalSummary.uncovered_date_from && fiscalSummary.uncovered_date_to
           ? `Rango afectado: ${fiscalSummary.uncovered_date_from} → ${fiscalSummary.uncovered_date_to}.`
+          : agedLots
+          ? "La utilidad PEPS incluye devaluación acumulada; revisa el Spread del rango o fija corte en Contabilidad."
           : "Revisa el origen del faltante o clasifica los movimientos pendientes.",
       details,
       tone: "warning",
@@ -443,7 +476,7 @@ export default function OrdersPage() {
       href: "/accounting",
       showToast: true,
     });
-  }, [fiscalSummary]);
+  }, [fiscalSummary, summaryLoading]);
 
   // Modo En Vivo (30s): sondeo ligero de las últimas 24h (solo 2 peticiones API, peso 2/5000).
   // Se pausa automáticamente en pestañas ocultas y se detiene Fail-Closed si falla Binance.
@@ -829,7 +862,12 @@ export default function OrdersPage() {
         )}
 
         {/* 4 KPIs (2 por fila en móvil) */}
-        <section className="grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3">
+        <section
+          aria-busy={summaryLoading}
+          className={`grid grid-cols-2 xl:grid-cols-4 gap-2.5 sm:gap-3 transition-opacity duration-150 ${
+            summaryLoading ? "opacity-55 animate-pulse pointer-events-none" : "opacity-100"
+          }`}
+        >
           <div className="p-3 sm:p-4 rounded-xl bg-surface-container-low border border-[#1e2430] min-w-0">
             <div className="flex items-center justify-between gap-1.5 min-w-0 text-[10px] font-mono uppercase tracking-wider text-slate-400">
               <span className="truncate">Ganancia Bruta ({costMethod === "AVERAGE" ? "Prom." : "PEPS"})</span>
@@ -844,7 +882,7 @@ export default function OrdersPage() {
                   : "text-error"
               }`}
             >
-              {summaryLoading && !fiscalSummary
+              {summaryLoading
                 ? "Calculando…"
                 : fiscalSummary
                 ? `Bs. ${(fiscalSummary.gross_peps_profit_ves ?? 0).toLocaleString("es-VE", {
@@ -889,21 +927,57 @@ export default function OrdersPage() {
                 USDT
               </span>
             </div>
-            {(fiscalSummary?.orders_count ?? 0) > 0 && (
+            {fiscalSummary?.has_period_operating_ref && (
               <div
-                className={`mt-1 text-[9px] sm:text-[10px] font-mono tabular-nums truncate ${
-                  (fiscalSummary?.reconciled_orders_count ?? 0) === 0
-                    ? "text-amber-300/90"
-                    : (fiscalSummary?.reconciled_orders_count ?? 0) < (fiscalSummary?.orders_count ?? 0)
-                    ? "text-slate-300"
-                    : "text-tertiary"
-                }`}
+                className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[9px] sm:text-[10px] font-mono tabular-nums cursor-help"
+                title={`Referencia gerencial del rango activo usando compras promedio del período (Bs. ${(fiscalSummary.period_buy_avg_price ?? 0).toFixed(2)}) vs ventas promedio (Bs. ${(fiscalSummary.period_sell_avg_price ?? 0).toFixed(2)}) menos deducibles. No sustituye el costo PEPS legal del ISLR (Art. 177 RLISLR).`}
               >
-                {(fiscalSummary?.reconciled_orders_count ?? 0) === 0
-                  ? "Solo Binance neto · Sin conciliación bancaria"
-                  : (fiscalSummary?.reconciled_orders_count ?? 0) < (fiscalSummary?.orders_count ?? 0)
-                  ? `Banco conciliado: ${fiscalSummary?.reconciled_orders_count}/${fiscalSummary?.orders_count} órdenes`
-                  : `Banco 100% conciliado (${fiscalSummary?.orders_count}/${fiscalSummary?.orders_count})`}
+                <span className="text-slate-400">Spread del rango (ref.):</span>
+                <span
+                  className={
+                    (fiscalSummary.period_operating_margin_ves ?? 0) >= 0
+                      ? "text-sky-300 font-semibold"
+                      : "text-error font-semibold"
+                  }
+                >
+                  Bs.{" "}
+                  {(fiscalSummary.period_operating_margin_ves ?? 0).toLocaleString("es-VE", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{" "}
+                  ({(fiscalSummary.period_operating_margin_pct ?? 0) >= 0 ? "+" : ""}
+                  {(fiscalSummary.period_operating_margin_pct ?? 0).toFixed(2)}%)
+                </span>
+              </div>
+            )}
+            {(fiscalSummary?.orders_count ?? 0) > 0 && (
+              <div className="mt-1 flex flex-wrap items-center justify-between gap-1 text-[9px] sm:text-[10px] font-mono tabular-nums">
+                <span
+                  className={`truncate ${
+                    (fiscalSummary?.reconciled_orders_count ?? 0) === 0
+                      ? "text-amber-300/90"
+                      : (fiscalSummary?.reconciled_orders_count ?? 0) < (fiscalSummary?.orders_count ?? 0)
+                      ? "text-slate-300"
+                      : "text-tertiary"
+                  }`}
+                >
+                  {(fiscalSummary?.reconciled_orders_count ?? 0) === 0
+                    ? "Solo Binance neto · Sin conciliación bancaria"
+                    : (fiscalSummary?.reconciled_orders_count ?? 0) < (fiscalSummary?.orders_count ?? 0)
+                    ? `Banco conciliado: ${fiscalSummary?.reconciled_orders_count}/${fiscalSummary?.orders_count} órdenes`
+                    : `Banco 100% conciliado (${fiscalSummary?.orders_count}/${fiscalSummary?.orders_count})`}
+                </span>
+                {(fiscalSummary?.has_missing_cost_basis ||
+                  fiscalSummary?.aged_peps_lots_warning ||
+                  (fiscalSummary?.reconciled_orders_count ?? 0) === 0) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowSupportGuideModal(true)}
+                    className="text-[9px] font-mono text-primary hover:underline shrink-0 cursor-pointer pointer-events-auto"
+                  >
+                    Sin respaldo · Plan 3 pasos
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -989,7 +1063,9 @@ export default function OrdersPage() {
               </span>
             </div>
             <div className="mt-1.5 sm:mt-2 text-base sm:text-xl font-mono font-bold text-amber-300 tabular-nums truncate">
-              {islrProjection
+              {summaryLoading
+                ? "Calculando…"
+                : islrProjection
                 ? `Bs. ${islrProjection.estimated_tax_ves.toLocaleString("es-VE", {
                     minimumFractionDigits: 2,
                     maximumFractionDigits: 2,
@@ -1808,6 +1884,82 @@ export default function OrdersPage() {
         }}
         onError={(msg) => setFeedback({ type: "error", text: msg })}
       />
+
+      {showSupportGuideModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Plan para regularizar contabilidad sin respaldo previo"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+        >
+          <div className="w-full max-w-xl rounded-2xl bg-[#10141d] border border-[#2a3345] p-5 space-y-4 shadow-2xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Plan para regularizar cuentas sin respaldo previo
+                </h3>
+                <p className="text-xs text-slate-400 mt-0.5">
+                  Cómo poner tu Kardex PEPS al día sin inventar costos ni inflar el ISLR (SENIAT / LISLR Art. 177).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSupportGuideModal(false)}
+                className="text-slate-400 hover:text-white text-sm px-2 py-0.5"
+                aria-label="Cerrar guía"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-xs text-slate-200">
+              <div className="p-3 rounded-xl bg-surface-container border border-[#1e2430] space-y-1">
+                <div className="font-semibold text-primary">
+                  1. No recuerdas tu saldo inicial ni tienes historia completa
+                </div>
+                <p className="text-slate-300 leading-relaxed">
+                  Entra a <strong>Contabilidad</strong>, elige una <strong>Fecha de corte limpia</strong> (día 1 del mes en curso) y coloca en <strong>Inicial USDT</strong> tu saldo real en Binance (Funding + Spot), valorado a tasa oficial BCV del día. Si prefieres reconstruir el año, usa <strong>Ventana API 365d</strong> e importa el CSV/Excel histórico de Binance Web.
+                </p>
+              </div>
+
+              <div className="p-3 rounded-xl bg-surface-container border border-[#1e2430] space-y-1">
+                <div className="font-semibold text-amber-300">
+                  2. Pagos o salidas sin soporte por Binance Pay / retiros / Convert
+                </div>
+                <p className="text-slate-300 leading-relaxed">
+                  Las salidas no registradas dejan lotes viejos baratos atascados al frente del PEPS e inflan tu ganancia diaria. Clasifica tus salidas personales no documentadas como <strong>Retiro del dueño (3.1.02)</strong>: descarga el inventario PEPS sin crear gastos deducibles falsos (5.2.03) ni IGTF en Ordinarios.
+                </p>
+              </div>
+
+              <div className="p-3 rounded-xl bg-surface-container border border-[#1e2430] space-y-1">
+                <div className="font-semibold text-tertiary">
+                  3. Rebaja el ISLR real conciliando comisiones bancarias (5.2.01) y hábito semanal
+                </div>
+                <p className="text-slate-300 leading-relaxed">
+                  Sube tu extracto PDF/CSV en <strong>Conciliar banco</strong> para deducir el 0,30% real. Rutina recomendada cada viernes: (a) Sincronizar órdenes y Pay/Convert, (b) Clasificar pendientes, (c) Conciliar banco y revisar que el Arqueo USDT cuadre antes de cerrar mes.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowSupportGuideModal(false)}
+                className="px-3 py-1.5 rounded-lg bg-surface-container border border-[#2a3345] text-xs text-slate-300 hover:text-white"
+              >
+                Cerrar
+              </button>
+              <Link
+                href="/accounting"
+                onClick={() => setShowSupportGuideModal(false)}
+                className="px-3.5 py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-bold"
+              >
+                Ir a Contabilidad
+              </Link>
+            </div>
+          </div>
+        </div>
+      )}
     </AppShell>
   );
 }

@@ -482,7 +482,7 @@ export async function apiRequest<T>(
     }
   }
 
-  if (method === "GET" && !fresh) {
+  if (method === "GET" && !fresh && !fetchInit.signal) {
     const inFlight = _inFlightGets.get(cacheKey);
     if (inFlight) {
       return inFlight as Promise<T>;
@@ -543,7 +543,7 @@ export async function apiRequest<T>(
     return payload;
   };
 
-  if (method === "GET" && !fresh) {
+  if (method === "GET" && !fresh && !fetchInit.signal) {
     const promise = executeFetch().finally(() => {
       _inFlightGets.delete(cacheKey);
     });
@@ -871,6 +871,7 @@ export async function getOrders(params: {
   bank_reconciliation?: "ALL" | "RECONCILED" | "UNRECONCILED";
   asset?: string;
   fresh?: boolean;
+  signal?: AbortSignal;
 }): Promise<OrderListResponse> {
   const query = new URLSearchParams();
   if (params.page) query.set("page", params.page.toString());
@@ -898,6 +899,7 @@ export async function getOrders(params: {
   }
   return apiRequest<OrderListResponse>(`/api/orders?${query.toString()}`, {
     fresh: params.fresh,
+    signal: params.signal,
   });
 }
 
@@ -1703,6 +1705,15 @@ export interface FiscalSummary {
   convert_shortfall_count?: number;
   convert_shortfall_crypto?: number;
   needs_csv_over_180d?: boolean;
+  aged_peps_lots_warning?: boolean;
+  max_consumed_lot_age_days?: number;
+  avg_consumed_lot_age_days?: number;
+  aged_lots_pct?: number;
+  has_period_operating_ref?: boolean;
+  period_operating_margin_ves?: number;
+  period_operating_margin_pct?: number;
+  period_buy_avg_price?: number;
+  period_sell_avg_price?: number;
 }
 
 export function buildFiscalSummaryPath(
@@ -1757,10 +1768,15 @@ export async function getFiscalSummary(
     search?: string;
     order_status?: string;
     asset?: string;
+  },
+  requestOpts?: {
+    signal?: AbortSignal;
+    fresh?: boolean;
   }
 ): Promise<FiscalSummary> {
   return apiRequest<FiscalSummary>(
-    buildFiscalSummaryPath(period, initial_balance, actual_final_balance, cost_method, filters)
+    buildFiscalSummaryPath(period, initial_balance, actual_final_balance, cost_method, filters),
+    requestOpts
   );
 }
 
