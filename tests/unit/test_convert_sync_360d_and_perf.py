@@ -317,3 +317,97 @@ def test_bcv_cache_no_external_http_and_continuity_cache_and_indexes(monkeypatch
     assert "idx_bank_vouchers_user_status_order" in bv_idx
     assert "idx_bank_vouchers_user_date" in bv_idx
     assert "idx_wallet_mov_user_class_ts" in wm_idx
+
+
+def test_bcv_2026_seed_coverage_full_year() -> None:
+    """Verifica que el seed histórico BCV cubre todo el año 2026 (Enero a Diciembre) y se siembra en BD."""
+    import json
+    from datetime import date
+    from pathlib import Path
+
+    from src.reporting.bcv_history_service import BCVHistoryService
+
+    seed_items = json.loads(Path("src/data/bcv_rates_seed.json").read_text(encoding="utf-8"))
+    dates = sorted(x["fecha_valor"] for x in seed_items)
+    assert len(dates) >= 230
+    assert dates[0] <= "2026-01-02"
+    assert dates[-1] >= "2026-12-18"
+
+    db = _make_session()
+    svc = BCVHistoryService(db)
+    inserted = svc.seed_historical_rates_if_missing()
+    assert inserted >= 230
+    assert svc.get_rate_for_date(date(2026, 1, 2)) == approx(301.3709, abs=0.01)
+    assert svc.get_rate_for_date(date(2026, 12, 18)) == approx(940.7704, abs=0.01)
+
+
+def test_background_sync_jobs_orders_and_convert(monkeypatch) -> None:
+    """Los endpoints /jobs de órdenes y Binance Pay/Convert responden inmediatamente y aíslan por usuario."""
+    import time
+
+    from src.api.routes import accounting as acc_route
+    from src.api.routes import orders as ord_route
+    from src.api.schemas.orders import SyncOrdersResponse
+
+    db = _make_session()
+    user1 = _seed_user(db, "job_u1")
+    user2 = _seed_user(db, "job_u2")
+    client1 = _make_client(db, user1)
+    client2 = _make_client(db, user2)
+
+    monkeypatch.setattr(ord_route, "_resolve_user_binance_keys", lambda *_a, **_kw: ("k", "p"))
+    monkeypatch.setattr(
+        ord_route,
+        "_execute_sync_binance_orders",
+        lambda *_a, **_kw: SyncOrdersResponse(
+            success=True,
+            total_fetched=2,
+            orders_inserted=2,
+            orders_existing=0,
+            buy_orders=1,
+            sell_orders=1,
+            total_volume_usdt=100.0,
+            total_volume_fiat=100_000.0,
+            message="OK",
+        ),
+    )
+    r_ord = client1.post("/api/orders/sync/jobs", json={"days": 30})
+    assert r_ord.status_code == 200
+    ord_job = r_ord.json()["job_id"]
+
+    # Usuario 2 no debe poder consultar el trabajo del usuario 1
+    assert client2.get(f"/api/orders/sync/jobs/{ord_job}").status_code == 404
+
+    for _ in range(25):
+        st = client1.get(f"/api/orders/sync/jobs/{ord_job}")
+        assert st.status_code == 200
+        if st.json()["status"] == "COMPLETED":
+            assert st.json()["result"]["orders_inserted"] == 2
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("orders sync job did not complete")
+
+    monkeypatch.setattr(acc_route, "_preflight_binance_pay_sync", lambda *_a, **_kw: ("k", "p"))
+    monkeypatch.setattr(
+        acc_route,
+        "_execute_sync_binance_pay_movements",
+        lambda *_a, **_kw: acc_route.SyncBinancePayResponse(success=True, fetched=4, inserted=4, existing=0, message="OK"),
+    )
+    r_pay = client1.post(
+        "/api/accounting/wallet-movements/sync-binance-pay/jobs",
+        json={"year": 2026, "month": 12, "include_spot_transfers": True, "sync_scope": "convert_prev_180d"},
+    )
+    assert r_pay.status_code == 200
+    pay_job = r_pay.json()["job_id"]
+    assert client2.get(f"/api/accounting/wallet-movements/sync-binance-pay/jobs/{pay_job}").status_code == 404
+
+    for _ in range(25):
+        st2 = client1.get(f"/api/accounting/wallet-movements/sync-binance-pay/jobs/{pay_job}")
+        assert st2.status_code == 200
+        if st2.json()["status"] == "COMPLETED":
+            assert st2.json()["result"]["inserted"] == 4
+            break
+        time.sleep(0.02)
+    else:
+        raise AssertionError("binance pay sync job did not complete")

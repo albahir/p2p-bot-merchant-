@@ -906,7 +906,7 @@ export async function syncOrders(
   start_date?: string | null,
   only_completed = true
 ): Promise<SyncOrdersResponse> {
-  return apiRequest<SyncOrdersResponse>("/api/orders/sync", {
+  const start = await apiRequest<{ job_id: string; status: string }>("/api/orders/sync/jobs", {
     method: "POST",
     body: JSON.stringify({
       days,
@@ -917,6 +917,22 @@ export async function syncOrders(
       only_completed,
     }),
   });
+  for (let i = 0; i < 400; i += 1) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const st = await apiRequest<{
+      job_id: string;
+      status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+      error?: string | null;
+      result?: SyncOrdersResponse | null;
+    }>(`/api/orders/sync/jobs/${encodeURIComponent(start.job_id)}`);
+    if (st.status === "COMPLETED" && st.result) {
+      return st.result;
+    }
+    if (st.status === "FAILED") {
+      throw new Error(st.error || "Error sincronizando órdenes P2P.");
+    }
+  }
+  throw new Error("La sincronización de órdenes excedió el tiempo de espera.");
 }
 
 export async function uploadOrdersFile(file: File): Promise<any> {
@@ -2044,15 +2060,34 @@ export async function syncBinancePayMovements(
   includeSpotTransfers = true,
   syncScope: BinanceSyncScope = "month"
 ): Promise<SyncBinancePayResponse> {
-  return apiRequest<SyncBinancePayResponse>("/api/accounting/wallet-movements/sync-binance-pay", {
-    method: "POST",
-    body: JSON.stringify({
-      year,
-      month,
-      include_spot_transfers: includeSpotTransfers,
-      sync_scope: syncScope,
-    }),
-  });
+  const start = await apiRequest<{ job_id: string; status: string }>(
+    "/api/accounting/wallet-movements/sync-binance-pay/jobs",
+    {
+      method: "POST",
+      body: JSON.stringify({
+        year,
+        month,
+        include_spot_transfers: includeSpotTransfers,
+        sync_scope: syncScope,
+      }),
+    }
+  );
+  for (let i = 0; i < 400; i += 1) {
+    await new Promise((r) => setTimeout(r, 1500));
+    const st = await apiRequest<{
+      job_id: string;
+      status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+      error?: string | null;
+      result?: SyncBinancePayResponse | null;
+    }>(`/api/accounting/wallet-movements/sync-binance-pay/jobs/${encodeURIComponent(start.job_id)}`);
+    if (st.status === "COMPLETED" && st.result) {
+      return st.result;
+    }
+    if (st.status === "FAILED") {
+      throw new Error(st.error || "Error sincronizando Binance Pay / Convert.");
+    }
+  }
+  throw new Error("La sincronización de Binance Pay / Convert excedió el tiempo de espera.");
 }
 
 export async function getLiveBalance(

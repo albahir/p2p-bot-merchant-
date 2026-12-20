@@ -1,62 +1,938 @@
 [
-  {"fecha_valor": "2026-08-27", "usd_rate": 791.3248},
-  {"fecha_valor": "2026-08-28", "usd_rate": 791.6667},
-  {"fecha_valor": "2026-08-31", "usd_rate": 794.9917},
-  {"fecha_valor": "2026-09-01", "usd_rate": 798.3260},
-  {"fecha_valor": "2026-09-02", "usd_rate": 801.1752},
-  {"fecha_valor": "2026-09-03", "usd_rate": 804.8109},
-  {"fecha_valor": "2026-09-04", "usd_rate": 807.3862},
-  {"fecha_valor": "2026-09-07", "usd_rate": 813.7361},
-  {"fecha_valor": "2026-09-08", "usd_rate": 814.6908},
-  {"fecha_valor": "2026-09-09", "usd_rate": 820.1018},
-  {"fecha_valor": "2026-09-10", "usd_rate": 827.7371},
-  {"fecha_valor": "2026-09-11", "usd_rate": 832.4883},
-  {"fecha_valor": "2026-09-15", "usd_rate": 842.2067},
-  {"fecha_valor": "2026-09-16", "usd_rate": 846.5131},
-  {"fecha_valor": "2026-09-17", "usd_rate": 847.4442},
-  {"fecha_valor": "2026-09-18", "usd_rate": 848.5458},
-  {"fecha_valor": "2026-09-21", "usd_rate": 849.5640},
-  {"fecha_valor": "2026-09-22", "usd_rate": 852.4168},
-  {"fecha_valor": "2026-09-23", "usd_rate": 853.4993},
-  {"fecha_valor": "2026-09-24", "usd_rate": 854.4637},
-  {"fecha_valor": "2026-09-25", "usd_rate": 855.6625},
-  {"fecha_valor": "2026-09-28", "usd_rate": 857.0058},
-  {"fecha_valor": "2026-09-29", "usd_rate": 857.8876},
-  {"fecha_valor": "2026-09-30", "usd_rate": 859.0629},
-  {"fecha_valor": "2026-10-01", "usd_rate": 860.1753},
-  {"fecha_valor": "2026-10-02", "usd_rate": 866.5612},
-  {"fecha_valor": "2026-10-05", "usd_rate": 871.3689},
-  {"fecha_valor": "2026-10-06", "usd_rate": 872.3927},
-  {"fecha_valor": "2026-10-07", "usd_rate": 873.8670},
-  {"fecha_valor": "2026-10-08", "usd_rate": 874.7321},
-  {"fecha_valor": "2026-10-09", "usd_rate": 875.6505},
-  {"fecha_valor": "2026-10-13", "usd_rate": 876.7976},
-  {"fecha_valor": "2026-10-14", "usd_rate": 877.9023},
-  {"fecha_valor": "2026-10-15", "usd_rate": 879.1225},
-  {"fecha_valor": "2026-10-16", "usd_rate": 880.1159},
-  {"fecha_valor": "2026-10-19", "usd_rate": 881.0664},
-  {"fecha_valor": "2026-10-20", "usd_rate": 881.8769},
-  {"fecha_valor": "2026-10-21", "usd_rate": 883.3963},
-  {"fecha_valor": "2026-10-22", "usd_rate": 884.7496},
-  {"fecha_valor": "2026-10-23", "usd_rate": 886.2271},
-  {"fecha_valor": "2026-10-27", "usd_rate": 887.3020},
-  {"fecha_valor": "2026-10-28", "usd_rate": 888.1183},
-  {"fecha_valor": "2026-10-29", "usd_rate": 888.8909},
-  {"fecha_valor": "2026-10-30", "usd_rate": 889.2553},
-  {"fecha_valor": "2026-11-02", "usd_rate": 889.5754},
-  {"fecha_valor": "2026-11-03", "usd_rate": 891.1054},
-  {"fecha_valor": "2026-11-04", "usd_rate": 893.2173},
-  {"fecha_valor": "2026-11-05", "usd_rate": 894.8876},
-  {"fecha_valor": "2026-11-06", "usd_rate": 896.1225},
-  {"fecha_valor": "2026-11-09", "usd_rate": 897.5383},
-  {"fecha_valor": "2026-11-10", "usd_rate": 899.2705},
-  {"fecha_valor": "2026-11-11", "usd_rate": 901.6175},
-  {"fecha_valor": "2026-11-12", "usd_rate": 904.4485},
-  {"fecha_valor": "2026-11-13", "usd_rate": 911.6243},
-  {"fecha_valor": "2026-11-16", "usd_rate": 914.0218},
-  {"fecha_valor": "2026-11-17", "usd_rate": 915.7476},
-  {"fecha_valor": "2026-11-18", "usd_rate": 916.6477},
-  {"fecha_valor": "2026-11-19", "usd_rate": 917.7751},
-  {"fecha_valor": "2026-11-20", "usd_rate": 918.7662},
-  {"fecha_valor": "2026-11-24", "usd_rate": 919.8227}
+  {
+    "fecha_valor": "2026-01-02",
+    "usd_rate": 301.3709
+  },
+  {
+    "fecha_valor": "2026-01-05",
+    "usd_rate": 304.6796
+  },
+  {
+    "fecha_valor": "2026-01-06",
+    "usd_rate": 308.1546
+  },
+  {
+    "fecha_valor": "2026-01-07",
+    "usd_rate": 311.8814
+  },
+  {
+    "fecha_valor": "2026-01-08",
+    "usd_rate": 321.0323
+  },
+  {
+    "fecha_valor": "2026-01-09",
+    "usd_rate": 325.3894
+  },
+  {
+    "fecha_valor": "2026-01-13",
+    "usd_rate": 330.3751
+  },
+  {
+    "fecha_valor": "2026-01-14",
+    "usd_rate": 336.4596
+  },
+  {
+    "fecha_valor": "2026-01-15",
+    "usd_rate": 339.1495
+  },
+  {
+    "fecha_valor": "2026-01-16",
+    "usd_rate": 341.7425
+  },
+  {
+    "fecha_valor": "2026-01-20",
+    "usd_rate": 344.5071
+  },
+  {
+    "fecha_valor": "2026-01-21",
+    "usd_rate": 347.2631
+  },
+  {
+    "fecha_valor": "2026-01-22",
+    "usd_rate": 349.9272
+  },
+  {
+    "fecha_valor": "2026-01-23",
+    "usd_rate": 352.7063
+  },
+  {
+    "fecha_valor": "2026-01-26",
+    "usd_rate": 355.5528
+  },
+  {
+    "fecha_valor": "2026-01-27",
+    "usd_rate": 358.9247
+  },
+  {
+    "fecha_valor": "2026-01-28",
+    "usd_rate": 361.4906
+  },
+  {
+    "fecha_valor": "2026-01-29",
+    "usd_rate": 363.6623
+  },
+  {
+    "fecha_valor": "2026-01-30",
+    "usd_rate": 367.3069
+  },
+  {
+    "fecha_valor": "2026-02-02",
+    "usd_rate": 370.2544
+  },
+  {
+    "fecha_valor": "2026-02-03",
+    "usd_rate": 372.1057
+  },
+  {
+    "fecha_valor": "2026-02-04",
+    "usd_rate": 375.0825
+  },
+  {
+    "fecha_valor": "2026-02-05",
+    "usd_rate": 378.4582
+  },
+  {
+    "fecha_valor": "2026-02-06",
+    "usd_rate": 381.1074
+  },
+  {
+    "fecha_valor": "2026-02-09",
+    "usd_rate": 382.6318
+  },
+  {
+    "fecha_valor": "2026-02-10",
+    "usd_rate": 385.272
+  },
+  {
+    "fecha_valor": "2026-02-11",
+    "usd_rate": 388.7394
+  },
+  {
+    "fecha_valor": "2026-02-12",
+    "usd_rate": 390.2944
+  },
+  {
+    "fecha_valor": "2026-02-13",
+    "usd_rate": 393.2216
+  },
+  {
+    "fecha_valor": "2026-02-18",
+    "usd_rate": 396.3674
+  },
+  {
+    "fecha_valor": "2026-02-19",
+    "usd_rate": 398.7456
+  },
+  {
+    "fecha_valor": "2026-02-20",
+    "usd_rate": 402.3343
+  },
+  {
+    "fecha_valor": "2026-02-23",
+    "usd_rate": 405.3518
+  },
+  {
+    "fecha_valor": "2026-02-24",
+    "usd_rate": 407.3786
+  },
+  {
+    "fecha_valor": "2026-02-25",
+    "usd_rate": 411.0857
+  },
+  {
+    "fecha_valor": "2026-02-26",
+    "usd_rate": 414.0455
+  },
+  {
+    "fecha_valor": "2026-02-27",
+    "usd_rate": 417.3579
+  },
+  {
+    "fecha_valor": "2026-03-02",
+    "usd_rate": 419.9873
+  },
+  {
+    "fecha_valor": "2026-03-03",
+    "usd_rate": 421.8772
+  },
+  {
+    "fecha_valor": "2026-03-04",
+    "usd_rate": 425.6741
+  },
+  {
+    "fecha_valor": "2026-03-05",
+    "usd_rate": 427.9302
+  },
+  {
+    "fecha_valor": "2026-03-06",
+    "usd_rate": 431.0113
+  },
+  {
+    "fecha_valor": "2026-03-09",
+    "usd_rate": 433.1664
+  },
+  {
+    "fecha_valor": "2026-03-10",
+    "usd_rate": 436.2419
+  },
+  {
+    "fecha_valor": "2026-03-11",
+    "usd_rate": 438.205
+  },
+  {
+    "fecha_valor": "2026-03-12",
+    "usd_rate": 440.9657
+  },
+  {
+    "fecha_valor": "2026-03-13",
+    "usd_rate": 443.2587
+  },
+  {
+    "fecha_valor": "2026-03-16",
+    "usd_rate": 446.8048
+  },
+  {
+    "fecha_valor": "2026-03-17",
+    "usd_rate": 448.3686
+  },
+  {
+    "fecha_valor": "2026-03-18",
+    "usd_rate": 451.5072
+  },
+  {
+    "fecha_valor": "2026-03-20",
+    "usd_rate": 455.2547
+  },
+  {
+    "fecha_valor": "2026-03-23",
+    "usd_rate": 457.0757
+  },
+  {
+    "fecha_valor": "2026-03-24",
+    "usd_rate": 459.4525
+  },
+  {
+    "fecha_valor": "2026-03-25",
+    "usd_rate": 462.6687
+  },
+  {
+    "fecha_valor": "2026-03-26",
+    "usd_rate": 466.6014
+  },
+  {
+    "fecha_valor": "2026-03-27",
+    "usd_rate": 468.5145
+  },
+  {
+    "fecha_valor": "2026-03-30",
+    "usd_rate": 471.7004
+  },
+  {
+    "fecha_valor": "2026-03-31",
+    "usd_rate": 473.8702
+  },
+  {
+    "fecha_valor": "2026-04-01",
+    "usd_rate": 473.9176
+  },
+  {
+    "fecha_valor": "2026-04-06",
+    "usd_rate": 474.0598
+  },
+  {
+    "fecha_valor": "2026-04-07",
+    "usd_rate": 474.5338
+  },
+  {
+    "fecha_valor": "2026-04-08",
+    "usd_rate": 475.0083
+  },
+  {
+    "fecha_valor": "2026-04-09",
+    "usd_rate": 475.9583
+  },
+  {
+    "fecha_valor": "2026-04-10",
+    "usd_rate": 476.4342
+  },
+  {
+    "fecha_valor": "2026-04-13",
+    "usd_rate": 477.1488
+  },
+  {
+    "fecha_valor": "2026-04-14",
+    "usd_rate": 477.6259
+  },
+  {
+    "fecha_valor": "2026-04-15",
+    "usd_rate": 478.5811
+  },
+  {
+    "fecha_valor": "2026-04-16",
+    "usd_rate": 479.7775
+  },
+  {
+    "fecha_valor": "2026-04-17",
+    "usd_rate": 480.2572
+  },
+  {
+    "fecha_valor": "2026-04-20",
+    "usd_rate": 481.2177
+  },
+  {
+    "fecha_valor": "2026-04-21",
+    "usd_rate": 481.6989
+  },
+  {
+    "fecha_valor": "2026-04-22",
+    "usd_rate": 482.7586
+  },
+  {
+    "fecha_valor": "2026-04-23",
+    "usd_rate": 483.3379
+  },
+  {
+    "fecha_valor": "2026-04-24",
+    "usd_rate": 483.8695
+  },
+  {
+    "fecha_valor": "2026-04-27",
+    "usd_rate": 484.7404
+  },
+  {
+    "fecha_valor": "2026-04-28",
+    "usd_rate": 485.2251
+  },
+  {
+    "fecha_valor": "2026-04-29",
+    "usd_rate": 486.1955
+  },
+  {
+    "fecha_valor": "2026-04-30",
+    "usd_rate": 487.1192
+  },
+  {
+    "fecha_valor": "2026-05-04",
+    "usd_rate": 489.5547
+  },
+  {
+    "fecha_valor": "2026-05-05",
+    "usd_rate": 490.0442
+  },
+  {
+    "fecha_valor": "2026-05-06",
+    "usd_rate": 493.3765
+  },
+  {
+    "fecha_valor": "2026-05-07",
+    "usd_rate": 496.8301
+  },
+  {
+    "fecha_valor": "2026-05-08",
+    "usd_rate": 499.8608
+  },
+  {
+    "fecha_valor": "2026-05-11",
+    "usd_rate": 500.4606
+  },
+  {
+    "fecha_valor": "2026-05-12",
+    "usd_rate": 504.9146
+  },
+  {
+    "fecha_valor": "2026-05-13",
+    "usd_rate": 508.6004
+  },
+  {
+    "fecha_valor": "2026-05-14",
+    "usd_rate": 510.7873
+  },
+  {
+    "fecha_valor": "2026-05-15",
+    "usd_rate": 515.18
+  },
+  {
+    "fecha_valor": "2026-05-19",
+    "usd_rate": 517.9619
+  },
+  {
+    "fecha_valor": "2026-05-20",
+    "usd_rate": 520.9142
+  },
+  {
+    "fecha_valor": "2026-05-21",
+    "usd_rate": 523.675
+  },
+  {
+    "fecha_valor": "2026-05-22",
+    "usd_rate": 526.8694
+  },
+  {
+    "fecha_valor": "2026-05-25",
+    "usd_rate": 530.5047
+  },
+  {
+    "fecha_valor": "2026-05-26",
+    "usd_rate": 535.3853
+  },
+  {
+    "fecha_valor": "2026-05-27",
+    "usd_rate": 540.0431
+  },
+  {
+    "fecha_valor": "2026-05-28",
+    "usd_rate": 544.5794
+  },
+  {
+    "fecha_valor": "2026-05-29",
+    "usd_rate": 549.3716
+  },
+  {
+    "fecha_valor": "2026-06-01",
+    "usd_rate": 554.4258
+  },
+  {
+    "fecha_valor": "2026-06-02",
+    "usd_rate": 557.9741
+  },
+  {
+    "fecha_valor": "2026-06-03",
+    "usd_rate": 558.6436
+  },
+  {
+    "fecha_valor": "2026-06-04",
+    "usd_rate": 560.3753
+  },
+  {
+    "fecha_valor": "2026-06-05",
+    "usd_rate": 563.2892
+  },
+  {
+    "fecha_valor": "2026-06-09",
+    "usd_rate": 567.6828
+  },
+  {
+    "fecha_valor": "2026-06-10",
+    "usd_rate": 572.6784
+  },
+  {
+    "fecha_valor": "2026-06-11",
+    "usd_rate": 577.5461
+  },
+  {
+    "fecha_valor": "2026-06-12",
+    "usd_rate": 582.6862
+  },
+  {
+    "fecha_valor": "2026-06-15",
+    "usd_rate": 587.4059
+  },
+  {
+    "fecha_valor": "2026-06-16",
+    "usd_rate": 592.5163
+  },
+  {
+    "fecha_valor": "2026-06-17",
+    "usd_rate": 596.7824
+  },
+  {
+    "fecha_valor": "2026-06-18",
+    "usd_rate": 602.3324
+  },
+  {
+    "fecha_valor": "2026-06-19",
+    "usd_rate": 607.3919
+  },
+  {
+    "fecha_valor": "2026-06-22",
+    "usd_rate": 612.4332
+  },
+  {
+    "fecha_valor": "2026-06-23",
+    "usd_rate": 617.6388
+  },
+  {
+    "fecha_valor": "2026-06-25",
+    "usd_rate": 621.5299
+  },
+  {
+    "fecha_valor": "2026-06-26",
+    "usd_rate": 622.2135
+  },
+  {
+    "fecha_valor": "2026-06-30",
+    "usd_rate": 623.0223
+  },
+  {
+    "fecha_valor": "2026-07-01",
+    "usd_rate": 633.3644
+  },
+  {
+    "fecha_valor": "2026-07-02",
+    "usd_rate": 639.7029
+  },
+  {
+    "fecha_valor": "2026-07-03",
+    "usd_rate": 652.9726
+  },
+  {
+    "fecha_valor": "2026-07-06",
+    "usd_rate": 667.05
+  },
+  {
+    "fecha_valor": "2026-07-07",
+    "usd_rate": 674.9305
+  },
+  {
+    "fecha_valor": "2026-07-08",
+    "usd_rate": 685.9427
+  },
+  {
+    "fecha_valor": "2026-07-09",
+    "usd_rate": 700.2249
+  },
+  {
+    "fecha_valor": "2026-07-10",
+    "usd_rate": 709.6935
+  },
+  {
+    "fecha_valor": "2026-07-13",
+    "usd_rate": 721.3456
+  },
+  {
+    "fecha_valor": "2026-07-14",
+    "usd_rate": 723.999
+  },
+  {
+    "fecha_valor": "2026-07-15",
+    "usd_rate": 725.747
+  },
+  {
+    "fecha_valor": "2026-07-16",
+    "usd_rate": 727.4512
+  },
+  {
+    "fecha_valor": "2026-07-17",
+    "usd_rate": 732.4787
+  },
+  {
+    "fecha_valor": "2026-07-20",
+    "usd_rate": 736.9339
+  },
+  {
+    "fecha_valor": "2026-07-21",
+    "usd_rate": 737.2321
+  },
+  {
+    "fecha_valor": "2026-07-22",
+    "usd_rate": 737.2321
+  },
+  {
+    "fecha_valor": "2026-07-23",
+    "usd_rate": 737.8816
+  },
+  {
+    "fecha_valor": "2026-07-27",
+    "usd_rate": 742.2292
+  },
+  {
+    "fecha_valor": "2026-07-28",
+    "usd_rate": 742.8105
+  },
+  {
+    "fecha_valor": "2026-07-29",
+    "usd_rate": 744.2264
+  },
+  {
+    "fecha_valor": "2026-07-30",
+    "usd_rate": 745.6371
+  },
+  {
+    "fecha_valor": "2026-07-31",
+    "usd_rate": 746.6297
+  },
+  {
+    "fecha_valor": "2026-08-03",
+    "usd_rate": 748.7864
+  },
+  {
+    "fecha_valor": "2026-08-04",
+    "usd_rate": 752.0943
+  },
+  {
+    "fecha_valor": "2026-08-05",
+    "usd_rate": 755.1552
+  },
+  {
+    "fecha_valor": "2026-08-06",
+    "usd_rate": 755.9001
+  },
+  {
+    "fecha_valor": "2026-08-07",
+    "usd_rate": 756.7083
+  },
+  {
+    "fecha_valor": "2026-08-10",
+    "usd_rate": 757.5406
+  },
+  {
+    "fecha_valor": "2026-08-11",
+    "usd_rate": 761.2167
+  },
+  {
+    "fecha_valor": "2026-08-12",
+    "usd_rate": 764.3486
+  },
+  {
+    "fecha_valor": "2026-08-13",
+    "usd_rate": 766.8603
+  },
+  {
+    "fecha_valor": "2026-08-14",
+    "usd_rate": 771.0714
+  },
+  {
+    "fecha_valor": "2026-08-17",
+    "usd_rate": 772.5441
+  },
+  {
+    "fecha_valor": "2026-08-18",
+    "usd_rate": 773.3125
+  },
+  {
+    "fecha_valor": "2026-08-19",
+    "usd_rate": 775.3356
+  },
+  {
+    "fecha_valor": "2026-08-20",
+    "usd_rate": 777.4161
+  },
+  {
+    "fecha_valor": "2026-08-21",
+    "usd_rate": 779.9522
+  },
+  {
+    "fecha_valor": "2026-08-24",
+    "usd_rate": 784.6633
+  },
+  {
+    "fecha_valor": "2026-08-25",
+    "usd_rate": 785.0693
+  },
+  {
+    "fecha_valor": "2026-08-26",
+    "usd_rate": 787.5196
+  },
+  {
+    "fecha_valor": "2026-08-27",
+    "usd_rate": 791.3248
+  },
+  {
+    "fecha_valor": "2026-08-28",
+    "usd_rate": 791.6667
+  },
+  {
+    "fecha_valor": "2026-08-31",
+    "usd_rate": 794.9917
+  },
+  {
+    "fecha_valor": "2026-09-01",
+    "usd_rate": 798.326
+  },
+  {
+    "fecha_valor": "2026-09-02",
+    "usd_rate": 801.1752
+  },
+  {
+    "fecha_valor": "2026-09-03",
+    "usd_rate": 804.8109
+  },
+  {
+    "fecha_valor": "2026-09-04",
+    "usd_rate": 807.3862
+  },
+  {
+    "fecha_valor": "2026-09-07",
+    "usd_rate": 813.7361
+  },
+  {
+    "fecha_valor": "2026-09-08",
+    "usd_rate": 814.6908
+  },
+  {
+    "fecha_valor": "2026-09-09",
+    "usd_rate": 820.1018
+  },
+  {
+    "fecha_valor": "2026-09-10",
+    "usd_rate": 827.7371
+  },
+  {
+    "fecha_valor": "2026-09-11",
+    "usd_rate": 832.4883
+  },
+  {
+    "fecha_valor": "2026-09-15",
+    "usd_rate": 842.2067
+  },
+  {
+    "fecha_valor": "2026-09-16",
+    "usd_rate": 846.5131
+  },
+  {
+    "fecha_valor": "2026-09-17",
+    "usd_rate": 847.4442
+  },
+  {
+    "fecha_valor": "2026-09-18",
+    "usd_rate": 848.5458
+  },
+  {
+    "fecha_valor": "2026-09-21",
+    "usd_rate": 849.564
+  },
+  {
+    "fecha_valor": "2026-09-22",
+    "usd_rate": 852.4168
+  },
+  {
+    "fecha_valor": "2026-09-23",
+    "usd_rate": 853.4993
+  },
+  {
+    "fecha_valor": "2026-09-24",
+    "usd_rate": 854.4637
+  },
+  {
+    "fecha_valor": "2026-09-25",
+    "usd_rate": 855.6625
+  },
+  {
+    "fecha_valor": "2026-09-28",
+    "usd_rate": 857.0058
+  },
+  {
+    "fecha_valor": "2026-09-29",
+    "usd_rate": 857.8876
+  },
+  {
+    "fecha_valor": "2026-09-30",
+    "usd_rate": 859.0629
+  },
+  {
+    "fecha_valor": "2026-10-01",
+    "usd_rate": 860.1753
+  },
+  {
+    "fecha_valor": "2026-10-02",
+    "usd_rate": 866.5612
+  },
+  {
+    "fecha_valor": "2026-10-05",
+    "usd_rate": 871.3689
+  },
+  {
+    "fecha_valor": "2026-10-06",
+    "usd_rate": 872.3927
+  },
+  {
+    "fecha_valor": "2026-10-07",
+    "usd_rate": 873.867
+  },
+  {
+    "fecha_valor": "2026-10-08",
+    "usd_rate": 874.7321
+  },
+  {
+    "fecha_valor": "2026-10-09",
+    "usd_rate": 875.6505
+  },
+  {
+    "fecha_valor": "2026-10-13",
+    "usd_rate": 876.7976
+  },
+  {
+    "fecha_valor": "2026-10-14",
+    "usd_rate": 877.9023
+  },
+  {
+    "fecha_valor": "2026-10-15",
+    "usd_rate": 879.1225
+  },
+  {
+    "fecha_valor": "2026-10-16",
+    "usd_rate": 880.1159
+  },
+  {
+    "fecha_valor": "2026-10-19",
+    "usd_rate": 881.0664
+  },
+  {
+    "fecha_valor": "2026-10-20",
+    "usd_rate": 881.8769
+  },
+  {
+    "fecha_valor": "2026-10-21",
+    "usd_rate": 883.3963
+  },
+  {
+    "fecha_valor": "2026-10-22",
+    "usd_rate": 884.7496
+  },
+  {
+    "fecha_valor": "2026-10-23",
+    "usd_rate": 886.2271
+  },
+  {
+    "fecha_valor": "2026-10-27",
+    "usd_rate": 887.302
+  },
+  {
+    "fecha_valor": "2026-10-28",
+    "usd_rate": 888.1183
+  },
+  {
+    "fecha_valor": "2026-10-29",
+    "usd_rate": 888.8909
+  },
+  {
+    "fecha_valor": "2026-10-30",
+    "usd_rate": 889.2553
+  },
+  {
+    "fecha_valor": "2026-11-02",
+    "usd_rate": 889.5754
+  },
+  {
+    "fecha_valor": "2026-11-03",
+    "usd_rate": 891.1054
+  },
+  {
+    "fecha_valor": "2026-11-04",
+    "usd_rate": 893.2173
+  },
+  {
+    "fecha_valor": "2026-11-05",
+    "usd_rate": 894.8876
+  },
+  {
+    "fecha_valor": "2026-11-06",
+    "usd_rate": 896.1225
+  },
+  {
+    "fecha_valor": "2026-11-09",
+    "usd_rate": 897.5383
+  },
+  {
+    "fecha_valor": "2026-11-10",
+    "usd_rate": 899.2705
+  },
+  {
+    "fecha_valor": "2026-11-11",
+    "usd_rate": 901.6175
+  },
+  {
+    "fecha_valor": "2026-11-12",
+    "usd_rate": 904.4485
+  },
+  {
+    "fecha_valor": "2026-11-13",
+    "usd_rate": 911.6243
+  },
+  {
+    "fecha_valor": "2026-11-16",
+    "usd_rate": 914.0218
+  },
+  {
+    "fecha_valor": "2026-11-17",
+    "usd_rate": 915.7476
+  },
+  {
+    "fecha_valor": "2026-11-18",
+    "usd_rate": 916.6477
+  },
+  {
+    "fecha_valor": "2026-11-19",
+    "usd_rate": 917.7751
+  },
+  {
+    "fecha_valor": "2026-11-20",
+    "usd_rate": 918.7662
+  },
+  {
+    "fecha_valor": "2026-11-24",
+    "usd_rate": 919.8227
+  },
+  {
+    "fecha_valor": "2026-11-25",
+    "usd_rate": 922.5637
+  },
+  {
+    "fecha_valor": "2026-11-26",
+    "usd_rate": 924.3534
+  },
+  {
+    "fecha_valor": "2026-11-27",
+    "usd_rate": 926.3592
+  },
+  {
+    "fecha_valor": "2026-11-30",
+    "usd_rate": 928.5454
+  },
+  {
+    "fecha_valor": "2026-12-01",
+    "usd_rate": 930.0032
+  },
+  {
+    "fecha_valor": "2026-12-02",
+    "usd_rate": 932.0864
+  },
+  {
+    "fecha_valor": "2026-12-03",
+    "usd_rate": 934.2954
+  },
+  {
+    "fecha_valor": "2026-12-04",
+    "usd_rate": 935.4819
+  },
+  {
+    "fecha_valor": "2026-12-07",
+    "usd_rate": 936.3518
+  },
+  {
+    "fecha_valor": "2026-12-08",
+    "usd_rate": 936.9604
+  },
+  {
+    "fecha_valor": "2026-12-09",
+    "usd_rate": 937.3539
+  },
+  {
+    "fecha_valor": "2026-12-10",
+    "usd_rate": 938.4037
+  },
+  {
+    "fecha_valor": "2026-12-11",
+    "usd_rate": 939.3233
+  },
+  {
+    "fecha_valor": "2026-12-15",
+    "usd_rate": 939.5581
+  },
+  {
+    "fecha_valor": "2026-12-16",
+    "usd_rate": 939.7554
+  },
+  {
+    "fecha_valor": "2026-12-17",
+    "usd_rate": 939.9151
+  },
+  {
+    "fecha_valor": "2026-12-18",
+    "usd_rate": 940.7704
+  },
+  {
+    "fecha_valor": "2026-12-21",
+    "usd_rate": 947.4028
+  }
 ]

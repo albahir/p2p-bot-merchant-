@@ -2349,26 +2349,53 @@ def _resolve_convert_fifo_cost_ves(
     return round(fifo_cost_total_ves, 2), round(rem_to_consume, 8)
 
 
-@router.post("/wallet-movements/sync-binance-pay", response_model=SyncBinancePayResponse)
-def sync_binance_pay_movements(
-    payload: SyncBinancePayRequest,
-    db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_trader)],
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> SyncBinancePayResponse:
-    """Sincroniza transferencias Binance Pay / Binance ID (solo lectura, con cooldown de 60s por usuario)."""
-    import httpx
+class BinancePaySyncJobStartResponse(BaseModel):
+    job_id: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
 
+
+class BinancePaySyncJobStatusResponse(BaseModel):
+    job_id: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
+    stage: str = "Iniciando"
+    error: str | None = None
+    result: SyncBinancePayResponse | None = None
+
+
+_BINANCE_PAY_SYNC_JOBS: dict[str, dict[str, Any]] = {}
+_BINANCE_PAY_SYNC_JOBS_LOCK = threading.Lock()
+
+
+def _prune_binance_pay_sync_jobs(now_ts: float) -> None:
+    expired = [
+        jid
+        for jid, info in _BINANCE_PAY_SYNC_JOBS.items()
+        if (now_ts - float(info.get("updated_at", 0.0))) > _STATEMENT_JOB_TTL_SECONDS
+        or (
+            info.get("delivered_at") is not None
+            and (now_ts - float(info["delivered_at"])) > _STATEMENT_JOB_DELIVERED_TTL_SECONDS
+        )
+    ]
+    for jid in expired:
+        _BINANCE_PAY_SYNC_JOBS.pop(jid, None)
+    if len(_BINANCE_PAY_SYNC_JOBS) > _STATEMENT_JOB_MAX_ITEMS:
+        ordered = sorted(
+            _BINANCE_PAY_SYNC_JOBS.items(),
+            key=lambda kv: float(kv[1].get("updated_at", 0.0)),
+        )
+        for jid, _ in ordered[: len(_BINANCE_PAY_SYNC_JOBS) - _STATEMENT_JOB_MAX_ITEMS]:
+            _BINANCE_PAY_SYNC_JOBS.pop(jid, None)
+
+
+def _preflight_binance_pay_sync(
+    payload: SyncBinancePayRequest,
+    db: Session,
+    uid: int,
+    settings: Settings,
+) -> tuple[str, str]:
     from src.api.routes.settings import _user_binance_key_names
-    from src.core.binance_client import (
-        BinanceAuthError,
-        BinanceP2PClient,
-        BinanceTransientError,
-        BinanceWeightExceededError,
-    )
     from src.security.api_key_manager import ApiKeyManager
 
-    uid = int(current_user.id) if current_user and current_user.id is not None else 0
     eff_scope = payload.sync_scope or "month"
     cooldown_key = (uid, eff_scope)
     now_mono = time.monotonic()
@@ -2395,6 +2422,26 @@ def sync_binance_pay_movements(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Configura primero tu API Key de Binance en Configuración.",
         )
+    return api_key, private_key
+
+
+def _execute_sync_binance_pay_movements(
+    payload: SyncBinancePayRequest,
+    db: Session,
+    uid: int,
+    settings: Settings,
+) -> SyncBinancePayResponse:
+    import httpx
+
+    from src.core.binance_client import (
+        BinanceAuthError,
+        BinanceP2PClient,
+        BinanceTransientError,
+        BinanceWeightExceededError,
+    )
+
+    eff_scope = payload.sync_scope or "month"
+    api_key, private_key = _preflight_binance_pay_sync(payload, db, uid, settings)
 
     period_row = _get_period_balance_row(db, uid or None, f"{payload.year}-{payload.month:02d}")
     cutoff_date = cast(date | None, period_row.cutoff_start_date) if period_row is not None else None
@@ -2404,7 +2451,7 @@ def sync_binance_pay_movements(
     start_ms = int(start_dt.replace(tzinfo=UTC).timestamp() * 1000)
     end_ms = max(start_ms + 1000, int(eff_end.replace(tzinfo=UTC).timestamp() * 1000))
 
-    _BINANCE_PAY_SYNC_COOLDOWN[cooldown_key] = now_mono
+    _BINANCE_PAY_SYNC_COOLDOWN[(uid, eff_scope)] = time.monotonic()
     client = BinanceP2PClient(api_key=api_key, private_key_pem=private_key)
     sync_warnings: list[str] = []
 
@@ -2923,6 +2970,114 @@ def sync_binance_pay_movements(
         convert_newest_at=conv_newest_at,
         convert_total_pairs=conv_total_pairs,
     )
+
+
+@router.post("/wallet-movements/sync-binance-pay", response_model=SyncBinancePayResponse)
+def sync_binance_pay_movements(
+    payload: SyncBinancePayRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SyncBinancePayResponse:
+    """Sincroniza transferencias Binance Pay / Binance ID (solo lectura, con cooldown de 60s por usuario)."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else 0
+    return _execute_sync_binance_pay_movements(payload, db, uid, settings)
+
+
+@router.post("/wallet-movements/sync-binance-pay/jobs", response_model=BinancePaySyncJobStartResponse)
+def start_sync_binance_pay_job(
+    payload: SyncBinancePayRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> BinancePaySyncJobStartResponse:
+    """Inicia la sincronización Pay/Spot/Convert en segundo plano (inmune a HTTP 524 de Cloudflare)."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else 0
+    _preflight_binance_pay_sync(payload, db, uid, settings)
+
+    job_id = secrets.token_urlsafe(16)
+    now_ts = time.monotonic()
+    with _BINANCE_PAY_SYNC_JOBS_LOCK:
+        _prune_binance_pay_sync_jobs(now_ts)
+        _BINANCE_PAY_SYNC_JOBS[job_id] = {
+            "user_id": uid,
+            "status": "PENDING",
+            "stage": "Sincronizando Binance (Pay / Spot / Convert)",
+            "error": None,
+            "result": None,
+            "updated_at": now_ts,
+        }
+
+    session_factory = sessionmaker(bind=db.get_bind(), autocommit=False, autoflush=False)
+
+    def _worker() -> None:
+        bg_db = session_factory()
+        try:
+            with _BINANCE_PAY_SYNC_JOBS_LOCK:
+                if job_id in _BINANCE_PAY_SYNC_JOBS:
+                    _BINANCE_PAY_SYNC_JOBS[job_id]["status"] = "RUNNING"
+                    _BINANCE_PAY_SYNC_JOBS[job_id]["updated_at"] = time.monotonic()
+            res = _execute_sync_binance_pay_movements(payload, bg_db, uid, settings)
+            with _BINANCE_PAY_SYNC_JOBS_LOCK:
+                info = _BINANCE_PAY_SYNC_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "COMPLETED"
+                    info["stage"] = "Completado"
+                    info["result"] = res
+                    info["updated_at"] = time.monotonic()
+        except HTTPException as exc:
+            with _BINANCE_PAY_SYNC_JOBS_LOCK:
+                info = _BINANCE_PAY_SYNC_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "FAILED"
+                    info["stage"] = "Error"
+                    info["error"] = str(exc.detail)
+                    info["updated_at"] = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger("accounting_route").error(
+                "Error en sync asíncrono Binance Pay/Convert (%s): %s",
+                type(exc).__name__,
+                str(exc)[:180],
+            )
+            with _BINANCE_PAY_SYNC_JOBS_LOCK:
+                info = _BINANCE_PAY_SYNC_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "FAILED"
+                    info["stage"] = "Error"
+                    info["error"] = f"Error sincronizando Binance ({type(exc).__name__}): {str(exc)[:180]}"
+                    info["updated_at"] = time.monotonic()
+        finally:
+            bg_db.close()
+
+    threading.Thread(target=_worker, name=f"bpay-sync-{job_id[:8]}", daemon=True).start()
+    return BinancePaySyncJobStartResponse(job_id=job_id, status="PENDING")
+
+
+@router.get("/wallet-movements/sync-binance-pay/jobs/{job_id}", response_model=BinancePaySyncJobStatusResponse)
+def get_sync_binance_pay_job(
+    job_id: str,
+    current_user: Annotated[User, Depends(require_trader)],
+) -> BinancePaySyncJobStatusResponse:
+    """Consulta el progreso o resultado de una sincronización Pay/Convert en segundo plano."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else 0
+    with _BINANCE_PAY_SYNC_JOBS_LOCK:
+        info = _BINANCE_PAY_SYNC_JOBS.get(job_id)
+        if info is None or info.get("user_id") != uid:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Trabajo de sincronización no encontrado o expirado.",
+            )
+        if info["status"] in ("COMPLETED", "FAILED") and info.get("delivered_at") is None:
+            info["delivered_at"] = time.monotonic()
+        return BinancePaySyncJobStatusResponse(
+            job_id=job_id,
+            status=info["status"],
+            stage=str(info.get("stage", "Procesando")),
+            error=info.get("error"),
+            result=info.get("result"),
+        )
 
 
 class ConvertCryptoRequest(BaseModel):

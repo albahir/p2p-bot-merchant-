@@ -1,10 +1,15 @@
 """Rutas de gestión, sincronización y descarga de órdenes de Binance P2P."""
 
-from typing import Annotated, Any
+import logging
+import secrets
+import threading
+import time
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile, status
+from pydantic import BaseModel
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from config.settings import Settings
 from src.api.deps import get_db, get_settings, require_authenticated, require_trader
@@ -148,24 +153,51 @@ def list_orders(
     )
 
 
-@router.post("/sync", response_model=SyncOrdersResponse)
-def sync_binance_orders(
-    req: SyncOrdersRequest,
-    db: Annotated[Session, Depends(get_db)],
-    current_user: Annotated[User, Depends(require_trader)],
-    settings: Annotated[Settings, Depends(get_settings)],
-) -> SyncOrdersResponse:
-    """Extrae el historial oficial de órdenes de Binance P2P vía API oficial."""
-    from datetime import date as date_cls
+class SyncOrdersJobStartResponse(BaseModel):
+    job_id: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
 
-    from sqlalchemy.orm import sessionmaker
 
+class SyncOrdersJobStatusResponse(BaseModel):
+    job_id: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
+    stage: str = "Iniciando"
+    error: str | None = None
+    result: SyncOrdersResponse | None = None
+
+
+_ORDER_SYNC_JOBS: dict[str, dict[str, Any]] = {}
+_ORDER_SYNC_JOBS_LOCK = threading.Lock()
+_ORDER_SYNC_JOB_TTL_SECONDS = 900.0
+_ORDER_SYNC_JOB_DELIVERED_TTL_SECONDS = 60.0
+_ORDER_SYNC_JOB_MAX_ITEMS = 16
+
+
+def _prune_order_sync_jobs(now_ts: float) -> None:
+    expired = [
+        jid
+        for jid, info in _ORDER_SYNC_JOBS.items()
+        if (now_ts - float(info.get("updated_at", 0.0))) > _ORDER_SYNC_JOB_TTL_SECONDS
+        or (
+            info.get("delivered_at") is not None
+            and (now_ts - float(info["delivered_at"])) > _ORDER_SYNC_JOB_DELIVERED_TTL_SECONDS
+        )
+    ]
+    for jid in expired:
+        _ORDER_SYNC_JOBS.pop(jid, None)
+    if len(_ORDER_SYNC_JOBS) > _ORDER_SYNC_JOB_MAX_ITEMS:
+        ordered = sorted(
+            _ORDER_SYNC_JOBS.items(),
+            key=lambda kv: float(kv[1].get("updated_at", 0.0)),
+        )
+        for jid, _ in ordered[: len(_ORDER_SYNC_JOBS) - _ORDER_SYNC_JOB_MAX_ITEMS]:
+            _ORDER_SYNC_JOBS.pop(jid, None)
+
+
+def _resolve_user_binance_keys(db: Session, settings: Settings, uid: int | None) -> tuple[str, str]:
     from src.api.routes.settings import _user_binance_key_names
-    from src.core.binance_client import BinanceP2PClient
-    from src.data.models import AccountingPeriodBalance
     from src.security.api_key_manager import ApiKeyManager
 
-    uid = int(current_user.id) if current_user and current_user.id is not None else None
     k_api, k_priv, _ = _user_binance_key_names(uid)
     api_key = ""
     private_key = ""
@@ -176,7 +208,6 @@ def sync_binance_orders(
         private_key = (km.get_secret(k_priv) or "").strip()
     except (ValueError, KeyError, OSError, RuntimeError, TypeError):
         pass
-
     if not api_key or not private_key:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -185,6 +216,21 @@ def sync_binance_orders(
                 "Ve a Configuración → API de Binance, guarda tu API Key y clave secreta/privada, y vuelve a intentar."
             ),
         )
+    return api_key, private_key
+
+
+def _execute_sync_binance_orders(
+    req: SyncOrdersRequest,
+    db: Session,
+    uid: int | None,
+    settings: Settings,
+) -> SyncOrdersResponse:
+    from datetime import date as date_cls
+
+    from src.core.binance_client import BinanceP2PClient
+    from src.data.models import AccountingPeriodBalance
+
+    api_key, private_key = _resolve_user_binance_keys(db, settings, uid)
 
     eff_start_date: date_cls | None = None
     if req.start_date:
@@ -313,6 +359,112 @@ def sync_binance_orders(
         warnings=result.warnings,
         message=summary_msg,
     )
+
+
+@router.post("/sync", response_model=SyncOrdersResponse)
+def sync_binance_orders(
+    req: SyncOrdersRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SyncOrdersResponse:
+    """Extrae el historial oficial de órdenes de Binance P2P vía API oficial."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    return _execute_sync_binance_orders(req, db, uid, settings)
+
+
+@router.post("/sync/jobs", response_model=SyncOrdersJobStartResponse)
+def start_sync_binance_orders_job(
+    req: SyncOrdersRequest,
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> SyncOrdersJobStartResponse:
+    """Inicia la sincronización de órdenes P2P en segundo plano (inmune a HTTP 524 de Cloudflare)."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    _resolve_user_binance_keys(db, settings, uid)
+
+    job_id = secrets.token_urlsafe(16)
+    now_ts = time.monotonic()
+    with _ORDER_SYNC_JOBS_LOCK:
+        _prune_order_sync_jobs(now_ts)
+        _ORDER_SYNC_JOBS[job_id] = {
+            "user_id": uid,
+            "status": "PENDING",
+            "stage": "Consultando órdenes P2P en Binance",
+            "error": None,
+            "result": None,
+            "updated_at": now_ts,
+        }
+
+    session_factory = sessionmaker(bind=db.get_bind(), autocommit=False, autoflush=False)
+
+    def _worker() -> None:
+        bg_db = session_factory()
+        try:
+            with _ORDER_SYNC_JOBS_LOCK:
+                if job_id in _ORDER_SYNC_JOBS:
+                    _ORDER_SYNC_JOBS[job_id]["status"] = "RUNNING"
+                    _ORDER_SYNC_JOBS[job_id]["updated_at"] = time.monotonic()
+            res = _execute_sync_binance_orders(req, bg_db, uid, settings)
+            with _ORDER_SYNC_JOBS_LOCK:
+                info = _ORDER_SYNC_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "COMPLETED"
+                    info["stage"] = "Completado"
+                    info["result"] = res
+                    info["updated_at"] = time.monotonic()
+        except HTTPException as exc:
+            with _ORDER_SYNC_JOBS_LOCK:
+                info = _ORDER_SYNC_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "FAILED"
+                    info["stage"] = "Error"
+                    info["error"] = str(exc.detail)
+                    info["updated_at"] = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            logging.getLogger("orders_route").error(
+                "Error en sync asíncrono de órdenes (%s): %s",
+                type(exc).__name__,
+                str(exc)[:180],
+            )
+            with _ORDER_SYNC_JOBS_LOCK:
+                info = _ORDER_SYNC_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "FAILED"
+                    info["stage"] = "Error"
+                    info["error"] = f"Error sincronizando órdenes ({type(exc).__name__}): {str(exc)[:180]}"
+                    info["updated_at"] = time.monotonic()
+        finally:
+            bg_db.close()
+
+    threading.Thread(target=_worker, name=f"orders-sync-{job_id[:8]}", daemon=True).start()
+    return SyncOrdersJobStartResponse(job_id=job_id, status="PENDING")
+
+
+@router.get("/sync/jobs/{job_id}", response_model=SyncOrdersJobStatusResponse)
+def get_sync_binance_orders_job(
+    job_id: str,
+    current_user: Annotated[User, Depends(require_trader)],
+) -> SyncOrdersJobStatusResponse:
+    """Consulta el progreso o resultado de un trabajo de sincronización de órdenes (aislado por usuario)."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    with _ORDER_SYNC_JOBS_LOCK:
+        info = _ORDER_SYNC_JOBS.get(job_id)
+        if info is None or info.get("user_id") != uid:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Trabajo de sincronización no encontrado o expirado.",
+            )
+        if info["status"] in ("COMPLETED", "FAILED") and info.get("delivered_at") is None:
+            info["delivered_at"] = time.monotonic()
+        return SyncOrdersJobStatusResponse(
+            job_id=job_id,
+            status=info["status"],
+            stage=str(info.get("stage", "Procesando")),
+            error=info.get("error"),
+            result=info.get("result"),
+        )
 
 
 @router.post("/upload", response_model=SyncOrdersResponse)
