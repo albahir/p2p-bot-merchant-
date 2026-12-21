@@ -2896,6 +2896,7 @@ def recompute_all_convert_costs(
 
     checked_pairs = 0
     updated_pairs = 0
+    resolved_convert_targets: list[tuple[WalletMovement, WalletMovement | None, float]] = []
     for ev_dt, _, _, kind, payload_obj in events:
         if kind == "ORDER":
             ord_o = cast(Order, payload_obj)
@@ -2955,11 +2956,18 @@ def recompute_all_convert_costs(
                     cast(Any, m_out_c).unit_cost_ves = Decimal(str(round(new_total_cost / from_amt, 8)))
                 updated_pairs += 1
             if _resolve_convert_purpose(m_in_c) == "WORK_P2P" and not is_non_p2p_convert_deposit(m_in_c) and to_amt > 0.0:
+                if new_total_cost > 0.0:
+                    resolved_convert_targets.append((m_in_c, m_out_c, round(new_total_cost, 2)))
                 lots_by_asset.setdefault(to_asset, []).append(
                     TaxLot(to_amt, new_total_cost, new_total_cost / to_amt)
                 )
 
-    if updated_pairs > 0 or seeded_rates > 0:
+    synced_journal_entries = AccountingEngine(db=db, user_id=uid).sync_open_period_convert_entries(
+        resolved_convert_targets,
+        auto_commit=False,
+    )
+
+    if updated_pairs > 0 or seeded_rates > 0 or synced_journal_entries:
         db.commit()
     if uid is not None:
         invalidate_ledger_cache(uid)
@@ -2968,6 +2976,7 @@ def recompute_all_convert_costs(
         "checked_pairs": checked_pairs,
         "updated_pairs": updated_pairs,
         "seeded_bcv_rates": seeded_rates,
+        "synced_journal_entries": len(synced_journal_entries),
     }
 
 

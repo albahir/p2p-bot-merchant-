@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from src.data.models import (
     AccountingPeriodBalance,
     BankVoucher,
+    FiscalPeriodSnapshot,
     JournalEntry,
     Order,
     User,
@@ -565,6 +566,218 @@ class AccountingEngine:
             auto_commit=auto_commit,
         )
 
+    def sync_open_period_convert_entries(
+        self,
+        convert_pairs: list[tuple[WalletMovement, WalletMovement | None, float]],
+        *,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Sincroniza append-only (SHA-256) asientos previos de BINANCE_CONVERT en períodos abiertos.
+
+        Corrige asientos legacy contabilizados en 3.1.01 o con costo BCV antiguo cuando
+        recompute_all_convert_costs actualiza el FIFO/BCV de una Convert WORK_P2P, sin
+        mutar ni eliminar filas históricas ni alterar períodos cerrados (FiscalPeriodSnapshot).
+        """
+        if not convert_pairs:
+            return []
+
+        eff_uid = self.user_id
+        if eff_uid is None:
+            for mov_in, mov_out, _ in convert_pairs:
+                cand_uid = getattr(mov_in, "user_id", None) or (getattr(mov_out, "user_id", None) if mov_out else None)
+                if cand_uid is not None:
+                    eff_uid = int(cast(int, cand_uid))
+                    break
+
+        snap_q: Any = self.db.query(FiscalPeriodSnapshot.period)
+        if eff_uid is not None:
+            snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == eff_uid)
+        closed_periods: set[str] = {str(row[0]) for row in snap_q.all() if row and row[0]}
+
+        ap_q: Any = self.db.query(AccountingPeriodBalance.period).filter(AccountingPeriodBalance.is_closed.is_(True))
+        if eff_uid is not None:
+            ap_q = ap_q.filter(AccountingPeriodBalance.user_id == eff_uid)
+        closed_periods.update(str(row[0]) for row in ap_q.all() if row and row[0])
+
+        vet_tz = timezone(timedelta(hours=-4))
+        pair_meta: list[tuple[WalletMovement, WalletMovement, float, str, list[str], datetime]] = []
+        all_ref_candidates: list[str] = []
+
+        for mov_in, mov_out, target_cost in convert_pairs:
+            if mov_out is None:
+                continue
+            if is_wallet_movement_pending(mov_in) or is_non_p2p_convert_deposit(mov_in):
+                continue
+            f_cat = str(getattr(mov_in, "fiscal_category", "") or "OWN_TRANSFER").strip().upper()
+            if f_cat not in ("OWN_TRANSFER", "CAPITAL_CONTRIBUTION"):
+                continue
+            rounded_target = round(max(0.0, float(target_cost or 0.0)), 2)
+            if rounded_target <= 0.0:
+                continue
+
+            raw_ts = (
+                cast(datetime | None, getattr(mov_in, "timestamp", None))
+                or cast(datetime | None, getattr(mov_out, "timestamp", None))
+                or datetime.now(UTC)
+            )
+            aware_ts = raw_ts.replace(tzinfo=UTC) if raw_ts.tzinfo is None else raw_ts
+            period_str = aware_ts.astimezone(vet_tz).strftime("%Y-%m")
+            if period_str in closed_periods:
+                continue
+
+            raw_tx_in = str(getattr(mov_in, "txid", "") or "").strip()
+            base_ref = (
+                raw_tx_in[:-3]
+                if raw_tx_in.endswith(":IN")
+                else (raw_tx_in or f"CONVERT:{getattr(mov_in, 'id', 0)}")
+            )
+            safe_ref = base_ref[:50]
+            ref_candidates = list(
+                dict.fromkeys([
+                    safe_ref,
+                    *self._wallet_movement_ref_candidates(mov_in),
+                    *self._wallet_movement_ref_candidates(mov_out),
+                ])
+            )
+            dt_utc = aware_ts.astimezone(UTC).replace(tzinfo=None)
+            pair_meta.append((mov_in, mov_out, rounded_target, safe_ref, ref_candidates, dt_utc))
+            all_ref_candidates.extend(ref_candidates)
+
+        if not pair_meta or not all_ref_candidates:
+            return []
+
+        unique_refs = list(dict.fromkeys(all_ref_candidates))
+        existing_rows: list[JournalEntry] = []
+        for idx in range(0, len(unique_refs), 500):
+            chunk = unique_refs[idx : idx + 500]
+            je_q = self.db.query(JournalEntry).filter(JournalEntry.reference.in_(chunk))
+            existing_rows.extend(_apply_user_scope(self.db, je_q, JournalEntry, eff_uid).all())
+
+        if not existing_rows:
+            return []
+
+        rows_by_ref: dict[str, list[JournalEntry]] = {}
+        for r in existing_rows:
+            rows_by_ref.setdefault(str(r.reference or ""), []).append(r)
+
+        created_all: list[JournalEntry] = []
+        for mov_in, mov_out, rounded_target, safe_ref, ref_candidates, dt_utc in pair_meta:
+            matched_rows: list[JournalEntry] = []
+            seen_ids: set[int] = set()
+            for cand in ref_candidates:
+                for row in rows_by_ref.get(cand, []):
+                    rid = int(cast(int, getattr(row, "id", 0) or 0))
+                    if rid not in seen_ids:
+                        seen_ids.add(rid)
+                        matched_rows.append(row)
+            if not matched_rows:
+                continue
+
+            from_asset = str(getattr(mov_out, "asset", "") or "CRYPTO").upper()
+            to_asset = str(getattr(mov_in, "asset", "") or "USDT").upper()
+            to_name = f"Activos Criptográficos - {to_asset}"
+            from_name = f"Activos Criptográficos - {from_asset}"
+
+            net_to_1105 = 0.0
+            net_from_1105 = 0.0
+            other_net_credit: dict[tuple[str, str], float] = {}
+
+            for r in matched_rows:
+                code = str(getattr(r, "account_code", "") or "")
+                name = str(getattr(r, "account_name", "") or "")
+                deb = float(getattr(r, "debit", 0.0) or 0.0)
+                cred = float(getattr(r, "credit", 0.0) or 0.0)
+                if code == self.ACCOUNT_USDT_ASSET:
+                    if name == to_name or (from_asset not in name.upper() and to_asset in name.upper()):
+                        net_to_1105 += deb - cred
+                    else:
+                        net_from_1105 += deb - cred
+                else:
+                    key = (code, name)
+                    other_net_credit[key] = other_net_credit.get(key, 0.0) + (cred - deb)
+
+            delta_to = round(rounded_target - net_to_1105, 2)
+            delta_from = round(-rounded_target - net_from_1105, 2)
+            other_deltas = {k: round(v, 2) for k, v in other_net_credit.items() if abs(round(v, 2)) > 0.05}
+
+            if abs(delta_to) <= 0.05 and abs(delta_from) <= 0.05 and not other_deltas:
+                continue
+
+            adj_ref = str(getattr(matched_rows[0], "reference", "") or safe_ref)[:50]
+            from_amt = float(getattr(mov_out, "amount", 0.0) or 0.0)
+            to_amt = float(getattr(mov_in, "amount", 0.0) or 0.0)
+            eff_uc = round(rounded_target / to_amt, 2) if to_amt > 0 else 0.0
+
+            lines: list[dict[str, Any]] = []
+            for (o_code, o_name), net_cred in other_deltas.items():
+                if net_cred > 0.0:
+                    lines.append({
+                        "account_code": o_code,
+                        "account_name": o_name,
+                        "debit": net_cred,
+                        "credit": 0.0,
+                        "reference": adj_ref,
+                        "description": f"Reclasificación ajuste Convert ({to_asset}<-{from_asset}) - Ref {adj_ref}",
+                    })
+                else:
+                    lines.append({
+                        "account_code": o_code,
+                        "account_name": o_name,
+                        "debit": 0.0,
+                        "credit": abs(net_cred),
+                        "reference": adj_ref,
+                        "description": f"Reclasificación ajuste Convert ({to_asset}<-{from_asset}) - Ref {adj_ref}",
+                    })
+
+            if abs(delta_to) > 0.01:
+                lines.append({
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": to_name,
+                    "debit": max(0.0, delta_to),
+                    "credit": max(0.0, -delta_to),
+                    "reference": adj_ref,
+                    "description": (
+                        f"Actualización FIFO/BCV Convert entrada ({to_amt:.4f} {to_asset} @ Bs. {eff_uc:,.2f})"
+                    ),
+                })
+
+            # Balancea exactamente contra la pata de salida en 1.1.05 evitando residuos de centavos
+            total_deb = round(sum(float(ln["debit"]) for ln in lines), 2)
+            total_cred = round(sum(float(ln["credit"]) for ln in lines), 2)
+            needed_from_signed = round(total_cred - total_deb, 2)
+            if abs(needed_from_signed) > 0.01:
+                lines.append({
+                    "account_code": self.ACCOUNT_USDT_ASSET,
+                    "account_name": from_name,
+                    "debit": max(0.0, needed_from_signed),
+                    "credit": max(0.0, -needed_from_signed),
+                    "reference": adj_ref,
+                    "description": (
+                        f"Actualización FIFO/BCV Convert salida ({from_amt:.4f} {from_asset} -> {to_amt:.4f} {to_asset})"
+                    ),
+                })
+
+            if not lines:
+                continue
+            final_deb = round(sum(float(ln["debit"]) for ln in lines), 2)
+            final_cred = round(sum(float(ln["credit"]) for ln in lines), 2)
+            if abs(final_deb - final_cred) > 0.01:
+                continue
+
+            created = self._append_journal_lines(
+                lines,
+                dt_utc,
+                adj_ref,
+                eff_uid=eff_uid,
+                auto_commit=False,
+            )
+            created_all.extend(created)
+            rows_by_ref.setdefault(adj_ref, []).extend(created)
+
+        if created_all and auto_commit:
+            self.db.commit()
+        return created_all
+
     def record_wallet_movement(
         self,
         movement: WalletMovement,
@@ -861,7 +1074,14 @@ class AccountingEngine:
             for (ref_val,) in _apply_user_scope(self.db, je_q, JournalEntry, eff_uid).all():
                 existing_refs.add(str(ref_val))
         created_all: list[JournalEntry] = []
+        convert_in_list: list[WalletMovement] = []
         for m in classified:
+            if (
+                str(getattr(m, "network", "") or "").upper() == "BINANCE_CONVERT"
+                and str(getattr(m, "movement_type", "") or "").upper() == "DEPOSIT"
+                and float(getattr(m, "unit_cost_ves", 0.0) or 0.0) > 0.0
+            ):
+                convert_in_list.append(m)
             candidates = self._wallet_movement_ref_candidates(m)
             if any(c in existing_refs for c in candidates):
                 continue
@@ -873,6 +1093,43 @@ class AccountingEngine:
             if created:
                 created_all.extend(created)
                 existing_refs.update(candidates)
+
+        if convert_in_list:
+            out_by_tx: dict[str, WalletMovement] = {
+                str(getattr(m, "txid", "") or ""): m
+                for m in classified
+                if str(getattr(m, "network", "") or "").upper() == "BINANCE_CONVERT"
+                and str(getattr(m, "movement_type", "") or "").upper() == "WITHDRAWAL"
+                and getattr(m, "txid", None)
+            }
+            conv_pairs: list[tuple[WalletMovement, WalletMovement | None, float]] = []
+            for m_in in convert_in_list:
+                raw_tx = str(getattr(m_in, "txid", "") or "").strip()
+                m_out = None
+                if raw_tx.endswith(":IN"):
+                    m_out = out_by_tx.get(raw_tx[:-3] + ":OUT")
+                elif ":CNV-IN:" in raw_tx:
+                    m_out = out_by_tx.get(raw_tx.replace(":CNV-IN:", ":CNV-OUT:"))
+                if m_out is None:
+                    out_cands = []
+                    if raw_tx.endswith(":IN"):
+                        out_cands.append(raw_tx[:-3] + ":OUT")
+                    if ":CNV-IN:" in raw_tx:
+                        out_cands.append(raw_tx.replace(":CNV-IN:", ":CNV-OUT:"))
+                    if out_cands:
+                        out_q = self.db.query(WalletMovement).filter(WalletMovement.txid.in_(out_cands))
+                        m_out = _apply_user_scope(self.db, out_q, WalletMovement, eff_uid).first()
+                cost_v = round(
+                    float(getattr(m_in, "amount", 0.0) or 0.0)
+                    * float(getattr(m_in, "unit_cost_ves", 0.0) or 0.0),
+                    2,
+                )
+                if m_out is not None and cost_v > 0.0:
+                    conv_pairs.append((m_in, m_out, cost_v))
+            if conv_pairs:
+                synced = self.sync_open_period_convert_entries(conv_pairs, auto_commit=False)
+                created_all.extend(synced)
+
         if created_all and auto_commit:
             self.db.commit()
         return created_all

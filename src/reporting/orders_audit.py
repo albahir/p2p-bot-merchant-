@@ -338,50 +338,67 @@ def build_orders_calculation_audit(
                 bcv_map[d_vet] = float(r)
 
     norm_method = "AVG" if cost_method.strip().upper() in ("AVG", "PROMEDIO", "WEIGHTED_AVG") else "FIFO"
-    inventory: list[TaxLot] = [
-        TaxLot(l.crypto_amount, l.total_cost_fiat, l.unit_cost_fiat, l.acquired_at)
-        for l in initial_lots
-    ]
-    avg_qty = sum(l.crypto_amount for l in inventory)
-    avg_cost = sum(l.total_cost_fiat for l in inventory)
+    primary_asset = asset_norm or "USDT"
+    inventories: dict[str, list[TaxLot]] = {}
+    avg_qty_map: dict[str, float] = {}
+    avg_cost_map: dict[str, float] = {}
+    if initial_lots:
+        inventories[primary_asset] = [
+            TaxLot(l.crypto_amount, l.total_cost_fiat, l.unit_cost_fiat, l.acquired_at)
+            for l in initial_lots
+        ]
+        avg_qty_map[primary_asset] = sum(l.crypto_amount for l in inventories[primary_asset])
+        avg_cost_map[primary_asset] = sum(l.total_cost_fiat for l in inventories[primary_asset])
 
     fallback_bcv = float(hist_svc.get_or_fetch_current_rates(force_refresh=False).get("usd") or 0.0)
     last_valid_bcv = fallback_bcv
     timeline = _build_unified_timeline(history_orders, all_hist_movs, asset_filter=asset_norm or "ALL")
 
-    def _inv_snapshot() -> tuple[float, float]:
+    def _inv_snapshot(asset_code: str | None = None) -> tuple[float, float]:
+        code = (asset_code or "").strip().upper() or None
+        if code is None:
+            if norm_method == "AVG":
+                return round(sum(avg_qty_map.values()), 8), round(sum(avg_cost_map.values()), 2)
+            return (
+                round(sum(l.crypto_amount for q in inventories.values() for l in q), 8),
+                round(sum(l.total_cost_fiat for q in inventories.values() for l in q), 2),
+            )
         if norm_method == "AVG":
-            return round(avg_qty, 8), round(avg_cost, 2)
+            return round(avg_qty_map.get(code, 0.0), 8), round(avg_cost_map.get(code, 0.0), 2)
+        inv = inventories.get(code, [])
         return (
-            round(sum(l.crypto_amount for l in inventory), 8),
-            round(sum(l.total_cost_fiat for l in inventory), 2),
+            round(sum(l.crypto_amount for l in inv), 8),
+            round(sum(l.total_cost_fiat for l in inv), 2),
         )
 
-    def _consume_fifo(qty: float, sell_dt: datetime | None) -> tuple[float, float, list[tuple[float, float]]]:
-        nonlocal avg_qty, avg_cost
+    def _consume_fifo(asset_code: str, qty: float, sell_dt: datetime | None) -> tuple[float, float, list[tuple[float, float]]]:
         if qty <= 1e-12:
             return 0.0, 0.0, []
+        code = (asset_code or "USDT").strip().upper() or "USDT"
         if norm_method == "AVG":
-            if avg_qty <= 1e-12:
+            cur_q = avg_qty_map.get(code, 0.0)
+            cur_c = avg_cost_map.get(code, 0.0)
+            if cur_q <= 1e-12:
                 return 0.0, qty, []
-            u_cost = avg_cost / avg_qty
-            if avg_qty <= qty:
-                matched_c = avg_cost
-                rem = qty - avg_qty
-                avg_qty = 0.0
-                avg_cost = 0.0
+            u_cost = cur_c / cur_q
+            if cur_q <= qty:
+                matched_c = cur_c
+                rem = qty - cur_q
+                avg_qty_map[code] = 0.0
+                avg_cost_map[code] = 0.0
                 return matched_c, rem, []
             matched_c = qty * u_cost
-            avg_qty -= qty
-            avg_cost -= matched_c
+            avg_qty_map[code] = cur_q - qty
+            avg_cost_map[code] = cur_c - matched_c
             return matched_c, 0.0, []
 
+        inv = inventories.setdefault(code, [])
         rem = qty
         cost_acc = 0.0
         ages: list[tuple[float, float]] = []
         sell_utc = _normalize_utc_dt(sell_dt) if sell_dt is not None else None
-        while rem > 1e-9 and inventory:
-            lot = inventory[0]
+        while rem > 1e-9 and inv:
+            lot = inv[0]
             age_d = 0.0
             if sell_utc is not None and lot.acquired_at is not None:
                 age_d = max(0.0, (sell_utc - _normalize_utc_dt(lot.acquired_at)).total_seconds() / 86400.0)
@@ -390,7 +407,7 @@ def build_orders_calculation_audit(
                 if sell_utc is not None and lot.acquired_at is not None:
                     ages.append((lot.crypto_amount, age_d))
                 rem -= lot.crypto_amount
-                inventory.pop(0)
+                inv.pop(0)
             else:
                 prop = rem / lot.crypto_amount
                 used_c = lot.total_cost_fiat * prop
@@ -402,15 +419,15 @@ def build_orders_calculation_audit(
                 rem = 0.0
         return cost_acc, max(0.0, rem), ages
 
-    def _add_lot(qty: float, cost_ves: float, acq_dt: datetime | None) -> None:
-        nonlocal avg_qty, avg_cost
+    def _add_lot(asset_code: str, qty: float, cost_ves: float, acq_dt: datetime | None) -> None:
         if qty <= 0.0:
             return
+        code = (asset_code or "USDT").strip().upper() or "USDT"
         if norm_method == "AVG":
-            avg_qty += qty
-            avg_cost += cost_ves
+            avg_qty_map[code] = avg_qty_map.get(code, 0.0) + qty
+            avg_cost_map[code] = avg_cost_map.get(code, 0.0) + cost_ves
             return
-        inventory.append(
+        inventories.setdefault(code, []).append(
             TaxLot(
                 crypto_amount=qty,
                 total_cost_fiat=cost_ves,
@@ -432,11 +449,12 @@ def build_orders_calculation_audit(
     seq = 0
 
     for _, _, _, kind, item in timeline:
-        q_before, c_before = _inv_snapshot()
+        item_asset = str(getattr(item, "asset", "USDT") or "USDT").strip().upper() or "USDT"
+        q_before, c_before = _inv_snapshot(item_asset)
         if kind == "MOVEMENT":
             mov = cast(WalletMovement, item)
             m_type = str(getattr(mov, "movement_type", "") or "").upper()
-            m_asset = str(getattr(mov, "asset", "USDT") or "USDT").upper()
+            m_asset = item_asset
             amt = float(getattr(mov, "amount", 0.0) or 0.0)
             fee_m = max(0.0, float(getattr(mov, "fee", 0.0) or 0.0))
             ts_m = cast(datetime | None, getattr(mov, "timestamp", None))
@@ -458,14 +476,14 @@ def build_orders_calculation_audit(
                 if official_r > 0.0:
                     last_valid_bcv = official_r
                 dep_cost = amt * eff_rate
-                _add_lot(amt, dep_cost, ts_m)
+                _add_lot(m_asset, amt, dep_cost, ts_m)
                 delta_qty = amt
                 delta_cost_ves = dep_cost
                 unit_p = eff_rate
                 audit_flag = "MOV_CARGA"
             elif m_type == "WITHDRAWAL" and (amt + fee_m) > 0.0:
                 out_qty = amt + fee_m
-                wdr_cost, miss_w, _ = _consume_fifo(out_qty, ts_m)
+                wdr_cost, miss_w, _ = _consume_fifo(m_asset, out_qty, ts_m)
                 delta_qty = -out_qty
                 delta_cost_ves = -wdr_cost
                 unit_p = (wdr_cost / out_qty) if out_qty > 0 else 0.0
@@ -476,7 +494,7 @@ def build_orders_calculation_audit(
             else:
                 continue
 
-            q_after, c_after = _inv_snapshot()
+            q_after, c_after = _inv_snapshot(m_asset)
             in_scope = _mov_matches_slice(mov)
             if in_scope:
                 seq += 1
@@ -559,8 +577,8 @@ def build_orders_calculation_audit(
                 tot_c = fiat_ves + fee_fiat_ves
                 buy_flag = "OK"
             eff_u_px = (tot_c / net_c) if net_c > 0 else u_px
-            _add_lot(net_c, tot_c, ts_o)
-            q_after, c_after = _inv_snapshot()
+            _add_lot(o_asset, net_c, tot_c, ts_o)
+            q_after, c_after = _inv_snapshot(o_asset)
             fee_info_ves = (fee_c * eff_bcv) if (fee_c > 0.0 and eff_bcv > 0.0) else fee_fiat_ves
             bank_fee = float(matched_fee_by_order.get(o_num, 0.0))
             is_bank_rec = o_num in matched_fee_by_order
@@ -613,13 +631,13 @@ def build_orders_calculation_audit(
                     }
                 )
         elif o_type == "SELL":
-            matched_cost, rem_sell, sell_ages = _consume_fifo(c_amt, ts_o)
+            matched_cost, rem_sell, sell_ages = _consume_fifo(o_asset, c_amt, ts_o)
             rem_fee = 0.0
             fee_matched_cost = 0.0
             fee_ages: list[tuple[float, float]] = []
             if fee_c > 0.0:
-                fee_matched_cost, rem_fee, fee_ages = _consume_fifo(fee_c, ts_o)
-            q_after, c_after = _inv_snapshot()
+                fee_matched_cost, rem_fee, fee_ages = _consume_fifo(o_asset, fee_c, ts_o)
+            q_after, c_after = _inv_snapshot(o_asset)
 
             total_out = c_amt + fee_c
             total_cost_out = matched_cost + fee_matched_cost
@@ -748,7 +766,7 @@ def build_orders_calculation_audit(
                     }
                 )
 
-    closing_q, closing_c = _inv_snapshot()
+    closing_q, closing_c = _inv_snapshot(asset_norm)
     total_deductible_ves = cum_fee_binance_deductible_ves + cum_fee_bank_ves + unlinked_bank_fees_ves
     summary = OrdersAuditSummary(
         period_scope=scope_label,

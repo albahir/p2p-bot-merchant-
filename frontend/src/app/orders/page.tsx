@@ -867,15 +867,6 @@ export default function OrdersPage() {
           </button>
           <button
             type="button"
-            onClick={() => void loadOrdersAuditModal(1)}
-            title="Abre la trazabilidad fila por fila del saldo FIFO previo, lotes agregados/consumidos, PEPS acumulado y comisiones acumuladas"
-            className="px-3 py-1.5 rounded-lg bg-primary-container/15 border border-primary-container/40 hover:bg-primary-container/25 text-xs font-mono font-semibold text-primary flex items-center gap-1.5 transition-colors cursor-pointer"
-          >
-            <span className="material-symbols-outlined text-[16px]">fact_check</span>
-            <span>Auditor PEPS / Comisiones</span>
-          </button>
-          <button
-            type="button"
             onClick={async () => {
               try {
                 await downloadOrdersExport("xlsx", {

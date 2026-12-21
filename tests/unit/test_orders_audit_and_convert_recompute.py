@@ -402,4 +402,331 @@ def test_bcv_history_uses_earliest_rate_for_jan1_holiday_instead_of_latest_decem
     assert abs(rate_jan1 - 301.3709) < 0.01
 
 
+def test_orders_audit_per_asset_isolation_matches_fiscal_peps_with_usdc_convert() -> None:
+    """El Auditor PEPS con asset=ALL debe aislar colas FIFO por activo (USDC vs USDT) igual que FiscalReconciler/TaxEngine."""
+    from src.reporting.fiscal_reconciler import FiscalReconciler
+    from src.reporting.orders_audit import build_orders_calculation_audit
+
+    db = _make_session()
+    user = _seed_user(db, "multi_asset_audit_u")
+
+    # 1) Compra 1000 USDT @ Bs. 500
+    # 2) Compra 1000 USDC @ Bs. 520
+    # 3) Convert 1000 USDC -> 1000 USDT (con unit_cost_ves = 520)
+    # 4) Vende 1000 USDT @ Bs. 700 (consume lote 1 @ 500 -> PEPS +200,000)
+    # 5) Vende 500 USDT @ Bs. 800 (consume lote 3 @ 520 -> PEPS +140,000)
+    # Total PEPS esperado = 340,000.00 (si colas se mezclan, WITHDRAWAL USDC consumiría lote 1 @ 500 y daría distinto).
+    db.add_all(
+        [
+            Order(
+                user_id=user.id,
+                order_number="BUY-USDT-1",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=1000.0,
+                fiat_amount=500_000.0,
+                unit_price=500.0,
+                fee_crypto=0.0,
+                fee_fiat=0.0,
+                bcv_rate=480.0,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                created_at=datetime(2026, 5, 1, 14, 0, 0),
+            ),
+            Order(
+                user_id=user.id,
+                order_number="BUY-USDC-1",
+                trade_type="BUY",
+                asset="USDC",
+                fiat="VES",
+                crypto_amount=1000.0,
+                fiat_amount=520_000.0,
+                unit_price=520.0,
+                fee_crypto=0.0,
+                fee_fiat=0.0,
+                bcv_rate=490.0,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                created_at=datetime(2026, 5, 5, 14, 0, 0),
+            ),
+            WalletMovement(
+                user_id=user.id,
+                movement_type="WITHDRAWAL",
+                asset="USDC",
+                amount=1000.0,
+                fee=0.0,
+                network="BINANCE_CONVERT",
+                txid=f"u{user.id}:CONVERT:MIX1:OUT",
+                status="COMPLETED",
+                classification_status="CLASSIFIED",
+                fiscal_category="OWN_TRANSFER",
+                unit_cost_ves=Decimal("520.0"),
+                timestamp=datetime(2026, 5, 10, 14, 0, 0),
+            ),
+            WalletMovement(
+                user_id=user.id,
+                movement_type="DEPOSIT",
+                asset="USDT",
+                amount=1000.0,
+                fee=0.0,
+                network="BINANCE_CONVERT",
+                txid=f"u{user.id}:CONVERT:MIX1:IN",
+                status="COMPLETED",
+                classification_status="CLASSIFIED",
+                fiscal_category="OWN_TRANSFER",
+                unit_cost_ves=Decimal("520.0"),
+                timestamp=datetime(2026, 5, 10, 14, 0, 1),
+            ),
+            Order(
+                user_id=user.id,
+                order_number="SELL-USDT-1",
+                trade_type="SELL",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=1000.0,
+                fiat_amount=700_000.0,
+                unit_price=700.0,
+                fee_crypto=0.0,
+                fee_fiat=0.0,
+                bcv_rate=500.0,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                created_at=datetime(2026, 5, 15, 14, 0, 0),
+            ),
+            Order(
+                user_id=user.id,
+                order_number="SELL-USDT-2",
+                trade_type="SELL",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=500.0,
+                fiat_amount=400_000.0,
+                unit_price=800.0,
+                fee_crypto=0.0,
+                fee_fiat=0.0,
+                bcv_rate=510.0,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                created_at=datetime(2026, 5, 20, 14, 0, 0),
+            ),
+        ]
+    )
+    db.commit()
+
+    fiscal = FiscalReconciler(db_session=db, user_id=int(user.id)).reconcile_period(
+        period="2026-05",
+        all_time=True,
+        asset="ALL",
+        cost_method="FIFO",
+    )
+    summary, rows, _, _ = build_orders_calculation_audit(
+        db,
+        user,
+        all_time=True,
+        asset="ALL",
+        cost_method="FIFO",
+        sort_order="asc",
+        paginate=False,
+    )
+
+    assert abs(fiscal.gross_peps_profit_ves - 340_000.0) < 0.05
+    assert abs(summary.scoped_gross_peps_ves - fiscal.gross_peps_profit_ves) < 0.05
+    # Última fila (SELL-USDT-2): saldo USDT restante debe ser 500.0 USDT (no contaminado por USDC)
+    assert rows[-1]["reference"] == "SELL-USDT-2"
+    assert abs(rows[-1]["fifo_qty_after"] - 500.0) < 1e-4
+    assert abs(summary.closing_fifo_qty - 500.0) < 1e-4
+
+
+def test_recompute_convert_costs_syncs_open_period_legacy_journal_entries_append_only() -> None:
+    """convert-recompute y backfill sincronizan asientos legacy 3.1.01 o montos viejos de Convert en períodos abiertos mediante asientos append-only sin mutar hashes ni períodos cerrados."""
+    from src.data.models import FiscalPeriodSnapshot, JournalEntry
+    from src.reporting.accounting_engine import AccountingEngine
+
+    db = _make_session()
+    user = _seed_user(db, "conv_je_sync_u")
+    client = _make_client(db, user)
+
+    # Compra 210 USDC el 2026-11-28 @ Bs. 1012.50 (10 para Nov 29 + 200 para Dic 1) -> costo real Dic 1 = 202,500.00 Bs.
+    db.add(
+        Order(
+            user_id=user.id,
+            order_number="USDC-BUY-HIST",
+            trade_type="BUY",
+            asset="USDC",
+            fiat="VES",
+            crypto_amount=210.0,
+            fiat_amount=212_625.0,
+            unit_price=1012.50,
+            fee_crypto=0.0,
+            fee_fiat=0.0,
+            bcv_rate=925.0,
+            order_status="COMPLETED",
+            payment_method="Banesco",
+            created_at=datetime(2026, 11, 28, 15, 0, 0),
+        )
+    )
+    t_conv = datetime(2026, 12, 1, 14, 38, 50)
+    m_out = WalletMovement(
+        user_id=user.id,
+        movement_type="WITHDRAWAL",
+        asset="USDC",
+        amount=200.0,
+        fee=0.0,
+        network="BINANCE_CONVERT",
+        txid="CONVERT:e4cb59d1:OUT",
+        status="COMPLETED",
+        classification_status="CLASSIFIED",
+        fiscal_category="OWN_TRANSFER",
+        unit_cost_ves=Decimal("900.0"),
+        timestamp=t_conv,
+    )
+    m_in = WalletMovement(
+        user_id=user.id,
+        movement_type="DEPOSIT",
+        asset="USDT",
+        amount=200.0,
+        fee=0.0,
+        network="BINANCE_CONVERT",
+        txid="CONVERT:e4cb59d1:IN",
+        status="COMPLETED",
+        classification_status="CLASSIFIED",
+        fiscal_category="OWN_TRANSFER",
+        unit_cost_ves=Decimal("900.0"),  # costo viejo congelado (180,000 Bs)
+        timestamp=t_conv + timedelta(milliseconds=1),
+    )
+    # También creamos una Convert en Noviembre (período cerrado con snapshot) para verificar inmutabilidad
+    t_closed = datetime(2026, 11, 29, 14, 0, 0)
+    mc_out = WalletMovement(
+        user_id=user.id,
+        movement_type="WITHDRAWAL",
+        asset="USDC",
+        amount=10.0,
+        fee=0.0,
+        network="BINANCE_CONVERT",
+        txid="CONVERT:closednov:OUT",
+        status="COMPLETED",
+        classification_status="CLASSIFIED",
+        fiscal_category="OWN_TRANSFER",
+        unit_cost_ves=Decimal("800.0"),
+        timestamp=t_closed,
+    )
+    mc_in = WalletMovement(
+        user_id=user.id,
+        movement_type="DEPOSIT",
+        asset="USDT",
+        amount=10.0,
+        fee=0.0,
+        network="BINANCE_CONVERT",
+        txid="CONVERT:closednov:IN",
+        status="COMPLETED",
+        classification_status="CLASSIFIED",
+        fiscal_category="OWN_TRANSFER",
+        unit_cost_ves=Decimal("800.0"),
+        timestamp=t_closed + timedelta(milliseconds=1),
+    )
+    db.add_all([m_out, m_in, mc_out, mc_in])
+    db.add(
+        FiscalPeriodSnapshot(
+            user_id=user.id,
+            period="2026-11",
+            initial_balance=0.0,
+            calculated_final_balance=0.0,
+            actual_final_balance=0.0,
+            discrepancy=0.0,
+            total_fees=0.0,
+            net_profit_ves=0.0,
+            net_profit_usd=0.0,
+            status="CLOSED",
+        )
+    )
+    db.commit()
+
+    # Simula asiento legacy antiguo con 3.1.01 y monto viejo 180,000 Bs en 2026-12 (y 8,000 Bs en 2026-11 cerrado)
+    eng = AccountingEngine(db=db, user_id=int(user.id))
+    legacy_dec = eng._append_journal_lines(
+        [
+            {
+                "account_code": "1.1.05",
+                "account_name": "Activos Criptográficos - USDT",
+                "debit": 180_000.0,
+                "credit": 0.0,
+                "reference": "CONVERT:e4cb59d1:IN",
+                "description": "Depósito / Entrada USDT (200.0000 USDT @ Bs. 900.00) [BINANCE_CONVERT]",
+            },
+            {
+                "account_code": "3.1.01",
+                "account_name": "Capital Social / Aportes Cripto Propios",
+                "debit": 0.0,
+                "credit": 180_000.0,
+                "reference": "CONVERT:e4cb59d1:IN",
+                "description": "Contrapartida traspaso/aporte cripto propio - Ref CONVERT:e4cb59d1:IN",
+            },
+        ],
+        t_conv,
+        "CONVERT:e4cb59d1:IN",
+        eff_uid=int(user.id),
+    )
+    eng._append_journal_lines(
+        [
+            {
+                "account_code": "1.1.05",
+                "account_name": "Activos Criptográficos - USDT",
+                "debit": 8_000.0,
+                "credit": 0.0,
+                "reference": "CONVERT:closednov:IN",
+                "description": "Legacy cerrado",
+            },
+            {
+                "account_code": "3.1.01",
+                "account_name": "Capital Social / Aportes Cripto Propios",
+                "debit": 0.0,
+                "credit": 8_000.0,
+                "reference": "CONVERT:closednov:IN",
+                "description": "Legacy cerrado",
+            },
+        ],
+        t_closed,
+        "CONVERT:closednov:IN",
+        eff_uid=int(user.id),
+    )
+    legacy_hash_0 = legacy_dec[0].entry_hash
+
+    resp = client.post("/api/accounting/convert-recompute")
+    assert resp.status_code == 200, resp.text
+
+    # 1) Hashes legacy intactos (append-only)
+    db.refresh(legacy_dec[0])
+    assert legacy_dec[0].entry_hash == legacy_hash_0
+
+    # 2) En 2026-12 (abierto), neto en 3.1.01 debe ser 0, 1.1.05 USDT = +202,500.00 y 1.1.05 USDC = -202,500.00
+    dec_rows = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.user_id == user.id, JournalEntry.reference == "CONVERT:e4cb59d1:IN")
+        .order_by(JournalEntry.id.asc())
+        .all()
+    )
+    net_3101 = round(sum(float(r.credit or 0.0) - float(r.debit or 0.0) for r in dec_rows if r.account_code == "3.1.01"), 2)
+    net_usdt = round(sum(float(r.debit or 0.0) - float(r.credit or 0.0) for r in dec_rows if r.account_code == "1.1.05" and "USDC" not in (r.account_name or "").upper()), 2)
+    net_usdc = round(sum(float(r.debit or 0.0) - float(r.credit or 0.0) for r in dec_rows if r.account_code == "1.1.05" and "USDC" in (r.account_name or "").upper()), 2)
+    assert net_3101 == 0.0
+    assert abs(net_usdt - 202_500.0) < 0.05
+    assert abs(net_usdc + 202_500.0) < 0.05
+    assert round(sum(float(r.debit or 0.0) for r in dec_rows), 2) == round(sum(float(r.credit or 0.0) for r in dec_rows), 2)
+
+    # 3) Período cerrado (2026-11) NO debe ser modificado
+    nov_rows = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.user_id == user.id, JournalEntry.reference == "CONVERT:closednov:IN")
+        .all()
+    )
+    assert len(nov_rows) == 2
+
+    # 4) Segunda corrida es idempotente
+    count_before = db.query(JournalEntry).filter(JournalEntry.user_id == user.id).count()
+    resp2 = client.post("/api/accounting/convert-recompute")
+    assert resp2.status_code == 200
+    assert db.query(JournalEntry).filter(JournalEntry.user_id == user.id).count() == count_before
+
+
 
