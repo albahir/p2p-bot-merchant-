@@ -503,6 +503,7 @@ class StatementPreviewRowResponse(BaseModel):
     matched_transfer_bank: str | None = None
     matched_transfer_voucher_id: int | None = None
     transfer_badge: str | None = None
+    match_audit: dict[str, Any] | None = None
 
 
 class StatementAvailableOrderResponse(BaseModel):
@@ -532,6 +533,9 @@ class StatementPreviewResponse(BaseModel):
     rows: list[StatementPreviewRowResponse]
     warnings: list[str]
     available_orders: list[StatementAvailableOrderResponse] = Field(default_factory=list)
+    discarded_rows: list[dict[str, Any]] = Field(default_factory=list)
+    discard_summary: dict[str, int] = Field(default_factory=dict)
+    audit_summary: dict[str, Any] = Field(default_factory=dict)
 
 
 class StatementCommitRowRequest(BaseModel):
@@ -1580,11 +1584,15 @@ def _build_statement_preview_response(res: Any) -> StatementPreviewResponse:
                 matched_transfer_bank=r.matched_transfer_bank,
                 matched_transfer_voucher_id=r.matched_transfer_voucher_id,
                 transfer_badge=r.transfer_badge,
+                match_audit=getattr(r, "match_audit", None),
             )
             for r in res.rows
         ],
         warnings=res.warnings,
         available_orders=[StatementAvailableOrderResponse(**o) for o in res.available_orders],
+        discarded_rows=list(getattr(res, "discarded_rows", []) or []),
+        discard_summary=dict(getattr(res, "discard_summary", {}) or {}),
+        audit_summary=dict(getattr(res, "audit_summary", {}) or {}),
     )
 
 

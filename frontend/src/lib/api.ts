@@ -2455,6 +2455,72 @@ export type StatementAction =
   | "INTERNAL_TRANSFER"
   | "IGNORE";
 
+export interface StatementMatchScoreBreakdown {
+  date_pts: number;
+  bank_pts: number;
+  time_pts: number;
+  counterparty_pts: number;
+  ref_pts: number;
+  total_score: number;
+}
+
+export interface StatementMatchCandidateAudit {
+  order_number: string;
+  trade_type: string;
+  fiat_amount: number;
+  payment_method: string;
+  counterparty_name: string;
+  date_vet: string;
+  day_diff: number;
+  time_diff_sec: number;
+  date_pts: number;
+  bank_pts: number;
+  time_pts: number;
+  counterparty_pts: number;
+  ref_pts: number;
+  total_score: number;
+  selected: boolean;
+  rejection_note: string;
+}
+
+export interface StatementRowMatchAudit {
+  stage: StatementAction | string;
+  decision_reason: string;
+  candidates_checked: number;
+  pool_size?: number;
+  rejected_counts?: Record<string, number>;
+  score_breakdown?: StatementMatchScoreBreakdown | null;
+  top_candidates?: StatementMatchCandidateAudit[];
+  third_party_alert?: boolean;
+}
+
+export interface StatementDiscardedRow {
+  line?: number | null;
+  page?: number | null;
+  reason: string;
+  detail: string;
+  raw_text: string;
+}
+
+export interface StatementAuditSummary {
+  column_role_map?: Record<string, string>;
+  unmapped_columns?: string[];
+  extraction_method?: string;
+  header_line?: number;
+  bank_name?: string;
+  file_type?: string;
+  orders_in_window?: number;
+  already_matched_orders_count?: number;
+  existing_vouchers_in_window?: number;
+  enriched_orders_count?: number;
+  rows_extracted?: number;
+  rows_discarded_total?: number;
+  p2p_matched_count?: number;
+  unmatched_count?: number;
+  duplicate_count?: number;
+  bank_fee_count?: number;
+}
+
 export interface StatementPreviewRow {
   row_index: number;
   date_vet: string;
@@ -2479,6 +2545,7 @@ export interface StatementPreviewRow {
   matched_transfer_bank?: string | null;
   matched_transfer_voucher_id?: number | null;
   transfer_badge?: string | null;
+  match_audit?: StatementRowMatchAudit | null;
 }
 
 export interface StatementAvailableOrder {
@@ -2508,6 +2575,9 @@ export interface StatementPreviewResponse {
   rows: StatementPreviewRow[];
   warnings: string[];
   available_orders: StatementAvailableOrder[];
+  discarded_rows?: StatementDiscardedRow[];
+  discard_summary?: Record<string, number>;
+  audit_summary?: StatementAuditSummary;
 }
 
 export interface StatementCommitRowPayload {

@@ -22,7 +22,7 @@ import shutil
 import subprocess
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, replace, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -74,25 +74,66 @@ VET_TZ = timezone(timedelta(hours=-4))
 MAX_STATEMENT_BYTES = MAX_STATEMENT_UPLOAD_BYTES  # 50 MB anti-DoS para extractos mensuales extensos
 MAX_STATEMENT_ROWS = 25000
 MAX_PDF_PAGES = 1200
+MAX_AUDIT_DISCARD_DETAILS = 300
+
+
+def _record_discard_entry(
+    discarded_rows: list[dict[str, Any]],
+    discard_summary: dict[str, int],
+    *,
+    source_line: int | None,
+    reason: str,
+    detail: str,
+    raw_text: str = "",
+    page: int | None = None,
+) -> None:
+    """Registra de forma compacta cada línea descartada durante el parseo/dedup sin crecer sin límite en RAM."""
+    discard_summary[reason] = int(discard_summary.get(reason, 0)) + 1
+    if len(discarded_rows) >= MAX_AUDIT_DISCARD_DETAILS:
+        return
+    discarded_rows.append(
+        {
+            "line": source_line,
+            "page": page,
+            "reason": reason,
+            "detail": detail,
+            "raw_text": _sanitize_cell_text(raw_text, max_len=240),
+        }
+    )
+
 
 def _dedupe_mercantil_rows(
     rows: list[ParsedStatementRow],
     bank_name: str | None,
+    discard_collector: list[dict[str, Any]] | None = None,
 ) -> list[ParsedStatementRow]:
     """Descarta anexos repetidos de Mercantil y deduplica por referencia normalizada."""
     if (bank_name or "").upper() != "MERCANTIL" or len(rows) <= 1:
         return rows
 
     filtered_rows: list[ParsedStatementRow] = []
+    annex_started = False
     for r in rows:
         c_up = (r.concept or "").upper()
-        if (
+        if not annex_started and (
             "SALDO AL FINAL DEL PERIODO" in c_up
             or "OPERACIONES CON SU LLAVE MERCANTIL" in c_up
             or "MERCANTIL EN LINEA" in c_up
             or "PUNTOS DE VENTA" in c_up
         ):
-            break
+            annex_started = True
+        if annex_started:
+            if discard_collector is not None:
+                discard_collector.append(
+                    {
+                        "source_line": r.row_index + 1,
+                        "page": (r.source_page_idx + 1) if r.source_page_idx is not None else None,
+                        "reason": "ANEXO_MERCANTIL",
+                        "detail": "Sección anexa / resumen repetido de Mercantil descartado",
+                        "raw_text": f"{r.date_vet} | {r.reference_number} | {r.concept} | {r.amount_ves:.2f}",
+                    }
+                )
+            continue
         filtered_rows.append(r)
     if filtered_rows:
         rows = filtered_rows
@@ -116,7 +157,27 @@ def _dedupe_mercantil_rows(
             ordered_keys.append(k)
             deduped_map[k] = r
         elif len(r.concept or "") > len(existing.concept or ""):
+            if discard_collector is not None:
+                discard_collector.append(
+                    {
+                        "source_line": existing.row_index + 1,
+                        "page": (existing.source_page_idx + 1) if existing.source_page_idx is not None else None,
+                        "reason": "DUPLICADO_MERCANTIL",
+                        "detail": f"Referencia duplicada {ref_key} ({existing.amount_ves:.2f} Bs) reemplazada por detalle más largo",
+                        "raw_text": f"{existing.date_vet} | {existing.reference_number} | {existing.concept} | {existing.amount_ves:.2f}",
+                    }
+                )
             deduped_map[k] = r
+        elif discard_collector is not None:
+            discard_collector.append(
+                {
+                    "source_line": r.row_index + 1,
+                    "page": (r.source_page_idx + 1) if r.source_page_idx is not None else None,
+                    "reason": "DUPLICADO_MERCANTIL",
+                    "detail": f"Referencia duplicada {ref_key} ({r.amount_ves:.2f} Bs) en anexo Mercantil",
+                    "raw_text": f"{r.date_vet} | {r.reference_number} | {r.concept} | {r.amount_ves:.2f}",
+                }
+            )
 
     return [
         replace(deduped_map[k], row_index=idx)
@@ -382,6 +443,7 @@ class ParsedStatementRow:
     matched_transfer_bank: str | None = None
     matched_transfer_voucher_id: int | None = None
     transfer_badge: str | None = None
+    match_audit: dict[str, Any] | None = None
 
 
 @dataclass
@@ -405,6 +467,9 @@ class StatementPreviewResult:
     warnings: list[str] = field(default_factory=list)
     available_orders: list[dict[str, Any]] = field(default_factory=list)
     cover_summary: dict[str, float | int | None] = field(default_factory=dict)
+    discarded_rows: list[dict[str, Any]] = field(default_factory=list)
+    discard_summary: dict[str, int] = field(default_factory=dict)
+    audit_summary: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -1959,19 +2024,58 @@ class BankStatementImporter:
                 ],
             )
 
+        extraction_method_str = "TABULAR_AUTO" if not column_mapping else "TABULAR_MAPPED"
+        mapped_indices = set(role_map.values())
+        column_role_map = {
+            role: headers[c_idx]
+            for role, c_idx in role_map.items()
+            if 0 <= c_idx < len(headers) and headers[c_idx]
+        }
+        unmapped_columns = [
+            h for c_idx, h in enumerate(headers) if h and c_idx not in mapped_indices
+        ]
+
+        discarded_rows: list[dict[str, Any]] = []
+        discard_summary: dict[str, int] = {}
         parsed_rows: list[ParsedStatementRow] = []
         for r_idx in range(header_idx + 1, len(raw_rows)):
             row = raw_rows[r_idx]
+            file_line = r_idx + 1
+            raw_preview = " | ".join(c for c in row if c)
             if not any(row):
+                _record_discard_entry(
+                    discarded_rows,
+                    discard_summary,
+                    source_line=file_line,
+                    reason="FILA_VACIA",
+                    detail="Fila completamente vacía",
+                    raw_text="",
+                )
                 continue
 
             joined = " ".join(row).upper()
             if any(k in joined for k in ("TOTAL DEBITO", "TOTAL CREDITO", "TOTAL CARGO", "TOTAL ABONO")):
+                _record_discard_entry(
+                    discarded_rows,
+                    discard_summary,
+                    source_line=file_line,
+                    reason="TOTAL_O_RESUMEN",
+                    detail="Fila de totales o resumen bancario",
+                    raw_text=raw_preview,
+                )
                 continue
 
             raw_date = row[role_map["date"]] if role_map["date"] < len(row) else ""
             parsed_dt = _parse_vet_date(raw_date, eff_year)
             if not parsed_dt:
+                _record_discard_entry(
+                    discarded_rows,
+                    discard_summary,
+                    source_line=file_line,
+                    reason="FECHA_INVALIDA",
+                    detail=f"Fecha no válida o ausente: '{raw_date}'",
+                    raw_text=raw_preview,
+                )
                 continue
             date_vet, dt_utc = parsed_dt
 
@@ -2014,6 +2118,14 @@ class BankStatementImporter:
                         amt_uncertain = True
 
             if debit_val <= 0.0 and credit_val <= 0.0:
+                _record_discard_entry(
+                    discarded_rows,
+                    discard_summary,
+                    source_line=file_line,
+                    reason="MONTO_CERO_O_VACIO",
+                    detail="Sin monto válido mayor a cero en Débito, Crédito o Monto",
+                    raw_text=raw_preview,
+                )
                 continue
 
             mov_type: Literal["DEBIT", "CREDIT"] = "DEBIT" if debit_val > 0.0 else "CREDIT"
@@ -2044,7 +2156,7 @@ class BankStatementImporter:
         return StatementPreviewResult(
             bank_name=detected_bank,
             file_type=normalized_file_type,
-            extraction_method="TABULAR_AUTO" if not column_mapping else "TABULAR_MAPPED",
+            extraction_method=extraction_method_str,
             detected_columns=[h for h in headers if h],
             needs_column_mapping=False,
             detected_order="UNKNOWN",
@@ -2059,6 +2171,15 @@ class BankStatementImporter:
             unmatched_count=len(parsed_rows),
             rows=parsed_rows,
             warnings=warnings,
+            discarded_rows=discarded_rows,
+            discard_summary=discard_summary,
+            audit_summary={
+                "column_role_map": column_role_map,
+                "unmapped_columns": unmapped_columns,
+                "extraction_method": extraction_method_str,
+                "header_line": header_idx + 1,
+                "rows_discarded_total": sum(discard_summary.values()),
+            },
         )
 
     @staticmethod
@@ -2127,6 +2248,7 @@ class BankStatementImporter:
         # Atajo crítico para PDFs escaneados o con texto trazado en curvas (ej. Banesco/Mercantil sin /Font):
         # evita recorrer miles de curvas Bezier antes de saltar al OCR local.
         has_native_fonts = self._pdf_reader_has_fonts(reader)
+        pdf_discards: list[dict[str, Any]] = []
         if has_native_fonts:
             # 1a. Extractor nativo C++ PDFium (mismo motor de PDFgear/Chrome: ~2s para 400 págs. y <40 MB RAM)
             (
@@ -2142,10 +2264,12 @@ class BankStatementImporter:
                 bank_name_override=bank_name_override,
                 default_year=default_year,
                 progress_callback=progress_callback,
+                discard_collector=pdf_discards,
             )
             extraction_method = "PDF_PDFIUM_GEOMETRIC"
             # 1b. Respaldo geométrico pdfplumber si PDFium no devolvió filas
             if not rows:
+                pdf_discards.clear()
                 (
                     rows,
                     detected_bank,
@@ -2159,6 +2283,7 @@ class BankStatementImporter:
                     bank_name_override=bank_name_override,
                     default_year=default_year,
                     progress_callback=progress_callback,
+                    discard_collector=pdf_discards,
                 )
                 extraction_method = "PDF_PLUMBER_GEOMETRIC"
             warnings.extend(extra_warnings)
@@ -2221,6 +2346,19 @@ class BankStatementImporter:
                 "(ni en texto nativo ni mediante OCR local)."
             )
 
+        pdf_discarded_rows: list[dict[str, Any]] = []
+        pdf_discard_summary: dict[str, int] = {}
+        for item in pdf_discards:
+            _record_discard_entry(
+                pdf_discarded_rows,
+                pdf_discard_summary,
+                source_line=item.get("source_line"),
+                page=item.get("page"),
+                reason=str(item.get("reason") or "DESCARTADA"),
+                detail=str(item.get("detail") or ""),
+                raw_text=str(item.get("raw_text") or ""),
+            )
+
         return StatementPreviewResult(
             bank_name=detected_bank,
             file_type="PDF",
@@ -2240,6 +2378,14 @@ class BankStatementImporter:
             rows=rows,
             warnings=warnings,
             cover_summary=cover_summary,
+            discarded_rows=pdf_discarded_rows,
+            discard_summary=pdf_discard_summary,
+            audit_summary={
+                "column_role_map": {},
+                "unmapped_columns": [],
+                "extraction_method": extraction_method,
+                "rows_discarded_total": sum(pdf_discard_summary.values()),
+            },
         )
 
     def _parse_image_bytes(
@@ -3122,6 +3268,7 @@ class BankStatementImporter:
         bank_name_override: str | None,
         default_year: int,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        discard_collector: list[dict[str, Any]] | None = None,
     ) -> tuple[list[ParsedStatementRow], str, int, bool, list[str], dict[str, float | int | None]]:
         """Extrae palabras nativas vía PDFium C++ (mismo motor que PDFgear/Chrome: ~2s en 400 págs., RAM <40 MB)."""
         fallback_bank = (
@@ -3179,7 +3326,7 @@ class BankStatementImporter:
         )
         del pages_words
         gc.collect()
-        rows = _dedupe_mercantil_rows(rows, detected_bank)
+        rows = _dedupe_mercantil_rows(rows, detected_bank, discard_collector=discard_collector)
         return rows, detected_bank, eff_year, True, warnings, cover_summary
 
     def _extract_pdf_with_pdfplumber(
@@ -3189,6 +3336,7 @@ class BankStatementImporter:
         bank_name_override: str | None,
         default_year: int,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        discard_collector: list[dict[str, Any]] | None = None,
     ) -> tuple[list[ParsedStatementRow], str, int, bool, list[str], dict[str, float | int | None]]:
         """Extrae palabras vectoriales con pdfplumber liberando caché por página (evita OOM en PDFs de 250+ págs.)."""
         try:
@@ -3290,7 +3438,7 @@ class BankStatementImporter:
         )
         del pages_words
         gc.collect()
-        rows = _dedupe_mercantil_rows(rows, detected_bank)
+        rows = _dedupe_mercantil_rows(rows, detected_bank, discard_collector=discard_collector)
         return rows, detected_bank, eff_year, True, warnings, cover_summary
 
     def _extract_continuation_text(self, wl: _PdfWordLine, bands: list[_PdfColAnchor]) -> str:
@@ -3998,6 +4146,15 @@ class BankStatementImporter:
                     and abs(r.balance_ves - prev_r.balance_ves) <= 0.02
                 ):
                     dup_print_dates.append(r.date_vet)
+                    _record_discard_entry(
+                        result.discarded_rows,
+                        result.discard_summary,
+                        source_line=r.row_index + 1,
+                        page=(r.source_page_idx + 1) if r.source_page_idx is not None else None,
+                        reason="DUPLICADO_IMPRESION",
+                        detail=f"Duplicado consecutivo sin variación de saldo ({r.date_vet}, ref. {r.reference_number})",
+                        raw_text=f"{r.date_vet} | {r.reference_number} | {r.concept} | {r.amount_ves:.2f}",
+                    )
                     continue
             dedup_chron.append(r)
 
@@ -4269,6 +4426,14 @@ class BankStatementImporter:
             if self._is_duplicate_voucher(row, preview.bank_name, ref_candidates):
                 row.suggested_action = "DUPLICATE_EXISTING"
                 row.notes = "Ya existe un comprobante con esta referencia/monto"
+                row.match_audit = {
+                    "stage": "DUPLICATE_EXISTING",
+                    "decision_reason": row.notes,
+                    "candidates_checked": 0,
+                    "rejected_counts": {},
+                    "score_breakdown": None,
+                    "top_candidates": [],
+                }
                 dup_count += 1
                 continue
 
@@ -4277,17 +4442,41 @@ class BankStatementImporter:
                 if self._is_fee_already_covered_by_existing_voucher(row, preview.bank_name, ref_candidates):
                     row.suggested_action = "DUPLICATE_EXISTING"
                     row.notes = "Comisión bancaria ya contabilizada en comprobante previo"
+                    row.match_audit = {
+                        "stage": "DUPLICATE_EXISTING",
+                        "decision_reason": row.notes,
+                        "candidates_checked": 0,
+                        "rejected_counts": {},
+                        "score_breakdown": None,
+                        "top_candidates": [],
+                    }
                     dup_count += 1
                     continue
+                row.match_audit = {
+                    "stage": "BANK_FEE",
+                    "decision_reason": row.notes or "Comisión bancaria deducible (5.2.01)",
+                    "candidates_checked": 0,
+                    "rejected_counts": {},
+                    "score_breakdown": None,
+                    "top_candidates": [],
+                }
                 fee_count += 1
                 continue
 
             # 2b. Consumos personales / no P2P ya detectados (TDD, telecom, SMS, intereses)
             if row.suggested_action == "IGNORE":
+                row.match_audit = {
+                    "stage": "IGNORE",
+                    "decision_reason": row.notes or "Consumo o movimiento no P2P excluido automáticamente",
+                    "candidates_checked": 0,
+                    "rejected_counts": {},
+                    "score_breakdown": None,
+                    "top_candidates": [],
+                }
                 continue
 
             # 3. Cruce multi-factorial por monto + sentido + banco + hora exacta VET + contraparte
-            matched_order, confidence = self._find_best_order_match(
+            matched_order, confidence, order_audit = self._find_best_order_match_with_audit(
                 row=row,
                 orders=completed_orders,
                 used_order_numbers=used_order_numbers,
@@ -4314,6 +4503,10 @@ class BankStatementImporter:
                     if tp_alert and tp_detail
                     else f"Emparejada con orden {matched_order.order_number}"
                 )
+                if tp_alert and tp_detail:
+                    order_audit["third_party_alert"] = True
+                    order_audit["decision_reason"] = f"{order_audit['decision_reason']} · ⚠ {tp_detail}"
+                row.match_audit = order_audit
                 match_count += 1
             else:
                 transfer_match = self._find_interbank_transfer_match(
@@ -4338,14 +4531,36 @@ class BankStatementImporter:
                     row.matched_transfer_voucher_id = int(v_match.id) if v_match.id is not None else None
                     row.transfer_badge = badge_txt
                     row.notes = badge_txt
+                    row.match_audit = {
+                        **order_audit,
+                        "stage": "INTERNAL_TRANSFER",
+                        "decision_reason": f"{badge_txt}. Búsqueda P2P previa: {order_audit['decision_reason']}",
+                    }
                 else:
                     row.suggested_action = "P2P_UNMATCHED"
+                    row.match_audit = order_audit
                     unmatched_count += 1
 
         preview.duplicate_count = dup_count
         preview.p2p_matched_count = match_count
         preview.bank_fee_count = fee_count
         preview.unmatched_count = unmatched_count
+        preview.audit_summary = {
+            **dict(preview.audit_summary or {}),
+            "bank_name": preview.bank_name,
+            "file_type": preview.file_type,
+            "extraction_method": preview.extraction_method,
+            "orders_in_window": len(completed_orders),
+            "already_matched_orders_count": len(already_matched_orders),
+            "existing_vouchers_in_window": len(existing_vouchers),
+            "enriched_orders_count": len(ambiguous_nums),
+            "rows_extracted": preview.total_rows,
+            "rows_discarded_total": sum(preview.discard_summary.values()),
+            "p2p_matched_count": match_count,
+            "unmatched_count": unmatched_count,
+            "duplicate_count": dup_count,
+            "bank_fee_count": fee_count,
+        }
         avail: list[dict[str, Any]] = []
         # Garantizar que todas las órdenes emparejadas estén incluidas primero + hasta 5,000 órdenes del período
         ordered_candidates = sorted(
@@ -4511,6 +4726,23 @@ class BankStatementImporter:
         bank_name: str = "BANCO DESCONOCIDO",
         orders_by_bucket: dict[tuple[str, int], list[Order]] | None = None,
     ) -> tuple[Order | None, float]:
+        best_order, confidence, _ = self._find_best_order_match_with_audit(
+            row=row,
+            orders=orders,
+            used_order_numbers=used_order_numbers,
+            bank_name=bank_name,
+            orders_by_bucket=orders_by_bucket,
+        )
+        return best_order, confidence
+
+    def _find_best_order_match_with_audit(
+        self,
+        row: ParsedStatementRow,
+        orders: list[Order],
+        used_order_numbers: set[str],
+        bank_name: str = "BANCO DESCONOCIDO",
+        orders_by_bucket: dict[tuple[str, int], list[Order]] | None = None,
+    ) -> tuple[Order | None, float, dict[str, Any]]:
         expected_trade = "BUY" if row.movement_type == "DEBIT" else "SELL"
         norm_stmt_bank = normalize_bank_name(bank_name)
         row_cp_words = (
@@ -4529,8 +4761,14 @@ class BankStatementImporter:
         else:
             pool = orders
 
-        # Tupla ordenable: (score descendente, time_diff_sec ascendente)
-        scored: list[tuple[float, float, int, Order]] = []
+        rejected_counts: dict[str, int] = {
+            "already_used": 0,
+            "trade_type_mismatch": 0,
+            "amount_mismatch": 0,
+            "day_out_of_range": 0,
+        }
+        # Tupla ordenable: (score descendente, -time_diff_sec, -day_diff, order, breakdown, cand_date_vet, time_diff_sec)
+        scored: list[tuple[float, float, int, Order, dict[str, float], str, float]] = []
         row_day = datetime.strptime(row.date_vet, "%Y-%m-%d").date()
         row_utc_naive = (
             row.voucher_datetime_utc.astimezone(UTC).replace(tzinfo=None)
@@ -4541,78 +4779,175 @@ class BankStatementImporter:
         for ord_item in pool:
             ord_num = str(ord_item.order_number)
             if ord_num in used_order_numbers:
+                rejected_counts["already_used"] += 1
                 continue
             if str(ord_item.trade_type or "").upper() != expected_trade:
+                rejected_counts["trade_type_mismatch"] += 1
                 continue
             if abs(float(ord_item.fiat_amount or 0.0) - row.amount_ves) > 0.05:
+                rejected_counts["amount_mismatch"] += 1
                 continue
 
             o_dt = cast(datetime | None, ord_item.created_at)
             day_diff = 0
             time_diff_sec = 0.0
+            cand_date_vet = "-"
             if o_dt is not None:
                 o_vet = (
                     o_dt.replace(tzinfo=UTC).astimezone(VET_TZ)
                     if o_dt.tzinfo is None
                     else o_dt.astimezone(VET_TZ)
                 )
+                cand_date_vet = o_vet.strftime("%Y-%m-%d %H:%M")
                 day_diff = abs((o_vet.date() - row_day).days)
                 if day_diff > 2:
+                    rejected_counts["day_out_of_range"] += 1
                     continue
                 o_utc_naive = o_dt.astimezone(UTC).replace(tzinfo=None) if o_dt.tzinfo is not None else o_dt
                 time_diff_sec = abs((o_utc_naive - row_utc_naive).total_seconds())
 
             # Puntuación multi-factorial para desambiguar montos redondos repetidos (ej. 10x 100.000 Bs)
-            score = 60.0 if day_diff == 0 else (50.0 if day_diff == 1 else 38.0)
+            date_pts = 60.0 if day_diff == 0 else (50.0 if day_diff == 1 else 38.0)
 
             # Banco reportado por Binance vs Banco del estado de cuenta
+            bank_pts = 0.0
             o_pm_raw = str(ord_item.payment_method or "").strip()
             if o_pm_raw and norm_stmt_bank != "BANCO DESCONOCIDO":
                 o_bank = detect_bank_from_text(o_pm_raw)
                 if o_bank is not None:
                     if o_bank == norm_stmt_bank:
-                        score += 35.0
+                        bank_pts = 35.0
                     else:
                         # La orden explícitamente pertenece a OTRO banco venezolano distinto -> penalizar fuerte
-                        score -= 45.0
+                        bank_pts = -45.0
 
             # Proximidad horaria exacta (Mercantil u otros con HH:MM:SS)
+            time_pts = 0.0
             if row.tx_time_vet and o_dt is not None:
                 if time_diff_sec <= 1800.0:
-                    score += 32.0
+                    time_pts = 32.0
                 elif time_diff_sec <= 10800.0:
-                    score += 14.0
-                elif time_diff_sec > 28800.0 and not getattr(ord_item, 'payment_method', None):
+                    time_pts = 14.0
+                elif time_diff_sec > 28800.0 and not getattr(ord_item, "payment_method", None):
                     # En PagoMóvil (sin banco explícito en Binance), diferencia > 8h con hora exacta penaliza
-                    score -= 18.0
+                    time_pts = -18.0
 
             # Nombre de contraparte o cédula
+            counterparty_pts = 0.0
             o_cp_norm = normalize_text(cast(str | None, ord_item.counterparty_name))
             if o_cp_norm:
                 if row_cp_words:
                     o_words = {w for w in o_cp_norm.split() if len(w) >= 3}
                     if row_cp_words & o_words:
-                        score += 30.0
+                        counterparty_pts += 30.0
                 if len(row_cid_digits) >= 6 and row_cid_digits in re.sub(r"\D", "", o_cp_norm):
-                    score += 30.0
+                    counterparty_pts += 30.0
 
             # Referencia exacta en orden
+            ref_pts = 0.0
             if row_ref_clean != "S/R" and len(row_ref_clean) >= 5 and row_ref_clean in ord_num:
-                score += 40.0
+                ref_pts = 40.0
 
-            scored.append((score, -time_diff_sec, -day_diff, ord_item))
+            score = date_pts + bank_pts + time_pts + counterparty_pts + ref_pts
+            breakdown = {
+                "date_pts": date_pts,
+                "bank_pts": bank_pts,
+                "time_pts": time_pts,
+                "counterparty_pts": counterparty_pts,
+                "ref_pts": ref_pts,
+                "total_score": round(score, 1),
+            }
+            scored.append((score, -time_diff_sec, -day_diff, ord_item, breakdown, cand_date_vet, time_diff_sec))
 
         if not scored:
-            return None, 0.0
+            rej_parts = [f"{k}={v}" for k, v in rejected_counts.items() if v > 0]
+            rej_note = f" ({', '.join(rej_parts)})" if rej_parts else ""
+            return (
+                None,
+                0.0,
+                {
+                    "stage": "P2P_UNMATCHED",
+                    "decision_reason": (
+                        f"0 candidatas compatibles en ventana ±2d para {expected_trade} "
+                        f"{row.amount_ves:.2f} Bs{rej_note}"
+                    ),
+                    "candidates_checked": 0,
+                    "pool_size": len(pool),
+                    "rejected_counts": rejected_counts,
+                    "score_breakdown": None,
+                    "top_candidates": [],
+                },
+            )
 
         scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        best_score, _, neg_days, best_order = scored[0]
-        # Si la única orden disponible pertenecía explícitamente a otro banco y no hubo señal adicional, no forzar cruce
+        best_score, _, neg_days, best_order, best_breakdown, _, _ = scored[0]
+
+        top_candidates: list[dict[str, Any]] = []
+        for idx, (c_score, _, c_neg_days, c_ord, c_bd, c_date_vet, c_tdiff) in enumerate(scored[:3]):
+            selected = idx == 0 and best_score >= 20.0
+            if selected:
+                rej_reason = "Seleccionada (mayor puntaje >= 20)"
+            elif best_score < 20.0:
+                rej_reason = "Descartada: puntaje total < 20 (penalización por otro banco)"
+            else:
+                rej_reason = f"No elegida: superada por {best_order.order_number} ({best_score:.1f} vs {c_score:.1f})"
+            top_candidates.append(
+                {
+                    "order_number": str(c_ord.order_number),
+                    "trade_type": str(c_ord.trade_type or ""),
+                    "fiat_amount": round(float(c_ord.fiat_amount or 0.0), 2),
+                    "payment_method": str(c_ord.payment_method or ""),
+                    "counterparty_name": str(c_ord.counterparty_name or ""),
+                    "date_vet": c_date_vet,
+                    "day_diff": int(-c_neg_days),
+                    "time_diff_sec": round(float(c_tdiff), 1),
+                    "date_pts": c_bd["date_pts"],
+                    "bank_pts": c_bd["bank_pts"],
+                    "time_pts": c_bd["time_pts"],
+                    "counterparty_pts": c_bd["counterparty_pts"],
+                    "ref_pts": c_bd["ref_pts"],
+                    "total_score": c_bd["total_score"],
+                    "selected": selected,
+                    "rejection_note": rej_reason,
+                }
+            )
+
         if best_score < 20.0:
-            return None, 0.0
+            return (
+                None,
+                0.0,
+                {
+                    "stage": "P2P_UNMATCHED",
+                    "decision_reason": (
+                        f"Candidatas evaluadas ({len(scored)}), pero puntaje máximo {best_score:.1f} < umbral 20.0 "
+                        f"(penalización por banco distinto)"
+                    ),
+                    "candidates_checked": len(scored),
+                    "pool_size": len(pool),
+                    "rejected_counts": rejected_counts,
+                    "score_breakdown": best_breakdown,
+                    "top_candidates": top_candidates,
+                },
+            )
+
         best_days = -neg_days
         confidence = min(99.0, max(75.0, round(best_score, 1))) if best_days <= 1 else 78.0
-        return best_order, confidence
+        return (
+            best_order,
+            confidence,
+            {
+                "stage": "P2P_MATCH",
+                "decision_reason": (
+                    f"Cruce aprobado con {best_order.order_number} "
+                    f"(puntaje {best_score:.1f}, confianza {confidence:.0f}%)"
+                ),
+                "candidates_checked": len(scored),
+                "pool_size": len(pool),
+                "rejected_counts": rejected_counts,
+                "score_breakdown": best_breakdown,
+                "top_candidates": top_candidates,
+            },
+        )
 
     def commit_rows(
         self,

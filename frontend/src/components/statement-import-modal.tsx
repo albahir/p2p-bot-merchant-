@@ -135,6 +135,11 @@ export function StatementImportModal({
   const [selectedRowIds, setSelectedRowIds] = useState<number[]>([]);
   const [splitTargetOrder, setSplitTargetOrder] = useState<string>("");
   const [page, setPage] = useState<number>(1);
+  const [viewMode, setViewMode] = useState<"MOVES" | "AUDIT">("MOVES");
+  const [auditStageFilter, setAuditStageFilter] = useState<"ALL" | StatementAction>("ALL");
+  const [auditPage, setAuditPage] = useState<number>(1);
+  const [expandedAuditRows, setExpandedAuditRows] = useState<Set<number>>(() => new Set());
+  const [auditInspectRowIndex, setAuditInspectRowIndex] = useState<number | null>(null);
   const PAGE_SIZE = 50;
 
   useEffect(() => {
@@ -154,6 +159,11 @@ export function StatementImportModal({
     setSplitTargetOrder("");
     setShowFilters(false);
     setPage(1);
+    setViewMode("MOVES");
+    setAuditStageFilter("ALL");
+    setAuditPage(1);
+    setExpandedAuditRows(new Set());
+    setAuditInspectRowIndex(null);
   }, [preview]);
 
   const paymentMethodOptions = useMemo(
@@ -191,6 +201,33 @@ export function StatementImportModal({
     () => filteredRows.slice(pageStart, pageStart + PAGE_SIZE),
     [filteredRows, pageStart]
   );
+
+  const discardedRows = useMemo(
+    () => preview?.discarded_rows ?? [],
+    [preview?.discarded_rows]
+  );
+  const discardSummary = useMemo(
+    () => preview?.discard_summary ?? {},
+    [preview?.discard_summary]
+  );
+  const totalDiscardedCount = useMemo(() => {
+    const sumFromSummary = Object.values(discardSummary).reduce((acc, v) => acc + Number(v || 0), 0);
+    return sumFromSummary > 0 ? sumFromSummary : discardedRows.length;
+  }, [discardSummary, discardedRows.length]);
+
+  const auditFilteredRows = useMemo(() => {
+    if (auditStageFilter === "ALL") return rows;
+    return rows.filter(
+      (r) => (r.match_audit?.stage || r.suggested_action) === auditStageFilter
+    );
+  }, [rows, auditStageFilter]);
+
+  const auditTotalPages = Math.max(1, Math.ceil(auditFilteredRows.length / PAGE_SIZE));
+  const safeAuditPage = Math.min(auditPage, auditTotalPages);
+  const auditVisibleRows = useMemo(() => {
+    const start = (safeAuditPage - 1) * PAGE_SIZE;
+    return auditFilteredRows.slice(start, start + PAGE_SIZE);
+  }, [auditFilteredRows, safeAuditPage]);
   const availableOrders = preview?.available_orders;
   const candidateOrdersByRow = useMemo(() => {
     const map = new Map<number, ReturnType<typeof getCandidateOrdersForRow>>();
@@ -317,11 +354,27 @@ export function StatementImportModal({
   }
 
   function renderOrderOrNoteControl(r: EditableRow, isMobile: boolean) {
+    const auditButton = r.match_audit ? (
+      <button
+        type="button"
+        onClick={() => openRowInAuditView(r.row_index)}
+        title={r.match_audit.decision_reason || "Ver desglose de puntaje y candidatas"}
+        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container border border-[#2a3140] hover:border-primary-container/50 text-[9px] font-mono text-slate-300 hover:text-white cursor-pointer"
+      >
+        {r.match_audit.score_breakdown
+          ? `Score ${r.match_audit.score_breakdown.total_score.toFixed(0)} · Ver`
+          : `Auditoría (${r.match_audit.candidates_checked})`}
+      </button>
+    ) : null;
+
     if (r.selectedAction !== "P2P_MATCH") {
       return (
-        <span className="text-[10px] font-mono text-slate-500 break-words">
-          {r.notes || (isMobile ? "Sin orden vinculada" : "-")}
-        </span>
+        <div className="space-y-1">
+          <span className="block text-[10px] font-mono text-slate-500 break-words">
+            {r.notes || (isMobile ? "Sin orden vinculada" : "-")}
+          </span>
+          {auditButton}
+        </div>
       );
     }
     const { exactMatches, nearbyDateMatches } = candidateOrdersByRow.get(
@@ -378,8 +431,146 @@ export function StatementImportModal({
             {isMobile && r.third_party_detail ? `: ${r.third_party_detail}` : ""}
           </span>
         )}
+        {auditButton}
       </div>
     );
+  }
+
+  function openRowInAuditView(rowIndex: number) {
+    setAuditStageFilter("ALL");
+    const targetPos = rows.findIndex((item) => item.row_index === rowIndex);
+    if (targetPos >= 0) {
+      setAuditPage(Math.floor(targetPos / PAGE_SIZE) + 1);
+    }
+    setAuditInspectRowIndex(rowIndex);
+    setExpandedAuditRows((prev) => {
+      const next = new Set(prev);
+      next.add(rowIndex);
+      return next;
+    });
+    setViewMode("AUDIT");
+  }
+
+  function toggleAuditRowExpanded(rowIndex: number) {
+    setExpandedAuditRows((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowIndex)) {
+        next.delete(rowIndex);
+      } else {
+        next.add(rowIndex);
+      }
+      return next;
+    });
+  }
+
+  function safeCsvCell(raw: unknown): string {
+    const str = String(raw ?? "").replace(/[\r\n\t]+/g, " ").trim();
+    const neutralized =
+      /^[=+@-]/.test(str) && !/^[-+]\d+([.,]\d+)?$/.test(str) ? `'${str}` : str;
+    if (/[;"\n]/.test(neutralized)) {
+      return `"${neutralized.replace(/"/g, '""')}"`;
+    }
+    return neutralized;
+  }
+
+  function formatEsVeNumber(val: number | null | undefined, digits = 2): string {
+    if (val === null || val === undefined || Number.isNaN(Number(val))) return "";
+    return Number(val).toFixed(digits).replace(".", ",");
+  }
+
+  function handleExportAuditCsv() {
+    if (!preview) return;
+    const header = [
+      "Fila",
+      "Fecha VET",
+      "Referencia",
+      "Tipo",
+      "Monto Bs",
+      "Banco / Método",
+      "Etapa Cruce",
+      "Acción Sugerida",
+      "Orden Cruzada",
+      "Confianza %",
+      "Pts Fecha",
+      "Pts Banco",
+      "Pts Hora",
+      "Pts Titular",
+      "Pts Ref",
+      "Puntaje Total",
+      "Candidatas Evaluadas",
+      "Top Candidatas",
+      "Motivo Decisión",
+    ];
+    const lines: string[] = [header.map(safeCsvCell).join(";")];
+    for (const r of rows) {
+      const ma = r.match_audit;
+      const sb = ma?.score_breakdown;
+      const topSummary = (ma?.top_candidates ?? [])
+        .map(
+          (c) =>
+            `${c.order_number} (${c.payment_method || "S/B"} | ${c.total_score}pts | ${c.rejection_note})`
+        )
+        .join(" || ");
+      lines.push(
+        [
+          r.row_index + 1,
+          r.date_vet,
+          r.reference_number,
+          r.movement_type === "CREDIT" ? "INGRESO" : "EGRESO",
+          formatEsVeNumber(r.amount_ves, 2),
+          r.payment_method,
+          ma?.stage || r.suggested_action,
+          r.suggested_action,
+          r.matched_order_number || "",
+          formatEsVeNumber(r.match_confidence, 1),
+          sb ? formatEsVeNumber(sb.date_pts, 1) : "",
+          sb ? formatEsVeNumber(sb.bank_pts, 1) : "",
+          sb ? formatEsVeNumber(sb.time_pts, 1) : "",
+          sb ? formatEsVeNumber(sb.counterparty_pts, 1) : "",
+          sb ? formatEsVeNumber(sb.ref_pts, 1) : "",
+          sb ? formatEsVeNumber(sb.total_score, 1) : "",
+          ma?.candidates_checked ?? 0,
+          topSummary,
+          ma?.decision_reason || r.notes || "",
+        ]
+          .map(safeCsvCell)
+          .join(";")
+      );
+    }
+    if (discardedRows.length > 0) {
+      lines.push("");
+      lines.push(
+        ["--- FILAS DESCARTADAS EN PARSEO ---", "Línea / Pág.", "Motivo", "Detalle", "Contenido Crudo"]
+          .map(safeCsvCell)
+          .join(";")
+      );
+      for (const d of discardedRows) {
+        lines.push(
+          [
+            "DESCARTADA",
+            `${d.line ? `L${d.line}` : "-"}${d.page ? ` Pág.${d.page}` : ""}`,
+            d.reason,
+            d.detail,
+            d.raw_text,
+          ]
+            .map(safeCsvCell)
+            .join(";")
+        );
+      }
+    }
+    const blob = new Blob(["\ufeff" + lines.join("\r\n")], {
+      type: "text/csv;charset=utf-8;",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `auditoria_conciliacion_${(bankName || preview.bank_name || "banco")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
   }
 
   function updateRowAction(rowIndex: number, action: StatementAction) {
@@ -634,6 +825,28 @@ export function StatementImportModal({
                     {tab.label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  onClick={() => setViewMode((m) => (m === "AUDIT" ? "MOVES" : "AUDIT"))}
+                  aria-pressed={viewMode === "AUDIT"}
+                  className={`px-2.5 py-1 rounded-md border transition-colors cursor-pointer shrink-0 inline-flex items-center gap-1 ${
+                    viewMode === "AUDIT"
+                      ? "bg-primary-container/20 border-primary-container/60 text-primary font-semibold"
+                      : "bg-surface-container border-[#2a3140] text-amber-300 hover:text-white"
+                  }`}
+                >
+                  <span className="material-symbols-outlined text-[13px]">fact_check</span>
+                  Auditoría de Cruce ({totalDiscardedCount} desc. · {unmatchedCount} sin cruce)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportAuditCsv}
+                  className="px-2.5 py-1 rounded-md bg-surface-container border border-[#2a3140] text-slate-300 hover:text-white hover:border-slate-500 transition-colors cursor-pointer shrink-0 inline-flex items-center gap-1"
+                  title="Descargar trazabilidad completa (puntajes, descartes y candidatas) en CSV es-VE"
+                >
+                  <span className="material-symbols-outlined text-[13px]">download</span>
+                  CSV Auditoría
+                </button>
               </div>
 
               <div className="w-full md:w-auto flex flex-wrap items-center gap-2">
@@ -912,9 +1125,347 @@ export function StatementImportModal({
           </div>
         )}
 
-        {/* Tabla de Movimientos (Paginada 50/pág para fluidez con 6,000–25,000 filas) */}
+        {/* Tabla de Movimientos o Vista de Auditoría de Cruce */}
         <div className="flex-1 min-h-0 overflow-auto overscroll-x-contain p-3 sm:p-4">
-          {rows.length === 0 ? (
+          {viewMode === "AUDIT" ? (
+            <div className="space-y-4">
+              {/* 1. Resumen de lectura, columnas y pool de órdenes */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+                <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <h4 className="text-[11px] font-mono uppercase tracking-wider text-white font-semibold">
+                      1. Campos Leídos y Columnas Ignoradas
+                    </h4>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      {preview.audit_summary?.extraction_method || preview.extraction_method}
+                    </span>
+                  </div>
+                  {preview.audit_summary?.column_role_map &&
+                  Object.keys(preview.audit_summary.column_role_map).length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                      {Object.entries(preview.audit_summary.column_role_map).map(([role, col]) => (
+                        <span
+                          key={role}
+                          className="px-2 py-0.5 rounded bg-tertiary/10 border border-tertiary/30 text-tertiary"
+                        >
+                          {role} ← &quot;{col}&quot;
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-[10px] font-mono text-slate-400">
+                      Extracción geométrica PDF/OCR por bandas de coordenadas (Fecha, Ref, Concepto, Débito/Crédito, Saldo).
+                    </p>
+                  )}
+                  {(preview.audit_summary?.unmapped_columns?.length ?? 0) > 0 && (
+                    <div className="pt-1 border-t border-[#1e2430]/70 flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                      <span className="text-slate-400">Columnas no usadas:</span>
+                      {preview.audit_summary!.unmapped_columns!.map((col) => (
+                        <span
+                          key={col}
+                          className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300"
+                        >
+                          {col}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2">
+                  <h4 className="text-[11px] font-mono uppercase tracking-wider text-white font-semibold">
+                    2. Universo de Órdenes Evaluadas (±4 días VET)
+                  </h4>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono tabular-nums">
+                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                      <div className="text-slate-400">Órdenes libres</div>
+                      <div className="text-sm font-bold text-white">
+                        {preview.audit_summary?.orders_in_window ?? preview.available_orders.length}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                      <div className="text-slate-400">Ya conciliadas</div>
+                      <div className="text-sm font-bold text-slate-300">
+                        {preview.audit_summary?.already_matched_orders_count ?? 0}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                      <div className="text-slate-400">Recibos previos</div>
+                      <div className="text-sm font-bold text-slate-300">
+                        {preview.audit_summary?.existing_vouchers_in_window ?? 0}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                      <div className="text-slate-400">Enriq. Binance API</div>
+                      <div className="text-sm font-bold text-primary">
+                        {preview.audit_summary?.enriched_orders_count ?? 0}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. Líneas descartadas durante parseo / deduplicación */}
+              <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-[11px] font-mono uppercase tracking-wider text-white font-semibold">
+                    3. Líneas Saltadas o Descartadas del Archivo ({totalDiscardedCount})
+                  </h4>
+                  <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                    {Object.entries(discardSummary).map(([reason, cnt]) => (
+                      <span
+                        key={reason}
+                        className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-200 tabular-nums"
+                      >
+                        {reason}: {cnt}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                {discardedRows.length === 0 ? (
+                  <p className="text-[10px] font-mono text-slate-400">
+                    No se descartaron líneas de movimientos en el parseo de este archivo.
+                  </p>
+                ) : (
+                  <div className="max-h-56 overflow-auto rounded border border-[#1e2430] bg-surface-container-lowest">
+                    <table className="w-full text-left border-collapse text-[10px] font-mono">
+                      <thead>
+                        <tr className="border-b border-[#1e2430] text-slate-400 uppercase bg-surface-container">
+                          <th className="py-1.5 px-2">Línea / Pág.</th>
+                          <th className="py-1.5 px-2">Motivo</th>
+                          <th className="py-1.5 px-2">Detalle</th>
+                          <th className="py-1.5 px-2">Contenido Crudo</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {discardedRows.map((d, idx) => (
+                          <tr key={`${d.reason}-${d.line ?? idx}-${idx}`} className="border-b border-[#1e2430]/50">
+                            <td className="py-1.5 px-2 text-slate-300 whitespace-nowrap tabular-nums">
+                              {d.line ? `L${d.line}` : "-"}
+                              {d.page ? ` · Pág.${d.page}` : ""}
+                            </td>
+                            <td className="py-1.5 px-2 text-amber-300 whitespace-nowrap font-semibold">
+                              {d.reason}
+                            </td>
+                            <td className="py-1.5 px-2 text-slate-200">{d.detail}</td>
+                            <td className="py-1.5 px-2 text-slate-400 max-w-md truncate" title={d.raw_text}>
+                              {d.raw_text || "-"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Trazabilidad de puntajes fila por fila */}
+              <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="text-[11px] font-mono uppercase tracking-wider text-white font-semibold">
+                    4. Trazabilidad de Cruce y Puntajes ({auditFilteredRows.length} filas)
+                  </h4>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                    {(
+                      [
+                        { id: "ALL", label: "Todas" },
+                        { id: "P2P_MATCH", label: "P2P Match" },
+                        { id: "P2P_UNMATCHED", label: "Sin cruce" },
+                        { id: "DUPLICATE_EXISTING", label: "Duplicadas" },
+                        { id: "BANK_FEE", label: "Comisiones" },
+                        { id: "INTERNAL_TRANSFER", label: "Traspasos" },
+                        { id: "IGNORE", label: "Ignoradas" },
+                      ] as Array<{ id: "ALL" | StatementAction; label: string }>
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setAuditStageFilter(opt.id);
+                          setAuditPage(1);
+                        }}
+                        className={`px-2 py-0.5 rounded border cursor-pointer ${
+                          auditStageFilter === opt.id
+                            ? "bg-surface-container-high border-slate-500 text-white font-semibold"
+                            : "bg-surface-container-lowest border-[#1e2430] text-slate-400 hover:text-white"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                    {auditTotalPages > 1 && (
+                      <span className="ml-2 inline-flex items-center gap-1 text-slate-300 tabular-nums">
+                          <button
+                            type="button"
+                            disabled={safeAuditPage <= 1}
+                            onClick={() => setAuditPage((p) => Math.max(1, Math.min(p, auditTotalPages) - 1))}
+                            className="px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] disabled:opacity-40 cursor-pointer"
+                          >
+                            ‹
+                          </button>
+                          <span>
+                            {safeAuditPage}/{auditTotalPages}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={safeAuditPage >= auditTotalPages}
+                            onClick={() =>
+                              setAuditPage((p) => Math.min(auditTotalPages, Math.min(p, auditTotalPages) + 1))
+                            }
+                            className="px-2 py-0.5 rounded bg-surface-container-lowest border border-[#1e2430] disabled:opacity-40 cursor-pointer"
+                          >
+                          ›
+                        </button>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  {auditVisibleRows.map((r) => {
+                    const ma = r.match_audit;
+                    const sb = ma?.score_breakdown;
+                    const cands = ma?.top_candidates ?? [];
+                    const isExpanded = expandedAuditRows.has(r.row_index);
+                    const isInspected = auditInspectRowIndex === r.row_index;
+                    const stage = ma?.stage || r.suggested_action;
+                    return (
+                      <div
+                        key={`aud-${r.row_index}`}
+                        className={`p-2.5 rounded-lg bg-surface-container-lowest border text-[11px] font-mono space-y-1.5 ${
+                          isInspected ? "border-primary-container/70" : "border-[#1e2430]"
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-slate-500 tabular-nums">#{r.row_index + 1}</span>
+                            <span className="text-slate-300 tabular-nums">{r.date_vet}</span>
+                            <span className="text-slate-400">Ref {r.reference_number}</span>
+                            <span
+                              className={
+                                r.movement_type === "CREDIT" ? "text-tertiary font-semibold" : "text-primary font-semibold"
+                              }
+                            >
+                              {r.movement_type === "CREDIT" ? "+" : "-"}Bs.{" "}
+                              {r.amount_ves.toLocaleString("es-VE", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] border ${
+                                stage === "P2P_MATCH"
+                                  ? "bg-tertiary/10 border-tertiary/40 text-tertiary"
+                                  : stage === "P2P_UNMATCHED"
+                                  ? "bg-amber-500/10 border-amber-500/40 text-amber-300"
+                                  : "bg-surface-container border-[#2a3140] text-slate-300"
+                              }`}
+                            >
+                              {stage}
+                            </span>
+                          </div>
+                          {cands.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => toggleAuditRowExpanded(r.row_index)}
+                              className="px-2 py-0.5 rounded bg-surface-container border border-[#2a3140] hover:border-slate-500 text-[10px] text-slate-200 cursor-pointer"
+                            >
+                              {isExpanded ? "Ocultar" : "Ver"} {cands.length} candidata(s)
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="text-[10px] text-slate-300 truncate" title={r.concept}>
+                          {r.concept}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
+                          <span className="text-slate-300">
+                            {ma?.decision_reason || r.notes || "Sin detalle de auditoría"}
+                          </span>
+                          {sb && (
+                            <div className="flex flex-wrap items-center gap-1 tabular-nums">
+                              <span className="px-1.5 py-0.5 rounded bg-surface-container border border-[#1e2430] text-slate-300">
+                                Fecha {sb.date_pts >= 0 ? `+${sb.date_pts}` : sb.date_pts}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded border ${
+                                  sb.bank_pts > 0
+                                    ? "bg-tertiary/10 border-tertiary/30 text-tertiary"
+                                    : sb.bank_pts < 0
+                                    ? "bg-red-500/10 border-red-500/30 text-red-300"
+                                    : "bg-surface-container border-[#1e2430] text-slate-400"
+                                }`}
+                              >
+                                Banco {sb.bank_pts >= 0 ? `+${sb.bank_pts}` : sb.bank_pts}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-surface-container border border-[#1e2430] text-slate-300">
+                                Hora {sb.time_pts >= 0 ? `+${sb.time_pts}` : sb.time_pts}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-surface-container border border-[#1e2430] text-slate-300">
+                                Titular +{sb.counterparty_pts}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-surface-container border border-[#1e2430] text-slate-300">
+                                Ref +{sb.ref_pts}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-primary-container/15 border border-primary-container/40 text-primary font-bold">
+                                Total {sb.total_score}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {isExpanded && cands.length > 0 && (
+                          <div className="mt-2 pt-2 border-t border-[#1e2430] overflow-x-auto">
+                            <table className="w-full text-left border-collapse text-[10px]">
+                              <thead>
+                                <tr className="text-slate-500 border-b border-[#1e2430]">
+                                  <th className="py-1 pr-2">Orden</th>
+                                  <th className="py-1 px-2">Fecha VET</th>
+                                  <th className="py-1 px-2">Banco Binance</th>
+                                  <th className="py-1 px-2">Contraparte</th>
+                                  <th className="py-1 px-2 text-right">Pts (F / B / H / T / R)</th>
+                                  <th className="py-1 px-2 text-right">Total</th>
+                                  <th className="py-1 pl-2">Resultado</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {cands.map((c) => (
+                                  <tr
+                                    key={`${r.row_index}-${c.order_number}`}
+                                    className={`border-b border-[#1e2430]/40 ${
+                                      c.selected ? "text-white bg-tertiary/5" : "text-slate-400"
+                                    }`}
+                                  >
+                                    <td className="py-1 pr-2 font-semibold whitespace-nowrap">
+                                      {c.selected ? "✓ " : ""}
+                                      {c.order_number}
+                                    </td>
+                                    <td className="py-1 px-2 whitespace-nowrap tabular-nums">{c.date_vet}</td>
+                                    <td className="py-1 px-2 whitespace-nowrap">
+                                      {c.payment_method || <span className="text-slate-500">Sin especificar</span>}
+                                    </td>
+                                    <td className="py-1 px-2 whitespace-nowrap">{c.counterparty_name || "-"}</td>
+                                    <td className="py-1 px-2 text-right whitespace-nowrap tabular-nums">
+                                      {c.date_pts}/{c.bank_pts}/{c.time_pts}/{c.counterparty_pts}/{c.ref_pts}
+                                    </td>
+                                    <td className="py-1 px-2 text-right font-bold whitespace-nowrap tabular-nums">
+                                      {c.total_score}
+                                    </td>
+                                    <td className="py-1 pl-2">{c.rejection_note}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          ) : rows.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-400">
               No se extrajeron movimientos en este archivo. Revisa el formato o asigna las columnas arriba.
             </div>
