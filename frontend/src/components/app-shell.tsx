@@ -632,13 +632,13 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
               </button>
 
               {notifOpen && (
-                <div className="fixed sm:absolute right-2 sm:right-0 top-16 sm:top-full sm:mt-2 w-[min(340px,calc(100vw-1rem))] rounded-xl bg-[#0f1520] border border-[#2d384c] shadow-2xl z-50 overflow-hidden">
-                  <div className="px-3 py-2 border-b border-[#1e2430] flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1">
+                <div className="fixed sm:absolute right-2 sm:right-0 top-16 sm:top-full sm:mt-2 w-[min(460px,calc(100vw-1rem))] sm:w-[460px] rounded-xl bg-[#0f1520] border border-[#2d384c] shadow-2xl z-50 overflow-hidden">
+                  <div className="px-4 py-3 border-b border-[#1e2430] flex items-center justify-between gap-2 bg-[#121927]">
+                    <div className="flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={() => setNotifTab("pending")}
-                        className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                           notifTab === "pending"
                             ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
                             : "text-slate-400 hover:text-white"
@@ -649,7 +649,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                       <button
                         type="button"
                         onClick={() => setNotifTab("classified")}
-                        className={`px-2 py-1 rounded text-[10px] font-semibold cursor-pointer ${
+                        className={`px-2.5 py-1 rounded-md text-xs font-semibold cursor-pointer ${
                           notifTab === "classified"
                             ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
                             : "text-slate-400 hover:text-white"
@@ -658,12 +658,12 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                         Clasificadas ({notifications.filter((n) => n.status === "classified").length})
                       </button>
                     </div>
-                    <div className="flex items-center gap-1.5 text-[10px]">
+                    <div className="flex items-center gap-2.5 text-xs">
                       {notifications.some((n) => n.status === "pending") && (
                         <button
                           type="button"
                           onClick={() => setNotifications(markAllNotificationsClassified())}
-                          className="text-sky-400 hover:underline cursor-pointer"
+                          className="text-sky-400 hover:underline font-medium cursor-pointer"
                         >
                           Marcar leídas
                         </button>
@@ -672,34 +672,57 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                         <button
                           type="button"
                           onClick={() => setNotifications(clearAppNotifications())}
-                          className="text-slate-500 hover:text-slate-300 cursor-pointer"
+                          className="text-slate-400 hover:text-white cursor-pointer"
                         >
                           Limpiar
                         </button>
                       )}
                     </div>
                   </div>
-                  <div className="max-h-72 overflow-y-auto divide-y divide-[#1e2430]">
+                  <div className="max-h-[min(74vh,560px)] overflow-y-auto divide-y divide-[#1e2430]">
                     {notifications.filter((n) => n.status === notifTab).length === 0 ? (
-                      <div className="px-3 py-6 text-center text-[11px] text-slate-500">
+                      <div className="px-4 py-8 text-center text-xs text-slate-400">
                         Sin notificaciones {notifTab === "pending" ? "pendientes" : "clasificadas"}.
                       </div>
                     ) : (
                       notifications
                         .filter((n) => n.status === notifTab)
-                        .map((item) => (
-                          <div key={item.id} className="px-3 py-2.5 hover:bg-white/[0.03] flex items-start justify-between gap-2">
-                            <div className="min-w-0 space-y-1 flex-1">
-                              <div className="text-[11px] font-semibold text-white">{item.title}</div>
-                              <p className="text-[10.5px] text-slate-300 leading-snug">{item.message}</p>
+                        .map((item) => {
+                          const toneBadge =
+                            item.tone === "error"
+                              ? "bg-rose-500/20 text-rose-300 border-rose-500/40"
+                              : item.tone === "warning"
+                              ? "bg-amber-500/20 text-amber-200 border-amber-500/40"
+                              : item.tone === "success"
+                              ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                              : "bg-sky-500/20 text-sky-300 border-sky-500/40";
+                          const detailBorder =
+                            item.tone === "error"
+                              ? "border-rose-400/50"
+                              : item.tone === "warning"
+                              ? "border-amber-400/50"
+                              : item.tone === "success"
+                              ? "border-emerald-400/50"
+                              : "border-sky-400/50";
+                          return (
+                            <div key={item.id} className="px-4 py-3.5 hover:bg-white/[0.03] space-y-2">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="text-[13px] font-bold text-white leading-snug">
+                                  {item.title}
+                                </div>
+                                <span className={`px-1.5 py-0.5 rounded border text-[10px] font-mono font-semibold uppercase shrink-0 ${toneBadge}`}>
+                                  {item.tone === "error" ? "Crítico" : item.tone === "warning" ? "Aviso" : item.tone === "success" ? "Listo" : "Info"}
+                                </span>
+                              </div>
+                              <p className="text-xs text-slate-200 leading-relaxed">{item.message}</p>
                               {item.details && item.details.length > 0 && (
-                                <ul className="space-y-0.5 text-[10px] text-slate-400 pl-2 border-l border-[#283140]">
-                                  {item.details.slice(0, 4).map((d, dIdx) => (
-                                    <li key={dIdx} className="leading-snug">{d}</li>
+                                <ul className={`space-y-1.5 text-[11.5px] font-mono text-slate-200 bg-[#0a0f17] rounded-lg px-3 py-2 border-l-2 ${detailBorder}`}>
+                                  {item.details.slice(0, 6).map((d, dIdx) => (
+                                    <li key={dIdx} className="leading-relaxed break-words">{d}</li>
                                   ))}
                                 </ul>
                               )}
-                              <div className="flex items-center gap-2 pt-0.5">
+                              <div className="flex items-center gap-2.5 pt-1">
                                 {item.href && (
                                   <Link
                                     href={item.href}
@@ -707,7 +730,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                                       setNotifications(markNotificationClassified(item.id));
                                       setNotifOpen(false);
                                     }}
-                                    className="text-[10px] text-primary hover:underline"
+                                    className="px-2.5 py-1 rounded-md bg-primary-container/15 border border-primary-container/40 text-xs font-semibold text-primary hover:bg-primary-container/25"
                                   >
                                     Abrir
                                   </Link>
@@ -716,15 +739,15 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                                   <button
                                     type="button"
                                     onClick={() => setNotifications(markNotificationClassified(item.id))}
-                                    className="text-[10px] text-slate-400 hover:text-white cursor-pointer"
+                                    className="px-2.5 py-1 rounded-md border border-[#2a3345] text-xs font-medium text-slate-300 hover:text-white hover:border-slate-500 cursor-pointer"
                                   >
                                     Clasificar / Leída
                                   </button>
                                 )}
                               </div>
                             </div>
-                          </div>
-                        ))
+                          );
+                        })
                     )}
                   </div>
                 </div>
@@ -889,7 +912,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
       {activeToasts.length > 0 && (
         <div
           aria-live="polite"
-          className="fixed bottom-20 lg:bottom-5 right-4 z-[95] flex flex-col gap-2 w-[min(340px,calc(100vw-2rem))] pointer-events-none"
+          className="fixed bottom-20 lg:bottom-5 right-4 z-[95] flex flex-col gap-2.5 w-[min(460px,calc(100vw-1.5rem))] pointer-events-none"
         >
           {activeToasts.map((toast) => {
             const borderTone =
@@ -908,6 +931,14 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                 : toast.tone === "error"
                 ? "text-rose-400"
                 : "text-sky-400";
+            const detailBorderTone =
+              toast.tone === "success"
+                ? "border-emerald-400/50"
+                : toast.tone === "warning"
+                ? "border-amber-400/50"
+                : toast.tone === "error"
+                ? "border-rose-400/50"
+                : "border-sky-400/50";
             const iconName =
               toast.tone === "success"
                 ? "check_circle"
@@ -924,22 +955,22 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                 onMouseLeave={() => scheduleToastDismiss(toast.id, 4500)}
                 onFocus={() => pauseToastDismiss(toast.id)}
                 onBlur={() => scheduleToastDismiss(toast.id, 4500)}
-                className={`pointer-events-auto rounded-xl bg-[#101724]/95 backdrop-blur-md border ${borderTone} shadow-2xl px-3.5 py-3 flex items-start gap-2.5 animate-panel-enter`}
+                className={`pointer-events-auto rounded-xl bg-[#101724]/95 backdrop-blur-md border ${borderTone} shadow-2xl px-4 py-3.5 flex items-start gap-3 animate-panel-enter`}
               >
-                <span className={`material-symbols-outlined text-[18px] mt-0.5 shrink-0 ${iconTone}`} aria-hidden="true">
+                <span className={`material-symbols-outlined text-[22px] mt-0.5 shrink-0 ${iconTone}`} aria-hidden="true">
                   {iconName}
                 </span>
-                <div className="flex-1 min-w-0 space-y-1">
-                  <div className="text-[12px] font-bold text-white leading-snug">{toast.title}</div>
-                  <p className="text-[11px] text-slate-200 leading-snug">{toast.message}</p>
+                <div className="flex-1 min-w-0 space-y-1.5">
+                  <div className="text-sm font-bold text-white leading-snug">{toast.title}</div>
+                  <p className="text-xs text-slate-200 leading-relaxed">{toast.message}</p>
                   {toast.details && toast.details.length > 0 && (
-                    <ul className="space-y-0.5 text-[10px] text-slate-300 pl-2 border-l border-[#2d384c]">
-                      {toast.details.slice(0, 3).map((d, dIdx) => (
-                        <li key={dIdx} className="leading-snug">{d}</li>
+                    <ul className={`space-y-1 text-[11.5px] font-mono text-slate-200 bg-[#0a0f17]/90 rounded-lg px-3 py-2 border-l-2 ${detailBorderTone}`}>
+                      {toast.details.slice(0, 5).map((d, dIdx) => (
+                        <li key={dIdx} className="leading-relaxed break-words">{d}</li>
                       ))}
                     </ul>
                   )}
-                  <div className="flex items-center gap-3 pt-0.5">
+                  <div className="flex items-center gap-2.5 pt-1">
                     {toast.href && (
                       <Link
                         href={toast.href}
@@ -948,7 +979,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                           setNotifications(markNotificationClassified(toast.id));
                           setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id));
                         }}
-                        className="text-[10.5px] font-semibold text-primary hover:underline"
+                        className="px-2.5 py-1 rounded-md bg-primary-container/15 border border-primary-container/40 text-xs font-semibold text-primary hover:bg-primary-container/25"
                       >
                         Abrir
                       </Link>
@@ -960,7 +991,7 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                         setNotifications(markNotificationClassified(toast.id));
                         setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id));
                       }}
-                      className="text-[10.5px] text-slate-400 hover:text-white cursor-pointer"
+                      className="px-2.5 py-1 rounded-md border border-[#2a3345] text-xs font-medium text-slate-300 hover:text-white hover:border-slate-500 cursor-pointer"
                     >
                       Entendido
                     </button>
@@ -973,9 +1004,9 @@ export function AppShell({ children, title, subtitle, badge, actions }: AppShell
                     pauseToastDismiss(toast.id);
                     setActiveToasts((prev) => prev.filter((t) => t.id !== toast.id));
                   }}
-                  className="text-slate-500 hover:text-white p-0.5 cursor-pointer shrink-0"
+                  className="text-slate-400 hover:text-white p-0.5 cursor-pointer shrink-0"
                 >
-                  <span className="material-symbols-outlined text-[15px]" aria-hidden="true">
+                  <span className="material-symbols-outlined text-[17px]" aria-hidden="true">
                     close
                   </span>
                 </button>

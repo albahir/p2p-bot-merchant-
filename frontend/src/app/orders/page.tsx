@@ -2047,15 +2047,15 @@ export default function OrdersPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Auditoría cronológica PEPS FIFO y Comisiones"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-1.5 sm:p-3"
         >
-          <div className="w-[96vw] max-w-[1440px] max-h-[92vh] flex flex-col rounded-2xl bg-[#10141d] border border-[#2a3345] shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#1e2430] flex flex-wrap items-start justify-between gap-3">
+          <div className="w-[97vw] max-w-[1640px] max-h-[94vh] flex flex-col rounded-2xl bg-[#10141d] border border-[#2a3345] shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#1e2430] flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 className="text-base sm:text-lg font-bold text-white">
+                <h3 className="text-lg sm:text-xl font-bold text-white tracking-tight">
                   Auditoría Cronológica PEPS / FIFO y Acumulado de Comisiones
                 </h3>
-                <p className="text-xs text-slate-300 mt-1 max-w-4xl">
+                <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-5xl leading-relaxed">
                   Muestra paso a paso el saldo FIFO que venía en cola (lleva), lo que agrega o consume cada orden/movimiento, el saldo resultante, la ganancia PEPS acumulada y las comisiones acumuladas (Binance 5.1.02 + Banco 5.2.01).
                 </p>
               </div>
@@ -2087,7 +2087,7 @@ export default function OrdersPage() {
             </div>
 
             {calcAuditData && (
-              <div className="px-5 py-3 bg-surface-container/60 border-b border-[#1e2430] flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-mono tabular-nums">
+              <div className="px-6 py-3.5 bg-surface-container/60 border-b border-[#1e2430] flex flex-wrap items-center gap-x-6 gap-y-2 text-xs sm:text-[13px] font-mono tabular-nums">
                 <span className="text-slate-300">
                   Alcance: <strong className="text-white">{calcAuditData.summary.period_scope}</strong> ({calcAuditData.summary.cost_method})
                 </span>
@@ -2221,9 +2221,9 @@ export default function OrdersPage() {
                   No hay registros en este alcance/filtro.
                 </div>
               ) : (
-                <table className="w-full min-w-[1220px] text-left border-collapse text-xs font-mono tabular-nums">
+                <table className="w-full min-w-[1320px] text-left border-collapse text-[13px] font-mono tabular-nums">
                   <thead className="sticky top-0 z-10 bg-[#10141d]">
-                    <tr className="border-b border-[#243044] text-[11px] uppercase tracking-wider text-slate-300">
+                    <tr className="border-b border-[#243044] text-xs font-semibold uppercase tracking-wider text-slate-300">
                       <th className="py-3 pr-4"># / Fecha VET / BCV</th>
                       <th className="py-3 pr-4">Operación / Banco</th>
                       <th className="py-3 pr-4 text-right">FIFO Previo (Lleva)</th>

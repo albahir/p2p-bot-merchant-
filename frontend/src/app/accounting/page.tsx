@@ -4833,15 +4833,15 @@ export default function AccountingPage() {
           role="dialog"
           aria-modal="true"
           aria-label="Auditoría cronológica Binance Convert vs FIFO USDT"
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-1.5 sm:p-3"
         >
-          <div className="w-[96vw] max-w-[1440px] max-h-[92vh] flex flex-col rounded-2xl bg-[#10141d] border border-[#2a3345] shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#1e2430] flex flex-wrap items-start justify-between gap-3">
+          <div className="w-[97vw] max-w-[1640px] max-h-[94vh] flex flex-col rounded-2xl bg-[#10141d] border border-[#2a3345] shadow-2xl overflow-hidden">
+            <div className="px-6 py-4 border-b border-[#1e2430] flex flex-wrap items-start justify-between gap-3">
               <div>
-                <h3 className="text-base sm:text-lg font-bold text-white">
+                <h3 className="text-lg sm:text-xl font-bold text-white tracking-tight">
                   Auditoría Cronológica Convert ↔ FIFO USDT (Soporte Contador)
                 </h3>
-                <p className="text-xs text-slate-300 mt-1 max-w-4xl">
+                <p className="text-xs sm:text-sm text-slate-300 mt-1 max-w-5xl leading-relaxed">
                   Valida por fecha/hora VET el lote de origen, la tasa BCV oficial del día, el saldo FIFO USDT previo y las ventas posteriores. Por defecto toda conversión es operativa de trabajo (1.1.05).
                 </p>
               </div>
@@ -5201,15 +5201,15 @@ export default function AccountingPage() {
       )}
 
       {showIntegrityAuditModal && (
-        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
-          <div className="w-full max-w-[1440px] max-h-[90vh] bg-[#141920] border border-[#242c3a] rounded-xl shadow-2xl flex flex-col overflow-hidden">
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-1.5 sm:p-3">
+          <div className="w-[97vw] max-w-[1640px] max-h-[94vh] bg-[#141920] border border-[#242c3a] rounded-2xl shadow-2xl flex flex-col overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-[#1e2430]">
               <div>
-                <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <span className="material-symbols-outlined text-cyan-400 text-[20px]">fact_check</span>
+                <h3 className="text-lg sm:text-xl font-bold text-white flex items-center gap-2 tracking-tight">
+                  <span className="material-symbols-outlined text-cyan-400 text-[22px]">fact_check</span>
                   <span>Auditor Contable Integral Multi-Hilo</span>
                 </h3>
-                <p className="text-xs text-slate-400 font-mono mt-0.5">
+                <p className="text-xs sm:text-sm text-slate-300 font-mono mt-1">
                   Revisión en segundo plano (4 hilos) de tasas BCV, Diario SHA-256, activos/Convert y continuidad mes a mes.
                 </p>
               </div>
@@ -5340,32 +5340,32 @@ export default function AccountingPage() {
                         .map((f, idx) => (
                           <div
                             key={`${f.area}-${f.period}-${idx}`}
-                            className="p-3 rounded-lg bg-[#10151c] border border-[#1e2633] text-xs"
+                            className="p-3.5 rounded-lg bg-[#10151c] border border-[#1e2633] text-xs space-y-1.5"
                           >
-                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                              <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-2">
                                 <span
-                                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                                  className={`px-2 py-0.5 rounded font-mono text-[11px] font-bold ${
                                     f.severity === "CRITICO"
-                                      ? "bg-red-500/20 text-red-300"
+                                      ? "bg-red-600 text-white"
                                       : f.severity === "ALTO"
-                                      ? "bg-amber-500/20 text-amber-300"
+                                      ? "bg-amber-500 text-black"
                                       : f.severity === "MEDIO"
-                                      ? "bg-cyan-500/20 text-cyan-300"
-                                      : "bg-slate-700/60 text-slate-200"
+                                      ? "bg-cyan-500 text-black"
+                                      : "bg-slate-600 text-white"
                                   }`}
                                 >
                                   {f.severity}
                                 </span>
-                                <span className="font-semibold text-white">{f.title}</span>
-                                <span className="font-mono text-slate-400">
+                                <span className="text-sm font-bold text-white">{f.title}</span>
+                                <span className="font-mono text-xs text-slate-400">
                                   ({f.area} · {f.period})
                                 </span>
                               </div>
                             </div>
-                            <div className="text-slate-200 font-mono">Qué falló: {f.what_failed}</div>
-                            <div className="text-slate-400 font-mono mt-0.5">Causa: {f.why_it_happened}</div>
-                            <div className="text-cyan-300 font-mono mt-0.5">Acción: {f.recommended_action}</div>
+                            <div className="text-slate-100 font-mono text-xs leading-relaxed">Qué falló: {f.what_failed}</div>
+                            <div className="text-slate-300 font-mono text-xs leading-relaxed">Causa: {f.why_it_happened}</div>
+                            <div className="text-cyan-300 font-mono text-xs font-semibold leading-relaxed">Acción: {f.recommended_action}</div>
                           </div>
                         ))}
                     </div>

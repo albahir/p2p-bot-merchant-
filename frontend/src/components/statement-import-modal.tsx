@@ -674,9 +674,9 @@ export function StatementImportModal({
       role="dialog"
       aria-modal="true"
       aria-label="Previsualización Universal de Estado de Cuenta"
-      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overscroll-contain"
+      className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-1.5 sm:p-3 overscroll-contain"
     >
-      <div className="w-full max-w-6xl xl:max-w-7xl rounded-2xl bg-surface-container-low border border-[#1e2430] shadow-2xl flex flex-col max-h-[92vh] overflow-hidden animate-panel-enter">
+      <div className="w-[97vw] max-w-6xl xl:max-w-7xl 2xl:max-w-[1620px] rounded-2xl bg-surface-container-low border border-[#1e2430] shadow-2xl flex flex-col max-h-[94vh] overflow-hidden animate-panel-enter">
         {/* Cabecera */}
         <div className="px-4 sm:px-5 py-3 sm:py-4 border-b border-[#1e2430] flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0">
           <div className="min-w-0">
@@ -1131,18 +1131,18 @@ export function StatementImportModal({
             <div className="space-y-4">
               {/* 1. Resumen de lectura, columnas y pool de órdenes */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2">
+                <div className="p-4 rounded-xl bg-surface-container border border-[#1e2430] space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-[11px] font-mono uppercase tracking-wider text-white font-semibold">
+                    <h4 className="text-xs sm:text-sm font-mono uppercase tracking-wider text-white font-bold">
                       1. Campos Leídos y Columnas Ignoradas
                     </h4>
-                    <span className="text-[10px] font-mono text-slate-400">
+                    <span className="text-xs font-mono text-slate-300">
                       {preview.audit_summary?.extraction_method || preview.extraction_method}
                     </span>
                   </div>
                   {preview.audit_summary?.column_role_map &&
                   Object.keys(preview.audit_summary.column_role_map).length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                    <div className="flex flex-wrap gap-1.5 text-xs font-mono">
                       {Object.entries(preview.audit_summary.column_role_map).map(([role, col]) => (
                         <span
                           key={role}
@@ -1172,32 +1172,32 @@ export function StatementImportModal({
                   )}
                 </div>
 
-                <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2">
-                  <h4 className="text-[11px] font-mono uppercase tracking-wider text-white font-semibold">
+                <div className="p-4 rounded-xl bg-surface-container border border-[#1e2430] space-y-2.5">
+                  <h4 className="text-xs sm:text-sm font-mono uppercase tracking-wider text-white font-bold">
                     2. Universo de Órdenes Evaluadas (±4 días VET)
                   </h4>
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[10px] font-mono tabular-nums">
-                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 text-xs font-mono tabular-nums">
+                    <div className="p-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430]">
                       <div className="text-slate-400">Órdenes libres</div>
-                      <div className="text-sm font-bold text-white">
+                      <div className="text-base font-bold text-white mt-0.5">
                         {preview.audit_summary?.orders_in_window ?? preview.available_orders.length}
                       </div>
                     </div>
-                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                    <div className="p-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430]">
                       <div className="text-slate-400">Ya conciliadas</div>
-                      <div className="text-sm font-bold text-slate-300">
+                      <div className="text-base font-bold text-slate-200 mt-0.5">
                         {preview.audit_summary?.already_matched_orders_count ?? 0}
                       </div>
                     </div>
-                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                    <div className="p-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430]">
                       <div className="text-slate-400">Recibos previos</div>
-                      <div className="text-sm font-bold text-slate-300">
+                      <div className="text-base font-bold text-slate-200 mt-0.5">
                         {preview.audit_summary?.existing_vouchers_in_window ?? 0}
                       </div>
                     </div>
-                    <div className="p-2 rounded bg-surface-container-lowest border border-[#1e2430]">
+                    <div className="p-2.5 rounded-lg bg-surface-container-lowest border border-[#1e2430]">
                       <div className="text-slate-400">Enriq. Binance API</div>
-                      <div className="text-sm font-bold text-primary">
+                      <div className="text-base font-bold text-primary mt-0.5">
                         {preview.audit_summary?.enriched_orders_count ?? 0}
                       </div>
                     </div>
@@ -1206,12 +1206,12 @@ export function StatementImportModal({
               </div>
 
               {/* 2. Líneas descartadas durante parseo / deduplicación */}
-              <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2">
+              <div className="p-4 rounded-xl bg-surface-container border border-[#1e2430] space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h4 className="text-[11px] font-mono uppercase tracking-wider text-white font-semibold">
+                  <h4 className="text-xs sm:text-sm font-mono uppercase tracking-wider text-white font-bold">
                     3. Líneas Saltadas o Descartadas del Archivo ({totalDiscardedCount})
                   </h4>
-                  <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
+                  <div className="flex flex-wrap gap-1.5 text-xs font-mono">
                     {Object.entries(discardSummary).map(([reason, cnt]) => (
                       <span
                         key={reason}
