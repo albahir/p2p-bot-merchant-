@@ -905,10 +905,10 @@ test("P2PWatchBoard separates WS pong heartbeat from panels_update liveness and 
     "P2PWatchBoard must resync both WS subscription and HTTP panels immediately when returning to the tab from Binance"
   );
   assert.ok(
-    boardSrc.includes("{!isCleanView && orderbookFlow && (() => {") &&
+    boardSrc.includes("{orderbookFlow && (() => {") &&
       boardSrc.includes('data-testid="p2p-flow-bar"') &&
       !boardSrc.includes("{!isExpanded && !isCleanView && orderbookFlow &&"),
-    "P2PWatchBoard must keep the Flujo en Todos bar with full numeric breakdown visible in Pantalla completa / Monitor mode"
+    "P2PWatchBoard must keep the Flujo en Todos bar with full numeric breakdown visible in Pantalla completa and Vista oculta"
   );
   assert.ok(
     boardSrc.includes("getMyBoardPrefs") &&

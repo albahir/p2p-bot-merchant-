@@ -1879,13 +1879,126 @@ export function P2PWatchBoard({
                   ? ad.merchant_tier
                   : null;
               const nickInitial = (ad.nick_name.trim()[0] || "C").toUpperCase();
+              const isDenseGridCard = isTwoRow && (isExpanded || isCleanView);
+
+              const actionControls = (
+                <div className="flex items-center justify-end gap-1 shrink-0">
+                  {!isMine && (
+                    <button
+                      type="button"
+                      aria-pressed={isFollowed}
+                      aria-label={
+                        isFollowed
+                          ? `Dejar de seguir visualmente a ${ad.nick_name}`
+                          : `Seguir visualmente a ${ad.nick_name} en el tablero`
+                      }
+                      title={
+                        isFollowed
+                          ? "Comerciante fijado visualmente (clic para soltar)"
+                          : "Seguir visualmente a este comerciante (sin alertas)"
+                      }
+                      onClick={() => handleToggleFollowMerchant(ad.nick_name)}
+                      className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
+                        isFollowed
+                          ? "bg-violet-500 text-white border-violet-400"
+                          : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-violet-300 hover:border-violet-400/60"
+                      }`}
+                    >
+                      <span
+                        className="material-symbols-outlined text-[12px]"
+                        aria-hidden="true"
+                      >
+                        {isFollowed ? "visibility" : "person_add"}
+                      </span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    aria-pressed={isPinned}
+                    aria-label={`Anclar tasa de ${ad.nick_name} Bs. ${formattedPrice} en comparador`}
+                    title="Anclar esta tasa en el comparador superior"
+                    onClick={() =>
+                      handleTogglePinAd(
+                        actionDesc.leg,
+                        ad,
+                        panel.bank,
+                        ad.asset || panel.asset
+                      )
+                    }
+                    className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
+                      isPinned
+                        ? "bg-amber-500 text-slate-950 border-amber-400"
+                        : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-white hover:border-[#495b7a]"
+                    }`}
+                  >
+                    <span
+                      className="material-symbols-outlined text-[12px]"
+                      aria-hidden="true"
+                    >
+                      push_pin
+                    </span>
+                  </button>
+
+                  <Link
+                    href={calcHref}
+                    className={`inline-flex items-center justify-center px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
+                      isRoseTone
+                        ? "bg-rose-600 border-rose-500 hover:bg-rose-500 text-white"
+                        : "bg-emerald-500 border-emerald-400 hover:bg-emerald-400 text-black"
+                    }`}
+                  >
+                    {actionDesc.buttonLabel}
+                  </Link>
+                </div>
+              );
+
+              const bankBadgeControls = (
+                <div className="border-l-2 border-primary/60 pl-1.5 flex items-center gap-1 min-w-0">
+                  {primaryBank ? (
+                    <span
+                      title={primaryBank}
+                      className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-200 inline-flex items-center gap-1 min-w-0 max-w-full"
+                    >
+                      <BankLogo bankName={primaryBank} size={12} />
+                      <span className="truncate whitespace-nowrap">
+                        {primaryBank}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-mono text-slate-500 whitespace-nowrap truncate">
+                      {primaryAdBank}
+                    </span>
+                  )}
+
+                  {extraBanks.length > 0 && (
+                    <button
+                      type="button"
+                      aria-expanded={isBanksExpanded}
+                      aria-label={
+                        isBanksExpanded
+                          ? `Ocultar métodos adicionales de ${ad.nick_name}`
+                          : `Ver ${extraBanks.length} métodos adicionales de ${ad.nick_name}`
+                      }
+                      onClick={() => handleToggleCardBanks(cardBankKey)}
+                      className="px-1 py-0.5 rounded bg-[#141a24] border border-[#37455e] hover:bg-[#222c3d] text-[9.5px] font-mono text-slate-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                    >
+                      {isBanksExpanded ? "Ocultar" : `+${extraBanks.length}`}
+                    </button>
+                  )}
+                </div>
+              );
 
               return (
                 <li
                   key={`${panel.id}-${ad.adv_no}-${adIdx}`}
                   data-own-card={isMine ? "true" : undefined}
                   className={`p2p-ad-card text-xs ${
-                    isTwoRow ? "p2p-ad-card-compact space-y-1" : "space-y-1.5"
+                    isDenseGridCard
+                      ? "p2p-ad-card-compact !py-1.5 !px-2 space-y-1"
+                      : isTwoRow
+                      ? "p2p-ad-card-compact space-y-1"
+                      : "space-y-1.5"
                   } ${
                     isMine
                       ? "!border-cyan-400 !bg-cyan-950/35 ring-1 ring-cyan-400/50"
@@ -1918,246 +2031,265 @@ export function P2PWatchBoard({
                     </div>
                   )}
 
-                  {/* 1. Nombre del comerciante + Medalla Bronce/Plata/Oro + Verificado/PRO (estilo Binance) */}
-                  <div className="flex items-center justify-between gap-1.5 min-w-0">
-                    <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                      <span
-                        className="w-5 h-5 rounded-full bg-surface-container-high border border-[#2c3648] text-[10px] font-bold text-slate-200 flex items-center justify-center shrink-0"
-                        aria-hidden="true"
-                      >
-                        {nickInitial}
-                      </span>
-                      <span
-                        className="font-semibold text-white truncate"
-                        title={ad.nick_name}
-                      >
-                        {ad.nick_name}
-                      </span>
-                      {tier && (
-                        <span
-                          className="inline-flex items-center shrink-0"
-                          title={`Nivel ${
-                            tier === "GOLD"
-                              ? "Oro"
-                              : tier === "SILVER"
-                              ? "Plata"
-                              : "Bronce"
-                          } Binance P2P`}
-                        >
-                          <BinanceTierBadge tier={tier} size={15} />
-                        </span>
-                      )}
-                      {ad.is_merchant ? (
-                        <span
-                          className="inline-flex items-center gap-0.5 shrink-0"
-                          title={
-                            ad.is_pro_merchant
-                              ? "Comerciante Pro Verificado Binance P2P"
-                              : "Comerciante Verificado Binance P2P"
-                          }
-                        >
-                          <span
-                            className="material-symbols-outlined text-[14px] text-amber-400"
-                            aria-hidden="true"
-                          >
-                            verified
-                          </span>
-                          {ad.is_pro_merchant && (
-                            <span className="px-1 rounded bg-amber-500 text-[9px] font-mono font-bold text-slate-950">
-                              PRO
-                            </span>
-                          )}
-                        </span>
-                      ) : (
-                        <span
-                          className="px-1.5 py-0.2 rounded bg-[#242c3b] border border-[#3a4760] text-[9px] font-mono text-slate-200 shrink-0"
-                          title="Anunciante no verificado"
-                        >
-                          No verif.
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  {/* 2. Métricas del comerciante: total órdenes, % finalización, % positivo y tiempo */}
-                  <div className="text-[10px] font-mono text-slate-400 tabular-nums flex items-center gap-1.5 flex-wrap">
-                    <span>
-                      {ad.month_orders.toLocaleString("es-VE")} órds •{" "}
-                      {ad.finish_rate_pct}%
-                    </span>
-                    {typeof ad.positive_rate_pct === "number" && (
-                      <span className="p2p-ad-extra-stats text-slate-400">
-                        • {ad.positive_rate_pct}% pos.
-                      </span>
-                    )}
-                    {timeDisplayMin !== null && (
-                      <span
-                        className="inline-flex items-center gap-0.5 text-slate-300"
-                        title="Tiempo de pago o liberación estimado/ventana Binance"
-                      >
-                        <span
-                          className="material-symbols-outlined text-[11px] text-slate-400"
-                          aria-hidden="true"
-                        >
-                          schedule
-                        </span>
-                        <span>{timeDisplayMin} min</span>
-                      </span>
-                    )}
-                  </div>
-
-                  {/* 3. Precio dominante en blanco neutro (sin rojo/verde ni truncar .005) */}
-                  <div className="pt-0.5 text-[15px] font-mono font-bold text-white tabular-nums whitespace-nowrap">
-                    Bs. {formattedPrice}
-                  </div>
-
-                  {/* 4. Disponibilidad en USDT/USDC y Límite en líneas dedicadas bajo el precio */}
-                  <div className="text-[10.5px] font-mono text-slate-400 tabular-nums space-y-0.5 leading-snug">
-                    <div className="flex items-center gap-1 flex-wrap">
-                      <span>Disponible:</span>
-                      <strong className="text-slate-200 font-semibold inline-flex items-center gap-1">
-                        <CryptoIcon asset={ad.asset || panel.asset} size={11} />
-                        <span>{ad.surplus_usdt.toFixed(2)} {ad.asset || panel.asset}</span>
-                      </strong>
-                    </div>
-                    <div>
-                      Límite:{" "}
-                      <span className="text-slate-300">
-                        Bs.{" "}
-                        {ad.min_ves.toLocaleString("es-VE", {
-                          maximumFractionDigits: 0,
-                        })}{" "}
-                        – Bs.{" "}
-                        {ad.max_ves.toLocaleString("es-VE", {
-                          maximumFractionDigits: 0,
-                        })}
-                      </span>
-                    </div>
-                  </div>
-
-                  {/* 5. Banco filtrado + acciones compactas en una sola fila */}
-                  <div className="pt-1 border-t border-[#1e2430]/80 space-y-1">
-                    <div className="flex items-center justify-between gap-1 min-w-0">
-                      <div className="border-l-2 border-primary/60 pl-1.5 flex items-center gap-1 min-w-0 flex-1">
-                        {primaryBank ? (
-                          <span
-                            title={primaryBank}
-                            className="px-1.5 py-0.5 rounded bg-surface-container-high text-[10px] font-mono text-slate-200 inline-flex items-center gap-1 min-w-0 max-w-full"
-                          >
-                            <BankLogo bankName={primaryBank} size={12} />
-                            <span className="truncate whitespace-nowrap">
-                              {primaryBank}
-                            </span>
-                          </span>
-                        ) : (
-                          <span className="text-[10px] font-mono text-slate-500 whitespace-nowrap truncate">
-                            {primaryAdBank}
-                          </span>
-                        )}
-
-                        {extraBanks.length > 0 && (
-                          <button
-                            type="button"
-                            aria-expanded={isBanksExpanded}
-                            aria-label={
-                              isBanksExpanded
-                                ? `Ocultar métodos adicionales de ${ad.nick_name}`
-                                : `Ver ${extraBanks.length} métodos adicionales de ${ad.nick_name}`
-                            }
-                            onClick={() => handleToggleCardBanks(cardBankKey)}
-                            className="px-1 py-0.5 rounded bg-[#141a24] border border-[#37455e] hover:bg-[#222c3d] text-[9.5px] font-mono text-slate-100 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-                          >
-                            {isBanksExpanded ? "Ocultar" : `+${extraBanks.length}`}
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="flex items-center justify-end gap-1 shrink-0">
-                        {!isMine && (
-                          <button
-                            type="button"
-                            aria-pressed={isFollowed}
-                            aria-label={
-                              isFollowed
-                                ? `Dejar de seguir visualmente a ${ad.nick_name}`
-                                : `Seguir visualmente a ${ad.nick_name} en el tablero`
-                            }
-                            title={
-                              isFollowed
-                                ? "Comerciante fijado visualmente (clic para soltar)"
-                                : "Seguir visualmente a este comerciante (sin alertas)"
-                            }
-                            onClick={() => handleToggleFollowMerchant(ad.nick_name)}
-                            className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
-                              isFollowed
-                                ? "bg-violet-500 text-white border-violet-400"
-                                : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-violet-300 hover:border-violet-400/60"
-                            }`}
-                          >
+                  {isDenseGridCard ? (
+                    <>
+                      {/* Fila 1 compacta: Avatar + Nick + Métricas a la izquierda | Precio dominante a la derecha */}
+                      <div className="flex items-start justify-between gap-2 min-w-0">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-1 min-w-0">
                             <span
-                              className="material-symbols-outlined text-[12px]"
+                              className="w-4 h-4 rounded-full bg-surface-container-high border border-[#2c3648] text-[9px] font-bold text-slate-200 flex items-center justify-center shrink-0"
                               aria-hidden="true"
                             >
-                              {isFollowed ? "visibility" : "person_add"}
+                              {nickInitial}
                             </span>
-                          </button>
-                        )}
+                            <span
+                              className="font-semibold text-white truncate text-[11.5px]"
+                              title={ad.nick_name}
+                            >
+                              {ad.nick_name}
+                            </span>
+                            {tier && (
+                              <span
+                                className="inline-flex items-center shrink-0"
+                                title={`Nivel ${
+                                  tier === "GOLD"
+                                    ? "Oro"
+                                    : tier === "SILVER"
+                                    ? "Plata"
+                                    : "Bronce"
+                                } Binance P2P`}
+                              >
+                                <BinanceTierBadge tier={tier} size={13} />
+                              </span>
+                            )}
+                            {ad.is_merchant ? (
+                              <span
+                                className="inline-flex items-center gap-0.5 shrink-0"
+                                title={
+                                  ad.is_pro_merchant
+                                    ? "Comerciante Pro Verificado Binance P2P"
+                                    : "Comerciante Verificado Binance P2P"
+                                }
+                              >
+                                <span
+                                  className="material-symbols-outlined text-[13px] text-amber-400"
+                                  aria-hidden="true"
+                                >
+                                  verified
+                                </span>
+                                {ad.is_pro_merchant && (
+                                  <span className="px-1 rounded bg-amber-500 text-[8.5px] font-mono font-bold text-slate-950">
+                                    PRO
+                                  </span>
+                                )}
+                              </span>
+                            ) : (
+                              <span
+                                className="px-1 rounded bg-[#242c3b] border border-[#3a4760] text-[8.5px] font-mono text-slate-200 shrink-0"
+                                title="Anunciante no verificado"
+                              >
+                                No verif.
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[9.5px] font-mono text-slate-400 tabular-nums flex items-center gap-1 truncate">
+                            <span>
+                              {ad.month_orders.toLocaleString("es-VE")} órds • {ad.finish_rate_pct}%
+                            </span>
+                            {timeDisplayMin !== null && (
+                              <span className="text-slate-300">• {timeDisplayMin}m</span>
+                            )}
+                          </div>
+                        </div>
 
-                        <button
-                          type="button"
-                          aria-pressed={isPinned}
-                          aria-label={`Anclar tasa de ${ad.nick_name} Bs. ${formattedPrice} en comparador`}
-                          title="Anclar esta tasa en el comparador superior"
-                          onClick={() =>
-                            handleTogglePinAd(
-                              actionDesc.leg,
-                              ad,
-                              panel.bank,
-                              ad.asset || panel.asset
-                            )
-                          }
-                          className={`p-1 rounded border text-[10px] transition-colors cursor-pointer shrink-0 ${
-                            isPinned
-                              ? "bg-amber-500 text-slate-950 border-amber-400"
-                              : "bg-[#141a24] border-[#313e54] text-slate-300 hover:text-white hover:border-[#495b7a]"
-                          }`}
-                        >
+                        <div className="text-[14px] font-mono font-bold text-white tabular-nums whitespace-nowrap shrink-0 leading-tight">
+                          Bs. {formattedPrice}
+                        </div>
+                      </div>
+
+                      {/* Fila 2 compacta: Disp + Límite a la izquierda | Banco + Botones a la derecha */}
+                      <div className="pt-1 border-t border-[#1e2430]/80 space-y-1">
+                        <div className="flex items-center justify-between gap-1.5 min-w-0">
+                          <div className="min-w-0 flex-1 text-[9.5px] font-mono text-slate-400 tabular-nums leading-tight space-y-0.5">
+                            <div className="flex items-center gap-1 truncate">
+                              <CryptoIcon asset={ad.asset || panel.asset} size={10} />
+                              <strong className="text-slate-200 font-semibold">
+                                {ad.surplus_usdt.toFixed(2)} {ad.asset || panel.asset}
+                              </strong>
+                            </div>
+                            <div className="truncate text-slate-300">
+                              Lím:{" "}
+                              {ad.min_ves.toLocaleString("es-VE", { maximumFractionDigits: 0 })}–
+                              {ad.max_ves.toLocaleString("es-VE", { maximumFractionDigits: 0 })}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1 shrink-0 min-w-0 max-w-[58%]">
+                            {bankBadgeControls}
+                            {actionControls}
+                          </div>
+                        </div>
+
+                        {isBanksExpanded && extraBanks.length > 0 && (
+                          <div className="flex items-center gap-1 flex-wrap pt-0.5 pl-1.5 border-l-2 border-primary/40">
+                            {extraBanks.map((bankName) => (
+                              <span
+                                key={`${cardBankKey}-${bankName}`}
+                                title={bankName}
+                                className="px-1.5 py-0.5 rounded bg-surface-container-high/80 text-[10px] font-mono text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <BankLogo bankName={bankName} size={11} />
+                                <span>{bankName}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      {/* 1. Nombre del comerciante + Medalla Bronce/Plata/Oro + Verificado/PRO (estilo Binance) */}
+                      <div className="flex items-center justify-between gap-1.5 min-w-0">
+                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
                           <span
-                            className="material-symbols-outlined text-[12px]"
+                            className="w-5 h-5 rounded-full bg-surface-container-high border border-[#2c3648] text-[10px] font-bold text-slate-200 flex items-center justify-center shrink-0"
                             aria-hidden="true"
                           >
-                            push_pin
+                            {nickInitial}
                           </span>
-                        </button>
-
-                        <Link
-                          href={calcHref}
-                          className={`inline-flex items-center justify-center px-2 py-0.5 rounded-md border text-[10px] font-mono font-bold whitespace-nowrap shrink-0 transition-colors ${
-                            isRoseTone
-                              ? "bg-rose-600 border-rose-500 hover:bg-rose-500 text-white"
-                              : "bg-emerald-500 border-emerald-400 hover:bg-emerald-400 text-black"
-                          }`}
-                        >
-                          {actionDesc.buttonLabel}
-                        </Link>
-                      </div>
-                    </div>
-
-                    {isBanksExpanded && extraBanks.length > 0 && (
-                      <div className="flex items-center gap-1 flex-wrap pt-0.5 pl-1.5 border-l-2 border-primary/40">
-                        {extraBanks.map((bankName) => (
                           <span
-                            key={`${cardBankKey}-${bankName}`}
-                            title={bankName}
-                            className="px-1.5 py-0.5 rounded bg-surface-container-high/80 text-[10px] font-mono text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
+                            className="font-semibold text-white truncate"
+                            title={ad.nick_name}
                           >
-                            <BankLogo bankName={bankName} size={11} />
-                            <span>{bankName}</span>
+                            {ad.nick_name}
                           </span>
-                        ))}
+                          {tier && (
+                            <span
+                              className="inline-flex items-center shrink-0"
+                              title={`Nivel ${
+                                tier === "GOLD"
+                                  ? "Oro"
+                                  : tier === "SILVER"
+                                  ? "Plata"
+                                  : "Bronce"
+                              } Binance P2P`}
+                            >
+                              <BinanceTierBadge tier={tier} size={15} />
+                            </span>
+                          )}
+                          {ad.is_merchant ? (
+                            <span
+                              className="inline-flex items-center gap-0.5 shrink-0"
+                              title={
+                                ad.is_pro_merchant
+                                  ? "Comerciante Pro Verificado Binance P2P"
+                                  : "Comerciante Verificado Binance P2P"
+                              }
+                            >
+                              <span
+                                className="material-symbols-outlined text-[14px] text-amber-400"
+                                aria-hidden="true"
+                              >
+                                verified
+                              </span>
+                              {ad.is_pro_merchant && (
+                                <span className="px-1 rounded bg-amber-500 text-[9px] font-mono font-bold text-slate-950">
+                                  PRO
+                                </span>
+                              )}
+                            </span>
+                          ) : (
+                            <span
+                              className="px-1.5 py-0.2 rounded bg-[#242c3b] border border-[#3a4760] text-[9px] font-mono text-slate-200 shrink-0"
+                              title="Anunciante no verificado"
+                            >
+                              No verif.
+                            </span>
+                          )}
+                        </div>
                       </div>
-                    )}
-                  </div>
+
+                      {/* 2. Métricas del comerciante: total órdenes, % finalización, % positivo y tiempo */}
+                      <div className="text-[10px] font-mono text-slate-400 tabular-nums flex items-center gap-1.5 flex-wrap">
+                        <span>
+                          {ad.month_orders.toLocaleString("es-VE")} órds •{" "}
+                          {ad.finish_rate_pct}%
+                        </span>
+                        {typeof ad.positive_rate_pct === "number" && (
+                          <span className="p2p-ad-extra-stats text-slate-400">
+                            • {ad.positive_rate_pct}% pos.
+                          </span>
+                        )}
+                        {timeDisplayMin !== null && (
+                          <span
+                            className="inline-flex items-center gap-0.5 text-slate-300"
+                            title="Tiempo de pago o liberación estimado/ventana Binance"
+                          >
+                            <span
+                              className="material-symbols-outlined text-[11px] text-slate-400"
+                              aria-hidden="true"
+                            >
+                              schedule
+                            </span>
+                            <span>{timeDisplayMin} min</span>
+                          </span>
+                        )}
+                      </div>
+
+                      {/* 3. Precio dominante en blanco neutro (sin rojo/verde ni truncar .005) */}
+                      <div className="pt-0.5 text-[15px] font-mono font-bold text-white tabular-nums whitespace-nowrap">
+                        Bs. {formattedPrice}
+                      </div>
+
+                      {/* 4. Disponibilidad en USDT/USDC y Límite en líneas dedicadas bajo el precio */}
+                      <div className="text-[10.5px] font-mono text-slate-400 tabular-nums space-y-0.5 leading-snug">
+                        <div className="flex items-center gap-1 flex-wrap">
+                          <span>Disponible:</span>
+                          <strong className="text-slate-200 font-semibold inline-flex items-center gap-1">
+                            <CryptoIcon asset={ad.asset || panel.asset} size={11} />
+                            <span>{ad.surplus_usdt.toFixed(2)} {ad.asset || panel.asset}</span>
+                          </strong>
+                        </div>
+                        <div>
+                          Límite:{" "}
+                          <span className="text-slate-300">
+                            Bs.{" "}
+                            {ad.min_ves.toLocaleString("es-VE", {
+                              maximumFractionDigits: 0,
+                            })}{" "}
+                            – Bs.{" "}
+                            {ad.max_ves.toLocaleString("es-VE", {
+                              maximumFractionDigits: 0,
+                            })}
+                          </span>
+                        </div>
+                      </div>
+
+                      {/* 5. Banco filtrado + acciones compactas en una sola fila */}
+                      <div className="pt-1 border-t border-[#1e2430]/80 space-y-1">
+                        <div className="flex items-center justify-between gap-1 min-w-0">
+                          <div className="flex-1 min-w-0">{bankBadgeControls}</div>
+                          {actionControls}
+                        </div>
+
+                        {isBanksExpanded && extraBanks.length > 0 && (
+                          <div className="flex items-center gap-1 flex-wrap pt-0.5 pl-1.5 border-l-2 border-primary/40">
+                            {extraBanks.map((bankName) => (
+                              <span
+                                key={`${cardBankKey}-${bankName}`}
+                                title={bankName}
+                                className="px-1.5 py-0.5 rounded bg-surface-container-high/80 text-[10px] font-mono text-slate-300 inline-flex items-center gap-1 whitespace-nowrap"
+                              >
+                                <BankLogo bankName={bankName} size={11} />
+                                <span>{bankName}</span>
+                              </span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
                 </li>
               );
             })}
@@ -2756,8 +2888,8 @@ export function P2PWatchBoard({
       </div>
       )}
 
-      {/* Barra de Flujo en Todos / Banco seleccionado (visible también en Pantalla completa / Monitor; oculta en Vista limpia) */}
-      {!isCleanView && orderbookFlow && (() => {
+      {/* Barra de Flujo en Todos / Banco seleccionado (visible también en Pantalla completa y Vista oculta) */}
+      {orderbookFlow && (() => {
         const totalBuy = orderbookFlow.total_buy_ads ?? orderbookFlow.buy_ads.length;
         const totalSell = orderbookFlow.total_sell_ads ?? orderbookFlow.sell_ads.length;
         const flow = computeBookFlowSummary({
@@ -2776,7 +2908,7 @@ export function P2PWatchBoard({
           <div
             data-testid="p2p-flow-bar"
             className={`rounded-lg bg-surface-container-lowest border border-[#1e2430] shrink-0 ${
-              isExpanded ? "px-2.5 py-1.5 space-y-1" : "p-3 space-y-2"
+              isExpanded || isCleanView ? "px-2.5 py-1.5 space-y-1" : "p-3 space-y-2"
             }`}
           >
             <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
@@ -2815,7 +2947,7 @@ export function P2PWatchBoard({
             {flow.totalAds > 0 && (
               <div
                 className={`w-full rounded-full bg-surface-container overflow-hidden flex ${
-                  isExpanded ? "h-1.5" : "h-2"
+                  isExpanded || isCleanView ? "h-1.5" : "h-2"
                 }`}
                 aria-label="Proporción de anuncios en el libro"
               >
@@ -2964,7 +3096,9 @@ export function P2PWatchBoard({
         }`}
       >
         <div
-          className={`grid gap-3.5 p2p-desktop-grid ${
+          className={`grid p2p-desktop-grid ${
+            layoutRows === 2 ? "gap-y-3.5 gap-x-1.5" : "gap-3.5"
+          } ${
             isExpanded
               ? layoutRows === 2
                 ? "h-full min-h-0 grid-rows-2 auto-rows-fr"
