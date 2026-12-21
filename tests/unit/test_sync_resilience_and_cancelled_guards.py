@@ -604,3 +604,50 @@ def test_binance_client_reuses_http_client_and_retries_transient_errors(monkeypa
     assert res.code == "000000"
     assert attempts == 2
     client.close()
+
+
+def test_sync_orders_subdivides_failing_window_and_continues_older_windows(db_session):
+    """Si una ventana de 30d falla por timeout/volumen sin ser límite de 6 meses, debe subdividirse y seguir con ventanas más antiguas."""
+    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    fifteen_days_ms = 15 * 24 * 60 * 60 * 1000
+
+    class DenseWindowClient:
+        def get_order_history(
+            self,
+            trade_type: str,
+            start_timestamp: int,
+            end_timestamp: int,
+            page: int = 1,
+            rows: int = 100,
+        ):
+            span = end_timestamp - start_timestamp
+            # La ventana más reciente (últimos 30d) falla si es > 16 días, pero sus mitades <= 15d responden bien
+            if end_timestamp >= now_ms - 1000 and span > sixteen_days_ms:
+                raise httpx.ReadTimeout("Timeout en ventana densa de 30d")
+            if end_timestamp >= now_ms - 1000:
+                return SimpleNamespace(
+                    data=[_make_item("ORD-SPLIT-NEW", trade_type="BUY", status="COMPLETED", create_time_ms=end_timestamp - 1000)]
+                )
+            # Ventana más antigua (días 30..60)
+            if end_timestamp < now_ms - fifteen_days_ms * 2 + 5000:
+                return SimpleNamespace(
+                    data=[_make_item("ORD-OLDER-OK", trade_type="BUY", status="COMPLETED", create_time_ms=end_timestamp - 1000)]
+                )
+            return SimpleNamespace(
+                data=[_make_item("ORD-SPLIT-MID", trade_type="BUY", status="COMPLETED", create_time_ms=end_timestamp - 1000)]
+            )
+
+    sixteen_days_ms = 16 * 24 * 60 * 60 * 1000
+    syncer = BinanceHistorySyncer()
+    res = syncer.sync_orders(
+        client=DenseWindowClient(),
+        db=db_session,
+        days=60,
+        trade_type="BUY",
+        include_exports=False,
+    )
+
+    assert res.success is True
+    saved_nums = {o.order_number for o in OrderRepository(db_session).list_completed()}
+    assert {"ORD-SPLIT-NEW", "ORD-SPLIT-MID", "ORD-OLDER-OK"}.issubset(saved_nums)
+

@@ -434,8 +434,6 @@ def _execute_sync_binance_orders(
         parts.append(f"{result.cancelled_skipped} canceladas omitidas")
     if result.reconciled_vouchers > 0:
         parts.append(f"{result.reconciled_vouchers} comprobante(s) auto-conciliado(s)")
-    if result.warnings:
-        parts.extend(result.warnings)
     if smart_365d:
         cov_hint = f" (desde {convert_oldest_at})" if convert_oldest_at else ""
         parts.append(f"Convert 365d: {convert_pairs_synced} pares nuevos{cov_hint}")

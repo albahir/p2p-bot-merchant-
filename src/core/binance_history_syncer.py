@@ -428,7 +428,11 @@ class BinanceHistorySyncer:
         sealed_skipped_periods: set[str] = set()
         pending_key = f"pending_retro_adj:{user_id if user_id is not None else 0}"
 
-        for w_start, w_end in windows:
+        min_split_span_ms = 24 * 60 * 60 * 1000
+        pending_windows: list[tuple[int, int]] = list(windows)
+
+        while pending_windows:
+            w_start, w_end = pending_windows.pop(0)
             window_items: list[BinanceOrderMatchItem] = []
             try:
                 for t_type in types_to_fetch:
@@ -465,22 +469,57 @@ class BinanceHistorySyncer:
                     error_message=f"Error consultando Binance API: {e}",
                 )
             except (httpx.HTTPError, RuntimeError, ValueError, KeyError, OSError) as e:
-                if succeeded_windows == 0:
-                    logger.error(f"Error consultando historial de órdenes en Binance: {e}")
-                    return SyncHistoryResult(
-                        success=False,
-                        error_message=f"Error consultando Binance API: {e}",
+                err_low = str(e).lower()
+                is_history_limit = any(
+                    tok in err_low for tok in ("083009", "6 month", "6 meses", "query time exceeds")
+                )
+                if is_history_limit:
+                    if succeeded_windows == 0:
+                        logger.error(f"Error consultando historial de órdenes en Binance: {e}")
+                        return SyncHistoryResult(
+                            success=False,
+                            error_message=f"Error consultando Binance API: {e}",
+                        )
+                    logger.warning(
+                        "Ventana histórica antigua rechazada o interrumpida tras %d ventana(s) exitosa(s): %s",
+                        succeeded_windows,
+                        e,
                     )
-                logger.warning(
-                    "Ventana histórica antigua rechazada o interrumpida tras %d ventana(s) exitosa(s): %s",
-                    succeeded_windows,
-                    e,
-                )
-                warnings.append(
-                    "Binance rechazó o interrumpió una ventana histórica antigua; "
-                    "se conservaron todas las órdenes más recientes ya descargadas."
-                )
-                break
+                    warnings.append(
+                        "Binance rechazó o interrumpió una ventana histórica antigua; "
+                        "se conservaron todas las órdenes más recientes ya descargadas."
+                    )
+                    break
+
+                if (w_end - w_start) > min_split_span_ms:
+                    mid_ms = w_start + (w_end - w_start) // 2
+                    if w_start < mid_ms < w_end:
+                        logger.info(
+                            "Subdividiendo ventana de órdenes tras fallo (%s): [%d..%d] -> 2 mitades",
+                            e,
+                            w_start,
+                            w_end,
+                        )
+                        pending_windows.insert(0, (w_start, mid_ms))
+                        pending_windows.insert(0, (mid_ms, w_end))
+                        if not window_items:
+                            continue
+                else:
+                    if succeeded_windows == 0 and not pending_windows and not window_items:
+                        logger.error(f"Error consultando historial de órdenes en Binance: {e}")
+                        return SyncHistoryResult(
+                            success=False,
+                            error_message=f"Error consultando Binance API: {e}",
+                        )
+                    d_from = datetime.fromtimestamp(w_start / 1000.0, tz=UTC).astimezone(vet_tz).date().isoformat()
+                    d_to = datetime.fromtimestamp(w_end / 1000.0, tz=UTC).astimezone(vet_tz).date().isoformat()
+                    logger.warning("Sub-ventana %s..%s omitida tras error en Binance API: %s", d_from, d_to, e)
+                    warnings.append(
+                        f"No se pudo completar la sub-ventana API {d_from} → {d_to} ({e}); "
+                        "puedes completarla con 'Importar (.csv / .xlsx)'."
+                    )
+                    if not window_items:
+                        continue
 
             if not window_items:
                 continue
@@ -664,7 +703,7 @@ class BinanceHistorySyncer:
         db: Session,
         user_id: int | None = None,
         only_completed: bool = False,
-        max_rows: int = 200_000,
+        max_rows: int | None = None,
     ) -> SyncHistoryResult:
         """Parsea e importa órdenes de Binance P2P desde archivos Excel (.xlsx) o CSV descargados por el usuario.
         Respeta la columna real de estado (jamás marca canceladas como COMPLETED), extrae método de pago y comisiones.
@@ -680,7 +719,7 @@ class BinanceHistorySyncer:
         sell_count = 0
         vol_usdt = 0.0
         vol_fiat = 0.0
-        max_rows = max(1, int(max_rows))
+        eff_max_rows = max(1, int(max_rows)) if max_rows is not None else None
         warnings: list[str] = []
 
         try:
@@ -693,7 +732,7 @@ class BinanceHistorySyncer:
                 validate_xlsx_zip_safety(file_bytes)
                 df = pd.read_excel(
                     io.BytesIO(file_bytes),
-                    nrows=max_rows,
+                    nrows=eff_max_rows,
                     engine="openpyxl",
                     engine_kwargs={"read_only": True, "data_only": True},
                 )
@@ -702,32 +741,32 @@ class BinanceHistorySyncer:
                 if xls_kind == "XLSX":
                     df = pd.read_excel(
                         io.BytesIO(file_bytes),
-                        nrows=max_rows,
+                        nrows=eff_max_rows,
                         engine="openpyxl",
                         engine_kwargs={"read_only": True, "data_only": True},
                     )
                 elif xls_kind == "HTML":
-                    html_rows = parse_html_table_rows(file_bytes, max_rows=max_rows)
+                    html_rows = parse_html_table_rows(file_bytes, max_rows=eff_max_rows)
                     df = (
                         pd.DataFrame(html_rows[1:], columns=html_rows[0])
                         if len(html_rows) >= 2
                         else pd.DataFrame()
                     )
                 else:
-                    df = pd.read_excel(io.BytesIO(file_bytes), nrows=max_rows)
+                    df = pd.read_excel(io.BytesIO(file_bytes), nrows=eff_max_rows)
             else:
                 assert_not_executable_payload(file_bytes)
                 try:
-                    df = pd.read_csv(io.BytesIO(file_bytes), sep=",", nrows=max_rows)
+                    df = pd.read_csv(io.BytesIO(file_bytes), sep=",", nrows=eff_max_rows)
                     if len(df.columns) <= 1:
-                        df = pd.read_csv(io.BytesIO(file_bytes), sep=";", nrows=max_rows)
+                        df = pd.read_csv(io.BytesIO(file_bytes), sep=";", nrows=eff_max_rows)
                 except (ValueError, UnicodeDecodeError, OSError):
-                    df = pd.read_csv(io.BytesIO(file_bytes), sep=";", nrows=max_rows)
+                    df = pd.read_csv(io.BytesIO(file_bytes), sep=";", nrows=eff_max_rows)
 
             col_map = {str(c).strip().lower().replace("_", " "): c for c in df.columns}
-            if len(df) >= max_rows:
+            if eff_max_rows is not None and len(df) >= eff_max_rows:
                 warnings.append(
-                    f"El archivo alcanzó el límite de {max_rows} filas por carga; "
+                    f"El archivo alcanzó el límite de {eff_max_rows} filas por carga; "
                     "si contiene más registros, divídelo por trimestre o semestre."
                 )
 

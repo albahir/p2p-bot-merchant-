@@ -21,7 +21,7 @@ from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObje
 
 MAX_STATEMENT_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB (extractos mensuales de alto volumen / 250-500 págs)
 MAX_VOUCHER_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB por comprobante individual
-MAX_ORDERS_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB por histórico Excel/CSV de órdenes
+MAX_ORDERS_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB por histórico Excel/CSV de órdenes (soporta 300k+ filas)
 
 MAX_OCR_IMAGE_LONG_EDGE = 32_000  # Soporta capturas largas móviles con desplazamiento (scroll)
 MAX_OCR_IMAGE_PIXELS = 60_000_000  # 60 MP máx. en memoria antes de decodificar (~180 MB RGB máx.)
@@ -333,7 +333,7 @@ def validate_xls_safety(file_bytes: bytes) -> Literal["OLE2", "XLSX", "HTML"]:
 class _StdlibHtmlTableParser(HTMLParser):
     """Parser minimalista sin dependencias externas para exportes .xls basados en HTML bancario."""
 
-    def __init__(self, max_rows: int = 25050) -> None:
+    def __init__(self, max_rows: int | None = 25050) -> None:
         super().__init__(convert_charrefs=True)
         self.max_rows = max_rows
         self.rows: list[list[str]] = []
@@ -344,7 +344,7 @@ class _StdlibHtmlTableParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
-        if t == "tr" and len(self.rows) < self.max_rows:
+        if t == "tr" and (self.max_rows is None or len(self.rows) < self.max_rows):
             self._in_tr = True
             self._cur_row = []
         elif t in ("td", "th") and self._in_tr:
@@ -366,7 +366,7 @@ class _StdlibHtmlTableParser(HTMLParser):
                 self.rows.append(self._cur_row)
 
 
-def parse_html_table_rows(file_bytes: bytes, max_rows: int = 25050) -> list[list[str]]:
+def parse_html_table_rows(file_bytes: bytes, max_rows: int | None = 25050) -> list[list[str]]:
     """Extrae filas de tablas HTML exportadas como .xls usando solo html.parser estándar."""
     text = ""
     for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
