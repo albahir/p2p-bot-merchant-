@@ -212,6 +212,25 @@ class TradeResult:
     aged_lots_crypto: float = 0.0
 
 
+def resolve_order_fiat_ves(order: Order, eff_bcv: float) -> tuple[str, float, float, bool]:
+    """Convierte el monto fiat de una orden P2P a Bolívares (VES) sin mezclar divisas extranjeras.
+
+    Devuelve ``(norm_fiat, fiat_ves, fee_fiat_ves, is_ves_reportable)``:
+    - ``VES``: usa montos nominales en Bs. (``is_ves_reportable=True``).
+    - ``USD``: convierte a Bs. multiplicando por la tasa oficial BCV cuando > 0.
+    - Otras divisas (ej. ``COP``, ``ARS``): devuelve ``0.0`` y ``is_ves_reportable=False``
+      para descargar inventario PEPS sin inflar ingresos ni costos fiscales en VES.
+    """
+    norm_fiat = str(getattr(order, "fiat", "VES") or "VES").strip().upper() or "VES"
+    raw_fiat = float(getattr(order, "fiat_amount", 0.0) or 0.0)
+    raw_fee_fiat = max(0.0, float(getattr(order, "fee_fiat", 0.0) or 0.0))
+    if norm_fiat == "VES":
+        return "VES", raw_fiat, raw_fee_fiat, True
+    if norm_fiat == "USD" and eff_bcv > 0.0:
+        return "USD", raw_fiat * eff_bcv, raw_fee_fiat * eff_bcv, True
+    return norm_fiat, 0.0, 0.0, False
+
+
 def _build_sell_trade_result(
     *,
     order: Order,
@@ -227,6 +246,10 @@ def _build_sell_trade_result(
 ) -> TradeResult:
     """Construye un TradeResult unificado aplicando proporción cubierta PEPS y poder de reposición en USDT."""
     revenue = float(order.fiat_amount or 0.0)
+    norm_fiat = str(getattr(order, "fiat", "VES") or "VES").strip().upper() or "VES"
+    if norm_fiat == "USD" and rate > 0.0:
+        revenue = revenue * rate
+        raw_fee_fiat = raw_fee_fiat * rate
     if fee_crypto > 0.0:
         uncovered_fee_fiat = raw_fee_fiat * (rem_fee / fee_crypto) if rem_fee > 1e-9 else 0.0
         fee_cost_fiat = fee_matched_cost + uncovered_fee_fiat
@@ -574,22 +597,34 @@ class FIFOCostMethod(CostMethod):
 
             crypto_amount = float(order.crypto_amount or 0.0)
             fiat_amount = float(order.fiat_amount or 0.0)
-            if crypto_amount > 0.0 and fiat_amount > 0.0:
+            eff_bcv_order = raw_bcv if raw_bcv > 0.0 else last_valid_bcv
+            norm_fiat, fiat_ves, fee_fiat_ves, is_ves_reportable = resolve_order_fiat_ves(
+                order, eff_bcv_order
+            )
+            if is_ves_reportable and crypto_amount > 0.0 and fiat_ves > 0.0:
                 ref_crypto_sum += crypto_amount
-                ref_fiat_sum += fiat_amount
+                ref_fiat_sum += fiat_ves
 
             fee_crypto = max(0.0, float(getattr(order, "fee_crypto", 0.0) or 0.0))
-            raw_fee_fiat = max(0.0, float(getattr(order, "fee_fiat", 0.0) or 0.0))
 
             if order.trade_type == "BUY":
-                # Cuando Binance cobra comisión en cripto (fee_crypto > 0), el efectivo real egresado
-                # del banco es fiat_amount y el inventario físico recibido es (crypto_amount - fee_crypto).
-                if fee_crypto > 0.0:
+                if not is_ves_reportable:
                     net_crypto = max(0.0, crypto_amount - fee_crypto)
-                    total_cost = fiat_amount
+                    total_cost = (net_crypto * eff_bcv_order) if (net_crypto > 0.0 and eff_bcv_order > 0.0) else 0.0
+                    fx_buy_msg = (
+                        f"Orden BUY {order.order_number} en divisa extranjera ({norm_fiat} {fiat_amount:,.2f}): "
+                        f"lote ingresado al equivalente BCV de referencia (Bs. {total_cost:,.2f})."
+                    )
+                    self.inventory_warnings.append(fx_buy_msg)
+                    self.inventory_warning_records.append(("ORDER", str(order.order_number), fx_buy_msg))
+                elif fee_crypto > 0.0:
+                    # Cuando Binance cobra comisión en cripto (fee_crypto > 0), el efectivo real egresado
+                    # del banco es fiat_ves y el inventario físico recibido es (crypto_amount - fee_crypto).
+                    net_crypto = max(0.0, crypto_amount - fee_crypto)
+                    total_cost = fiat_ves
                 else:
                     net_crypto = crypto_amount
-                    total_cost = fiat_amount + raw_fee_fiat
+                    total_cost = fiat_ves + fee_fiat_ves
                 unit_cost = total_cost / net_crypto if net_crypto > 0 else 0.0
                 if net_crypto > 0:
                     ord_ts = cast(datetime | None, getattr(order, "created_at", None))
@@ -613,7 +648,17 @@ class FIFOCostMethod(CostMethod):
                         inventory, fee_crypto, sell_dt=sell_ts
                     )
 
-                rate = raw_bcv if raw_bcv > 0.0 else last_valid_bcv
+                if not is_ves_reportable:
+                    self.withdrawal_cost_total_ves += matched_cost_fiat + fee_matched_cost
+                    fx_sell_msg = (
+                        f"Orden SELL {order.order_number} en divisa extranjera ({norm_fiat} {fiat_amount:,.2f}): "
+                        f"descargada del inventario PEPS ({sell_amount + fee_crypto:.4f} {norm_asset}) sin mezclarse en ingresos VES."
+                    )
+                    self.inventory_warnings.append(fx_sell_msg)
+                    self.inventory_warning_records.append(("ORDER", str(order.order_number), fx_sell_msg))
+                    continue
+
+                rate = eff_bcv_order
                 if rate <= 0.0:
                     rate = 0.0
                     bcv_ord_msg = f"Orden {order.order_number}: sin tasa oficial BCV (>0); contravalor USD omitido."
@@ -624,7 +669,7 @@ class FIFOCostMethod(CostMethod):
                     order=order,
                     sell_amount=sell_amount,
                     fee_crypto=fee_crypto,
-                    raw_fee_fiat=raw_fee_fiat,
+                    raw_fee_fiat=fee_fiat_ves,
                     matched_cost_fiat=matched_cost_fiat,
                     remaining_sell=remaining_sell,
                     fee_matched_cost=fee_matched_cost,
@@ -759,23 +804,36 @@ class WeightedAverageCostMethod(CostMethod):
                 continue
             crypto_amount = float(order.crypto_amount or 0.0)
             fiat_amount = float(order.fiat_amount or 0.0)
-            if crypto_amount > 0.0 and fiat_amount > 0.0:
-                ref_crypto_sum += crypto_amount
-                ref_fiat_sum += fiat_amount
-
             fee_crypto = max(0.0, float(getattr(order, "fee_crypto", 0.0) or 0.0))
-            raw_fee_fiat = max(0.0, float(getattr(order, "fee_fiat", 0.0) or 0.0))
             raw_bcv = float(order.bcv_rate) if getattr(order, "bcv_rate", None) else 0.0
             if raw_bcv > 0.0:
                 last_valid_bcv = raw_bcv
+            eff_bcv_order = raw_bcv if raw_bcv > 0.0 else last_valid_bcv
+            norm_fiat, fiat_ves, fee_fiat_ves, is_ves_reportable = resolve_order_fiat_ves(
+                order, eff_bcv_order
+            )
+            if is_ves_reportable and crypto_amount > 0.0 and fiat_ves > 0.0:
+                ref_crypto_sum += crypto_amount
+                ref_fiat_sum += fiat_ves
 
             if order.trade_type == "BUY":
-                if fee_crypto > 0.0:
+                if not is_ves_reportable:
+                    net_crypto = max(0.0, crypto_amount - fee_crypto)
+                    total_cost_fx = (net_crypto * eff_bcv_order) if (net_crypto > 0.0 and eff_bcv_order > 0.0) else 0.0
+                    total_crypto += net_crypto
+                    total_cost_fiat += total_cost_fx
+                    fx_buy_avg = (
+                        f"Orden BUY {order.order_number} en divisa extranjera ({norm_fiat} {fiat_amount:,.2f}): "
+                        f"lote ingresado al equivalente BCV de referencia (Bs. {total_cost_fx:,.2f})."
+                    )
+                    self.inventory_warnings.append(fx_buy_avg)
+                    self.inventory_warning_records.append(("ORDER", str(order.order_number), fx_buy_avg))
+                elif fee_crypto > 0.0:
                     total_crypto += max(0.0, crypto_amount - fee_crypto)
-                    total_cost_fiat += fiat_amount
+                    total_cost_fiat += fiat_ves
                 else:
                     total_crypto += crypto_amount
-                    total_cost_fiat += (fiat_amount + raw_fee_fiat)
+                    total_cost_fiat += (fiat_ves + fee_fiat_ves)
             elif order.trade_type == "SELL":
                 avg_unit_cost = (total_cost_fiat / total_crypto) if total_crypto > 0 else 0.0
                 covered_qty = min(crypto_amount, total_crypto) if total_crypto > 0 else 0.0
@@ -794,7 +852,17 @@ class WeightedAverageCostMethod(CostMethod):
                     total_crypto = max(0.0, total_crypto - covered_fee)
                     total_cost_fiat = max(0.0, total_cost_fiat - fee_matched_cost)
 
-                rate = raw_bcv if raw_bcv > 0.0 else last_valid_bcv
+                if not is_ves_reportable:
+                    self.withdrawal_cost_total_ves += matched_cost_fiat + fee_matched_cost
+                    fx_sell_avg = (
+                        f"Orden SELL {order.order_number} en divisa extranjera ({norm_fiat} {fiat_amount:,.2f}): "
+                        f"descargada del inventario Promedio ({crypto_amount + fee_crypto:.4f} {norm_asset}) sin mezclarse en ingresos VES."
+                    )
+                    self.inventory_warnings.append(fx_sell_avg)
+                    self.inventory_warning_records.append(("ORDER", str(order.order_number), fx_sell_avg))
+                    continue
+
+                rate = eff_bcv_order
                 if rate <= 0.0:
                     rate = 0.0
                     bcv_ord_avg = f"Orden {order.order_number}: sin tasa oficial BCV (>0); contravalor USD omitido."
@@ -805,7 +873,7 @@ class WeightedAverageCostMethod(CostMethod):
                     order=order,
                     sell_amount=crypto_amount,
                     fee_crypto=fee_crypto,
-                    raw_fee_fiat=raw_fee_fiat,
+                    raw_fee_fiat=fee_fiat_ves,
                     matched_cost_fiat=matched_cost_fiat,
                     remaining_sell=remaining_sell,
                     fee_matched_cost=fee_matched_cost,

@@ -2828,6 +2828,146 @@ export interface IslrProjection {
   annualized_estimated_tax_ves?: number | null;
 }
 
+export async function recomputeConvertCosts(): Promise<{
+  checked_pairs: number;
+  updated_pairs: number;
+  seeded_bcv_rates: number;
+}> {
+  return apiRequest("/api/accounting/convert-recompute", {
+    method: "POST",
+  });
+}
+
+export interface OrdersAuditRow {
+  seq: number;
+  event_kind: "BUY" | "SELL" | "DEPOSIT" | "WITHDRAWAL" | string;
+  reference: string;
+  timestamp_vet: string;
+  date_vet: string;
+  asset: string;
+  counterparty: string;
+  payment_method: string;
+  bcv_rate: number;
+  fifo_qty_before: number;
+  fifo_cost_before_ves: number;
+  delta_qty: number;
+  delta_cost_ves: number;
+  unit_price_ves: number;
+  effective_unit_price_ves: number;
+  fifo_qty_after: number;
+  fifo_cost_after_ves: number;
+  order_revenue_ves: number;
+  order_peps_cost_ves: number;
+  order_gross_peps_ves: number;
+  uncovered_crypto: number;
+  max_lot_age_days: number;
+  fee_binance_crypto: number;
+  fee_binance_deductible_ves: number;
+  fee_binance_buy_info_ves: number;
+  fee_bank_ves: number;
+  bank_reconciled: boolean;
+  cum_gross_peps_ves: number;
+  cum_fee_binance_crypto: number;
+  cum_fee_binance_deductible_ves: number;
+  cum_fee_bank_ves: number;
+  cum_deductible_fees_ves: number;
+  cum_fee_binance_buy_info_ves: number;
+  cum_net_profit_ves: number;
+  audit_status: "OK" | "SIN_COSTO_PEPS" | "LOTE_ENVEJECIDO" | "MARGEN_NEGATIVO" | "MOV_CARGA" | "MOV_SALIDA" | string;
+}
+
+export interface OrdersAuditSummary {
+  period_scope: string;
+  cost_method: string;
+  total_items: number;
+  total_orders_in_scope: number;
+  total_movements_in_scope: number;
+  scoped_gross_peps_ves: number;
+  scoped_fee_binance_deductible_ves: number;
+  scoped_fee_bank_orders_ves: number;
+  scoped_unlinked_bank_fees_ves: number;
+  scoped_deductible_fees_ves: number;
+  scoped_fee_binance_buy_info_ves: number;
+  scoped_net_profit_ves: number;
+  scoped_binance_fees_crypto: number;
+  scoped_uncovered_crypto: number;
+  closing_fifo_qty: number;
+  closing_fifo_cost_ves: number;
+}
+
+export interface OrdersAuditResponse {
+  summary: OrdersAuditSummary;
+  page: number;
+  page_size: number;
+  total_filtered: number;
+  total_pages: number;
+  items: OrdersAuditRow[];
+}
+
+export interface OrdersAuditQueryParams {
+  period?: string;
+  cost_method?: string;
+  date_from?: string;
+  date_to?: string;
+  payment_method?: string;
+  trade_type?: string;
+  all_time?: boolean;
+  min_amount?: number;
+  max_amount?: number;
+  search?: string;
+  order_status?: string;
+  asset?: string;
+  event_kind?: string;
+  audit_status?: string;
+  audit_query?: string;
+  sort_order?: "asc" | "desc";
+  page?: number;
+  page_size?: number;
+}
+
+export async function getOrdersCalculationAudit(
+  params: OrdersAuditQueryParams
+): Promise<OrdersAuditResponse> {
+  const qs = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (v !== undefined && v !== null && String(v).trim() !== "") {
+      qs.set(k, String(v));
+    }
+  });
+  return apiRequest<OrdersAuditResponse>(`/api/fiscal/orders-audit?${qs.toString()}`, {
+    fresh: true,
+  });
+}
+
+export async function downloadOrdersAuditCsv(
+  params: OrdersAuditQueryParams
+): Promise<void> {
+  const qs = new URLSearchParams();
+  Object.entries(params).forEach(([k, v]) => {
+    if (k === "page" || k === "page_size") return;
+    if (v !== undefined && v !== null && String(v).trim() !== "") {
+      qs.set(k, String(v));
+    }
+  });
+  const token = getToken();
+  const headers: Record<string, string> = {};
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  const res = await fetch(`${getApiBaseUrl()}/api/fiscal/orders-audit/csv?${qs.toString()}`, {
+    headers,
+    credentials: "include",
+  });
+  if (!res.ok) {
+    throw new Error("No se pudo descargar el CSV del auditor PEPS y comisiones.");
+  }
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "auditoria_peps_comisiones_ordenes.csv";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 export async function getIslrProjection(params: {
   net_profit_ves: number;
   taxpayer_type?: "NATURAL" | "JURIDICA";

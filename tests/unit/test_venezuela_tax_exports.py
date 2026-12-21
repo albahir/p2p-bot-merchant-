@@ -335,3 +335,70 @@ def test_user_tax_id_supports_cedula_and_rif_and_propagates_to_reports(tmp_path)
         assert b"V-20111222" in pdf_bytes
     finally:
         db.close()
+
+
+def test_orders_csv_semicolon_uses_comma_decimal_and_guards_non_ves_bcv_division():
+    """CSV ';' (Excel ES) debe usar coma decimal para evitar inflación x1000 y COP no debe dividirse por BCV VES/USD."""
+    import io
+
+    import openpyxl
+
+    dt_utc = datetime(2026, 12, 20, 18, 51, 0, tzinfo=UTC)
+    orders = [
+        Order(
+            order_number="22968039882635960320",
+            trade_type="BUY",
+            asset="USDC",
+            fiat="VES",
+            crypto_amount=46.01721043,
+            unit_price=1086.405,
+            fiat_amount=49993.314,
+            fee_crypto=0.0,
+            fee_fiat=0.0,
+            bcv_rate=940.7704,
+            order_status="COMPLETED",
+            counterparty_name="Mar***",
+            payment_method="PagoMovil",
+            created_at=dt_utc,
+        ),
+        Order(
+            order_number="22965944249248174080",
+            trade_type="SELL",
+            asset="USDT",
+            fiat="COP",
+            crypto_amount=4.98,
+            unit_price=3450.43,
+            fiat_amount=17200.0,
+            fee_crypto=0.07,
+            fee_fiat=241.53,
+            bcv_rate=939.5581,
+            order_status="COMPLETED",
+            counterparty_name="-PE***",
+            payment_method="Nequi",
+            created_at=dt_utc,
+        ),
+    ]
+
+    df = BinanceHistorySyncer.generate_orders_df(orders)
+    assert float(df.iloc[0]["Equivalente USD (BCV)"]) == 53.14
+    assert float(df.iloc[1]["Equivalente USD (BCV)"]) == 0.0
+
+    csv_es = BinanceHistorySyncer.generate_orders_csv(orders, sep=";").decode("utf-8-sig")
+    assert "940,7704" in csv_es
+    assert "46,01721043" in csv_es
+    assert "1086,405" in csv_es
+    assert "940.7704" not in csv_es
+
+    csv_us = BinanceHistorySyncer.generate_orders_csv(orders, sep=",").decode("utf-8-sig")
+    assert "940.7704" in csv_us
+    assert "46.01721043" in csv_us
+
+    xlsx_bytes = BinanceHistorySyncer.generate_orders_excel(orders)
+    wb = openpyxl.load_workbook(io.BytesIO(xlsx_bytes))
+    ws = wb["Órdenes P2P"]
+    headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+    bcv_col = headers.index("Tasa BCV (VES/USD)") + 1
+    qty_col = headers.index("Cantidad Cripto") + 1
+    assert ws.cell(2, bcv_col).number_format != "General"
+    assert ws.cell(2, qty_col).number_format != "General"
+

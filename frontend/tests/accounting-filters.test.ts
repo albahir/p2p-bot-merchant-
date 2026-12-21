@@ -2,14 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  createDefaultConvertAuditFilters,
   createDefaultJournalFilters,
   createDefaultWalletFilters,
+  filterConvertAuditItems,
   filterJournalEntries,
   filterWalletMovements,
   paginateJournalGroups,
+  summarizeConvertAuditItems,
   summarizeJournalEntries,
 } from "../src/lib/accounting-filters.js";
-import type { JournalEntryItem, WalletMovementItem } from "../src/lib/api.js";
+import type { ConvertAuditItem, JournalEntryItem, WalletMovementItem } from "../src/lib/api.js";
 
 function makeJournalEntry(
   entryNumber: number,
@@ -144,4 +147,116 @@ test("filterWalletMovements filters by classification status, direction, channel
     filterWalletMovements(items, { ...createDefaultWalletFilters(), query: "Carlos" }).length,
     1
   );
+});
+
+function makeConvertAuditItem(overrides: Partial<ConvertAuditItem> = {}): ConvertAuditItem {
+  return {
+    movement_in_id: 1,
+    movement_out_id: 2,
+    txid_base: "u3:CONVERT:abc",
+    timestamp_vet: "2026-11-15 17:28:27",
+    date_vet: "2026-11-15",
+    bcv_rate_day: 911.6243,
+    from_asset: "USDC",
+    from_amount: 2030.184344,
+    to_asset: "USDT",
+    to_amount: 2030.141537,
+    purpose: "WORK_P2P",
+    fiscal_category: "OWN_TRANSFER",
+    src_fifo_before: 2125.6633,
+    src_fifo_covered: 2030.1843,
+    src_shortfall_bcv: 0,
+    usdt_fifo_before: 16837.9535,
+    usdt_fifo_before_cost_ves: 17947167.2,
+    convert_total_cost_ves: 2164282.57,
+    convert_unit_cost_ves: 1066.0747,
+    usdt_added_by_convert: 2030.1415,
+    usdt_bought_after: 0,
+    usdt_sold_after: 5569.65,
+    usdt_withdrawn_after: 0,
+    post_convert_deficit: 0,
+    usdt_fifo_after: 17649.8351,
+    audit_status: "CUADRADO",
+    ...overrides,
+  };
+}
+
+test("filterConvertAuditItems filters by status, purpose, asset, post-sales flag, date range and query", () => {
+  const rows: ConvertAuditItem[] = [
+    makeConvertAuditItem({
+      movement_in_id: 10,
+      date_vet: "2026-05-19",
+      timestamp_vet: "2026-05-19 10:12:42",
+      from_asset: "USDC",
+      to_asset: "USDT",
+      to_amount: 28.7469,
+      convert_total_cost_ves: 14886.72,
+      usdt_sold_after: 0,
+      audit_status: "SIN_ORIGEN_SRC_BCV",
+      src_shortfall_bcv: 28.741,
+      purpose: "WORK_P2P",
+    }),
+    makeConvertAuditItem({
+      movement_in_id: 11,
+      date_vet: "2026-09-26",
+      timestamp_vet: "2026-09-26 22:33:41",
+      from_asset: "USDC",
+      to_asset: "USDT",
+      to_amount: 112.4094,
+      convert_total_cost_ves: 96200.37,
+      usdt_sold_after: 16479.04,
+      post_convert_deficit: 10975.61,
+      audit_status: "DEFICIT_POST_CONVERT",
+      purpose: "WORK_P2P",
+    }),
+    makeConvertAuditItem({
+      movement_in_id: 12,
+      date_vet: "2026-11-16",
+      timestamp_vet: "2026-11-16 11:20:52",
+      from_asset: "BNB",
+      from_amount: 0.5,
+      to_asset: "USDT",
+      to_amount: 310.0,
+      convert_total_cost_ves: 283340.0,
+      usdt_sold_after: 4229.72,
+      audit_status: "NON_P2P_EXCLUDED",
+      purpose: "NON_P2P_OWNER_DRAW",
+      txid_base: "u3:CONVERT:bnb-retiro",
+    }),
+  ];
+
+  assert.equal(
+    filterConvertAuditItems(rows, { ...createDefaultConvertAuditFilters(), status: "DEFICIT_POST_CONVERT" }).length,
+    1
+  );
+  assert.equal(
+    filterConvertAuditItems(rows, { ...createDefaultConvertAuditFilters(), purpose: "NON_P2P_OWNER_DRAW" }).length,
+    1
+  );
+  assert.equal(
+    filterConvertAuditItems(rows, { ...createDefaultConvertAuditFilters(), fromAsset: "BNB" }).length,
+    1
+  );
+  assert.equal(
+    filterConvertAuditItems(rows, { ...createDefaultConvertAuditFilters(), onlyWithPostSales: true }).length,
+    2
+  );
+  assert.equal(
+    filterConvertAuditItems(rows, {
+      ...createDefaultConvertAuditFilters(),
+      dateFrom: "2026-09-01",
+      dateTo: "2026-10-31",
+    }).length,
+    1
+  );
+  assert.equal(
+    filterConvertAuditItems(rows, { ...createDefaultConvertAuditFilters(), query: "bnb-retiro" }).length,
+    1
+  );
+
+  const summary = summarizeConvertAuditItems(rows.slice(0, 2));
+  assert.equal(summary.count, 2);
+  assert.equal(summary.squaredCount, 0);
+  assert.equal(summary.bcvFallbackCount, 1);
+  assert.equal(summary.postDeficitCount, 1);
 });

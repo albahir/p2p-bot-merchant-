@@ -519,3 +519,159 @@ def test_orders_sync_365d_chains_convert_and_clamps_p2p(monkeypatch) -> None:
     assert res.convert_oldest_at == "2026-01-10"
     assert res.needs_csv_over_180d is True
     assert "Convert 365d: 12 pares nuevos (desde 2026-01-10)" in res.message
+
+
+def test_convert_sync_paginates_more_data_and_supports_order_id_fallback(monkeypatch) -> None:
+    """Cuando Convert API devuelve moreData=True divide el rango y soporta registros con orderId sin tranId/quoteId."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.api.deps import get_db, require_trader
+    from src.api.routes import accounting as acc_routes
+
+    db = _make_session()
+    user = _seed_user(db, "conv_moredata_u")
+    acc_routes._BINANCE_PAY_SYNC_COOLDOWN.clear()
+
+    app = FastAPI()
+    app.include_router(acc_routes.router)
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[require_trader] = lambda: user
+    client = TestClient(app)
+
+    now_utc = datetime.now(UTC)
+    t1_ms = int((now_utc - timedelta(days=12)).timestamp() * 1000)
+    t2_ms = int((now_utc - timedelta(days=2)).timestamp() * 1000)
+
+    c1 = {
+        "tranId": "TR-MORE-1",
+        "fromAsset": "USDC",
+        "fromAmount": "100.0",
+        "toAsset": "USDT",
+        "toAmount": "100.0",
+        "createTime": t1_ms,
+        "orderStatus": "SUCCESS",
+    }
+    # Segundo registro trae solo orderId (sin tranId ni quoteId)
+    c2 = {
+        "orderId": "ORD-ONLY-2",
+        "fromAsset": "USDC",
+        "fromAmount": "50.0",
+        "toAsset": "USDT",
+        "toAmount": "50.0",
+        "createTime": t2_ms,
+        "orderStatus": "SUCCESS",
+    }
+
+    class FakeMoreDataClient:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def check_api_restrictions(self):
+            return None
+
+        def get_pay_transactions(self, **_kw):
+            return []
+
+        def get_deposit_history(self, **_kw):
+            return []
+
+        def get_withdraw_history(self, **_kw):
+            return []
+
+        def get_convert_trade_flow_page(self, start_timestamp=None, end_timestamp=None, **_kw):
+            s = int(start_timestamp or 0)
+            e = int(end_timestamp or 0)
+            in_win = [c for c in (c1, c2) if s <= c["createTime"] <= e]
+            # Si ambos caen en la misma sub-ventana, simula límite paginado moreData=True devolviendo solo el más reciente
+            if len(in_win) > 1:
+                return [c2], True
+            return in_win, False
+
+    monkeypatch.setattr("src.security.api_key_manager.ApiKeyManager.get_secret", lambda _self, _k: "fake")
+    monkeypatch.setattr("src.core.binance_client.BinanceP2PClient", FakeMoreDataClient)
+
+    resp = client.post(
+        "/api/accounting/wallet-movements/sync-binance-pay",
+        json={"year": now_utc.year, "month": now_utc.month, "sync_scope": "convert_180d"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["inserted"] == 4
+    assert "Consultado " in body["message"]
+
+    order_id_row = (
+        db.query(WalletMovement)
+        .filter(
+            WalletMovement.user_id == user.id,
+            WalletMovement.txid == f"u{user.id}:CONVERT:ORD-ONLY-2:OUT",
+        )
+        .first()
+    )
+    assert order_id_row is not None
+    assert float(order_id_row.amount) == approx(50.0, abs=1e-4)
+
+
+def test_convert_sync_surfaces_api_error_warning(monkeypatch) -> None:
+    """Errores en Convert API no se ocultan en silencio; se informa al usuario en message."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from src.api.deps import get_db, require_trader
+    from src.api.routes import accounting as acc_routes
+
+    db = _make_session()
+    user = _seed_user(db, "conv_err_u")
+    acc_routes._BINANCE_PAY_SYNC_COOLDOWN.clear()
+
+    app = FastAPI()
+    app.include_router(acc_routes.router)
+    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[require_trader] = lambda: user
+    client = TestClient(app)
+
+    class FakeErrClient:
+        def __init__(self, **_kw):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def check_api_restrictions(self):
+            return None
+
+        def get_pay_transactions(self, **_kw):
+            return []
+
+        def get_deposit_history(self, **_kw):
+            return []
+
+        def get_withdraw_history(self, **_kw):
+            return []
+
+        def get_convert_trade_flow_page(self, **_kw):
+            raise RuntimeError("Binance Convert HTTP 400: startTime out of retention")
+
+    monkeypatch.setattr("src.security.api_key_manager.ApiKeyManager.get_secret", lambda _self, _k: "fake")
+    monkeypatch.setattr("src.core.binance_client.BinanceP2PClient", FakeErrClient)
+
+    now_utc = datetime.now(UTC)
+    resp = client.post(
+        "/api/accounting/wallet-movements/sync-binance-pay",
+        json={"year": now_utc.year, "month": now_utc.month, "sync_scope": "convert_180d"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["inserted"] == 0
+    assert "Advertencia Convert" in body["message"]
+    assert "Consultado " in body["message"]
+

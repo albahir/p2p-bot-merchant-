@@ -214,19 +214,25 @@ class BinanceHistorySyncer:
         for o in orders:
             bcv = float(getattr(o, "bcv_rate", 0.0) or 0.0)
             fiat_amt = float(getattr(o, "fiat_amount", 0.0) or 0.0)
-            usd_bcv = round(fiat_amt / bcv, 2) if bcv > 0 else 0.0
+            norm_fiat = str(getattr(o, "fiat", "VES") or "VES").strip().upper() or "VES"
+            if norm_fiat == "VES":
+                usd_bcv = round(fiat_amt / bcv, 2) if bcv > 0 else 0.0
+            elif norm_fiat == "USD":
+                usd_bcv = round(fiat_amt, 2)
+            else:
+                usd_bcv = 0.0
             rows.append(
                 {
                     "Número de Orden": BinanceHistorySyncer._safe_spreadsheet_text(o.order_number, max_len=64),
                     "Tipo": o.trade_type,
                     "Estado": o.order_status,
                     "Criptoactivo": o.asset,
-                    "Cantidad Cripto": o.crypto_amount,
-                    "Moneda Fiat": o.fiat,
-                    "Monto Fiat": fiat_amt,
-                    "Precio Unitario": o.unit_price,
-                    "Comisión Cripto": o.fee_crypto,
-                    "Comisión Fiat": o.fee_fiat,
+                    "Cantidad Cripto": round(float(o.crypto_amount or 0.0), 8),
+                    "Moneda Fiat": norm_fiat,
+                    "Monto Fiat": round(fiat_amt, 2),
+                    "Precio Unitario": round(float(o.unit_price or 0.0), 4),
+                    "Comisión Cripto": round(float(o.fee_crypto or 0.0), 8),
+                    "Comisión Fiat": round(float(o.fee_fiat or 0.0), 2),
                     "Tasa BCV (VES/USD)": round(bcv, 4) if bcv > 0 else 0.0,
                     "Equivalente USD (BCV)": usd_bcv,
                     "Banco / Método de Pago": BinanceHistorySyncer._safe_spreadsheet_text(
@@ -242,30 +248,43 @@ class BinanceHistorySyncer:
     @classmethod
     def generate_orders_csv(cls, orders: list[Order], sep: str = ";") -> bytes:
         """Genera un archivo CSV codificado en UTF-8 con BOM.
-        Por defecto utiliza ';' (punto y coma) para que Microsoft Excel en español/Latam
-        separe automáticamente cada dato en su columna respectiva al hacer doble clic.
+        Cuando `sep=';'` (Microsoft Excel es-VE/Latam), utiliza coma decimal (',') para evitar que
+        valores con >=3 decimales (ej. Tasa BCV 940.7704) sean interpretados como miles por Excel.
         """
         df = cls.generate_orders_df(orders)
-        csv_str = df.to_csv(index=False, sep=sep)
+        decimal_sep = "," if sep == ";" else "."
+        csv_str = df.to_csv(index=False, sep=sep, decimal=decimal_sep)
         return csv_str.encode("utf-8-sig")
 
     @classmethod
     def generate_orders_excel(cls, orders: list[Order]) -> bytes:
-        """Genera un archivo nativo de Microsoft Excel (.xlsx) con columnas separadas y autoajustadas."""
+        """Genera un archivo nativo de Microsoft Excel (.xlsx) con columnas separadas, formatos numéricos y autoajuste."""
         import io
 
         df = cls.generate_orders_df(orders)
+        col_formats = {
+            "Número de Orden": "@",
+            "Cantidad Cripto": "#,##0.00######",
+            "Monto Fiat": "#,##0.00",
+            "Precio Unitario": "#,##0.0000",
+            "Comisión Cripto": "#,##0.00######",
+            "Comisión Fiat": "#,##0.00",
+            "Tasa BCV (VES/USD)": "#,##0.0000",
+            "Equivalente USD (BCV)": "#,##0.00",
+        }
         output = io.BytesIO()
         with pd.ExcelWriter(output, engine="openpyxl") as writer:
             df.to_excel(writer, sheet_name="Órdenes P2P", index=False)
             worksheet = writer.sheets["Órdenes P2P"]
             for col in worksheet.columns:
+                header_val = str(col[0].value or "")
                 max_len = max(len(str(cell.value or "")) for cell in col)
                 col_letter = col[0].column_letter
-                worksheet.column_dimensions[col_letter].width = max(max_len + 3, 12)
-                if col[0].value == "Número de Orden":
+                worksheet.column_dimensions[col_letter].width = max(max_len + 4, 14)
+                fmt = col_formats.get(header_val)
+                if fmt:
                     for cell in col[1:]:
-                        cell.number_format = "@"
+                        cell.number_format = fmt
 
         return output.getvalue()
 

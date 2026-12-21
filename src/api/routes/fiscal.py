@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.exc import SQLAlchemyError
@@ -491,3 +492,194 @@ def get_fiscal_snapshot(
             "created_at": snap.created_at.isoformat() if snap.created_at else None,
         },
     }
+
+
+class OrdersAuditRowResponse(BaseModel):
+    seq: int
+    event_kind: str
+    reference: str
+    timestamp_vet: str
+    date_vet: str
+    asset: str
+    counterparty: str
+    payment_method: str
+    bcv_rate: float
+    fifo_qty_before: float
+    fifo_cost_before_ves: float
+    delta_qty: float
+    delta_cost_ves: float
+    unit_price_ves: float
+    effective_unit_price_ves: float
+    fifo_qty_after: float
+    fifo_cost_after_ves: float
+    order_revenue_ves: float
+    order_peps_cost_ves: float
+    order_gross_peps_ves: float
+    uncovered_crypto: float
+    max_lot_age_days: float
+    fee_binance_crypto: float
+    fee_binance_deductible_ves: float
+    fee_binance_buy_info_ves: float
+    fee_bank_ves: float
+    bank_reconciled: bool
+    cum_gross_peps_ves: float
+    cum_fee_binance_crypto: float
+    cum_fee_binance_deductible_ves: float
+    cum_fee_bank_ves: float
+    cum_deductible_fees_ves: float
+    cum_fee_binance_buy_info_ves: float
+    cum_net_profit_ves: float
+    audit_status: str
+
+
+class OrdersAuditSummaryResponse(BaseModel):
+    period_scope: str
+    cost_method: str
+    total_items: int
+    total_orders_in_scope: int
+    total_movements_in_scope: int
+    scoped_gross_peps_ves: float
+    scoped_fee_binance_deductible_ves: float
+    scoped_fee_bank_orders_ves: float
+    scoped_unlinked_bank_fees_ves: float
+    scoped_deductible_fees_ves: float
+    scoped_fee_binance_buy_info_ves: float
+    scoped_net_profit_ves: float
+    scoped_binance_fees_crypto: float
+    scoped_uncovered_crypto: float
+    closing_fifo_qty: float
+    closing_fifo_cost_ves: float
+
+
+class OrdersAuditResponse(BaseModel):
+    summary: OrdersAuditSummaryResponse
+    page: int
+    page_size: int
+    total_filtered: int
+    total_pages: int
+    items: list[OrdersAuditRowResponse]
+
+
+@router.get("/orders-audit", response_model=OrdersAuditResponse)
+def get_orders_calculation_audit(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    period: str = Query(default=datetime.now(UTC).strftime("%Y-%m")),
+    cost_method: str = Query(default="FIFO"),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    payment_method: str | None = Query(default=None, max_length=64),
+    trade_type: str | None = Query(default=None, pattern="^(BUY|SELL)$"),
+    all_time: bool = Query(default=False),
+    min_amount: float | None = Query(default=None, ge=0.0),
+    max_amount: float | None = Query(default=None, ge=0.0),
+    search: str | None = Query(default=None, max_length=120),
+    order_status: str | None = Query(default=None),
+    asset: str = Query(default="ALL"),
+    event_kind: str = Query(default="ALL"),
+    audit_status: str = Query(default="ALL"),
+    audit_query: str | None = Query(default=None, max_length=120),
+    sort_order: str = Query(default="desc", pattern="^(asc|desc)$"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=100, ge=10, le=500),
+) -> OrdersAuditResponse:
+    """Auditor cronológico PEPS/AVG fila por fila con saldo FIFO previo/delta/posterior y acumulado de comisiones."""
+    from src.reporting.orders_audit import build_orders_calculation_audit
+
+    try:
+        start_dt, end_dt = parse_vet_date_bounds(date_from, date_to)
+    except ValueError as date_err:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(date_err)) from date_err
+
+    summary, rows, total_filtered, total_pages = build_orders_calculation_audit(
+        db,
+        current_user,
+        period=period,
+        all_time=all_time,
+        cost_method=cost_method,
+        date_from_dt=start_dt,
+        date_to_dt=end_dt,
+        payment_method_filter=payment_method,
+        trade_type_filter=trade_type,
+        min_amount=min_amount,
+        max_amount=max_amount,
+        search=search,
+        order_status=order_status,
+        asset=asset,
+        event_kind_filter=event_kind,
+        audit_status_filter=audit_status,
+        audit_query=audit_query,
+        sort_order=sort_order,
+        page=page,
+        page_size=page_size,
+        paginate=True,
+    )
+    return OrdersAuditResponse(
+        summary=OrdersAuditSummaryResponse(**summary.__dict__),
+        page=page,
+        page_size=page_size,
+        total_filtered=total_filtered,
+        total_pages=total_pages,
+        items=[OrdersAuditRowResponse(**r) for r in rows],
+    )
+
+
+@router.get("/orders-audit/csv")
+def export_orders_calculation_audit_csv(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    period: str = Query(default=datetime.now(UTC).strftime("%Y-%m")),
+    cost_method: str = Query(default="FIFO"),
+    date_from: str | None = Query(default=None),
+    date_to: str | None = Query(default=None),
+    payment_method: str | None = Query(default=None, max_length=64),
+    trade_type: str | None = Query(default=None, pattern="^(BUY|SELL)$"),
+    all_time: bool = Query(default=False),
+    min_amount: float | None = Query(default=None, ge=0.0),
+    max_amount: float | None = Query(default=None, ge=0.0),
+    search: str | None = Query(default=None, max_length=120),
+    order_status: str | None = Query(default=None),
+    asset: str = Query(default="ALL"),
+    event_kind: str = Query(default="ALL"),
+    audit_status: str = Query(default="ALL"),
+    audit_query: str | None = Query(default=None, max_length=120),
+    sort_order: str = Query(default="asc", pattern="^(asc|desc)$"),
+) -> Response:
+    """Exporta la tabla completa del auditor PEPS/FIFO y acumulado de comisiones en CSV (VET / es_VE)."""
+    from src.reporting.orders_audit import build_orders_calculation_audit, format_orders_audit_csv
+
+    try:
+        start_dt, end_dt = parse_vet_date_bounds(date_from, date_to)
+    except ValueError as date_err:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(date_err)) from date_err
+
+    _, rows, _, _ = build_orders_calculation_audit(
+        db,
+        current_user,
+        period=period,
+        all_time=all_time,
+        cost_method=cost_method,
+        date_from_dt=start_dt,
+        date_to_dt=end_dt,
+        payment_method_filter=payment_method,
+        trade_type_filter=trade_type,
+        min_amount=min_amount,
+        max_amount=max_amount,
+        search=search,
+        order_status=order_status,
+        asset=asset,
+        event_kind_filter=event_kind,
+        audit_status_filter=audit_status,
+        audit_query=audit_query,
+        sort_order=sort_order,
+        paginate=False,
+    )
+    csv_bytes = format_orders_audit_csv(rows)
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="auditoria_peps_comisiones_ordenes.csv"',
+            "Content-Type": "text/csv; charset=utf-8",
+        },
+    )

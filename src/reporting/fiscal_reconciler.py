@@ -31,7 +31,12 @@ from src.reporting.islr_calculator import (
     is_wallet_movement_pending,
     resolve_wallet_igtf_taxable,
 )
-from src.reporting.tax_engine import FIFOCostMethod, TaxLot, WeightedAverageCostMethod
+from src.reporting.tax_engine import (
+    FIFOCostMethod,
+    TaxLot,
+    WeightedAverageCostMethod,
+    resolve_order_fiat_ves,
+)
 
 logger = logging.getLogger("fiscal_reconciler")
 
@@ -346,8 +351,15 @@ class FiscalReconciler:
         inflows_p2p_buys = sum(float(o.crypto_amount) for o in p2p_buys)
         outflows_p2p_sells = sum(float(o.crypto_amount) for o in p2p_sells)
         volume_operated = sum(float(o.crypto_amount) for o in asset_orders)
-        volume_operated_ves = sum(float(o.fiat_amount or 0.0) for o in asset_orders)
-        avg_unit_price = round(volume_operated_ves / volume_operated, 2) if volume_operated > 0 else 0.0
+        volume_operated_ves = 0.0
+        ves_volume_crypto = 0.0
+        for o in asset_orders:
+            o_bcv = float(getattr(o, "bcv_rate", 0.0) or 0.0) or float(initial_bcv_rate or 0.0)
+            _, o_fiat_ves, _, is_ves_rep = resolve_order_fiat_ves(o, o_bcv)
+            if is_ves_rep:
+                volume_operated_ves += o_fiat_ves
+                ves_volume_crypto += float(o.crypto_amount or 0.0)
+        avg_unit_price = round(volume_operated_ves / ves_volume_crypto, 2) if ves_volume_crypto > 0 else 0.0
         p2p_crypto_fees = sum(float(o.fee_crypto or 0.0) for o in asset_orders)
         unique_counterparties = len(
             {
@@ -601,7 +613,9 @@ class FiscalReconciler:
             if fc > 0.0 and eff_r > 0.0:
                 buy_p2p_bcv_fees_ves += fc * eff_r
             else:
-                buy_p2p_bcv_fees_ves += float(getattr(o, "fee_fiat", 0.0) or 0.0)
+                _, _, o_fee_ves, is_ves_fee = resolve_order_fiat_ves(o, eff_r)
+                if is_ves_fee:
+                    buy_p2p_bcv_fees_ves += o_fee_ves
 
         total_fees = withdrawal_fees + p2p_crypto_fees
         deductible_fees_ves = sell_exchange_fees_ves + bank_vouchers_fees
@@ -822,25 +836,28 @@ class FiscalReconciler:
         period_buy_net_u = 0.0
         period_buy_cost_v = 0.0
         for b_ord in p2p_buys:
+            b_bcv = float(getattr(b_ord, "bcv_rate", 0.0) or 0.0) or float(eff_bcv_for_bank_fee or initial_bcv_rate or 0.0)
+            _, b_fiat_ves, b_fee_ves, is_ves_buy = resolve_order_fiat_ves(b_ord, b_bcv)
+            if not is_ves_buy:
+                continue
             b_crypto = float(getattr(b_ord, "crypto_amount", 0.0) or 0.0)
             b_fee_c = max(0.0, float(getattr(b_ord, "fee_crypto", 0.0) or 0.0))
-            b_fiat = float(getattr(b_ord, "fiat_amount", 0.0) or 0.0)
-            b_fee_f = max(0.0, float(getattr(b_ord, "fee_fiat", 0.0) or 0.0))
             if b_fee_c > 0.0:
                 period_buy_net_u += max(0.0, b_crypto - b_fee_c)
-                period_buy_cost_v += b_fiat
+                period_buy_cost_v += b_fiat_ves
             else:
                 period_buy_net_u += b_crypto
-                period_buy_cost_v += b_fiat + b_fee_f
+                period_buy_cost_v += b_fiat_ves + b_fee_ves
 
+        ves_sells_crypto = sum(float(r.crypto_amount) for r in trade_results if float(r.crypto_amount or 0.0) > 0.0)
         has_period_operating_ref = bool(
-            period_buy_net_u > 1e-8 and outflows_p2p_sells > 1e-8 and gross_revenue_ves > 0.0
+            period_buy_net_u > 1e-8 and ves_sells_crypto > 1e-8 and gross_revenue_ves > 0.0
         )
         if has_period_operating_ref:
             raw_buy_avg = period_buy_cost_v / period_buy_net_u
             period_buy_avg_price = round(raw_buy_avg, 4)
-            period_sell_avg_price = round(gross_revenue_ves / outflows_p2p_sells, 4)
-            period_operating_cost_ves = outflows_p2p_sells * raw_buy_avg
+            period_sell_avg_price = round(gross_revenue_ves / ves_sells_crypto, 4)
+            period_operating_cost_ves = ves_sells_crypto * raw_buy_avg
             period_operating_margin_ves = round(
                 gross_revenue_ves - period_operating_cost_ves - deductible_fees_ves, 2
             )

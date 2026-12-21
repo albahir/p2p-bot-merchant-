@@ -678,13 +678,13 @@ class BinanceP2PClient:
             )
         return all_items
 
-    def get_convert_trade_flow(
+    def get_convert_trade_flow_page(
         self,
         start_timestamp: int | None = None,
         end_timestamp: int | None = None,
         limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        """Consulta el historial de conversiones internas Binance Convert (GET /sapi/v1/convert/tradeFlow)."""
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Consulta una página de Binance Convert (GET /sapi/v1/convert/tradeFlow) y devuelve (items, moreData)."""
         import time as _time
 
         now_ms = int(_time.time() * 1000)
@@ -711,16 +711,34 @@ class BinanceP2PClient:
             raw = response.json()
             if isinstance(raw, dict):
                 items = raw.get("list")
+                more_data = bool(raw.get("moreData"))
                 if isinstance(items, list):
-                    return [
-                        item
-                        for item in items
-                        if isinstance(item, dict)
-                        and str(item.get("orderStatus") or "SUCCESS").upper() == "SUCCESS"
-                    ]
+                    return (
+                        [
+                            item
+                            for item in items
+                            if isinstance(item, dict)
+                            and str(item.get("orderStatus") or "SUCCESS").upper() == "SUCCESS"
+                        ],
+                        more_data,
+                    )
                 if "code" in raw and raw.get("code") not in (0, 200):
                     self._handle_response_errors(response)
-                return []
+                return [], False
             if isinstance(raw, list):
-                return [item for item in raw if isinstance(item, dict)]
+                return [item for item in raw if isinstance(item, dict)], False
             raise RuntimeError("Respuesta inválida de Binance Convert: se esperaba un objeto con 'list'.")
+
+    def get_convert_trade_flow(
+        self,
+        start_timestamp: int | None = None,
+        end_timestamp: int | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Consulta el historial de conversiones internas Binance Convert (GET /sapi/v1/convert/tradeFlow)."""
+        items, _ = self.get_convert_trade_flow_page(
+            start_timestamp=start_timestamp,
+            end_timestamp=end_timestamp,
+            limit=limit,
+        )
+        return items

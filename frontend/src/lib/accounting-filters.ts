@@ -1,4 +1,4 @@
-import type { JournalEntryItem, WalletMovementItem } from "./api";
+import type { ConvertAuditItem, ConvertPurposeType, JournalEntryItem, WalletMovementItem } from "./api";
 
 export type JournalAccountFilter =
   | "ALL"
@@ -240,4 +240,117 @@ export function filterWalletMovements(
     }
     return true;
   });
+}
+
+export type ConvertAuditStatusFilter = "ALL" | ConvertAuditItem["audit_status"];
+export type ConvertAuditPurposeFilter = "ALL" | ConvertPurposeType;
+
+export interface ConvertAuditFiltersState {
+  query: string;
+  status: ConvertAuditStatusFilter;
+  purpose: ConvertAuditPurposeFilter;
+  fromAsset: string;
+  onlyWithPostSales: boolean;
+  dateFrom: string;
+  dateTo: string;
+}
+
+export interface ConvertAuditFilteredSummary {
+  count: number;
+  workP2pCount: number;
+  nonP2pCount: number;
+  squaredCount: number;
+  bcvFallbackCount: number;
+  postDeficitCount: number;
+  totalToAmount: number;
+  totalCostVes: number;
+  totalPostSalesUsdt: number;
+}
+
+export function createDefaultConvertAuditFilters(): ConvertAuditFiltersState {
+  return {
+    query: "",
+    status: "ALL",
+    purpose: "ALL",
+    fromAsset: "ALL",
+    onlyWithPostSales: false,
+    dateFrom: "",
+    dateTo: "",
+  };
+}
+
+/** Filtra filas de Auditoría Cronológica Convert ↔ FIFO por estado, propósito, activo, fechas, ventas posteriores y búsqueda. */
+export function filterConvertAuditItems(
+  items: readonly ConvertAuditItem[],
+  filters: ConvertAuditFiltersState
+): ConvertAuditItem[] {
+  const qNorm = normalizeText(filters.query || "");
+  const assetFilter = (filters.fromAsset || "ALL").trim().toUpperCase();
+  const dateFrom = (filters.dateFrom || "").trim();
+  const dateTo = (filters.dateTo || "").trim();
+
+  return items.filter((item) => {
+    if (filters.status !== "ALL" && item.audit_status !== filters.status) {
+      return false;
+    }
+    if (filters.purpose !== "ALL" && item.purpose !== filters.purpose) {
+      return false;
+    }
+    if (assetFilter && assetFilter !== "ALL" && (item.from_asset || "").toUpperCase() !== assetFilter) {
+      return false;
+    }
+    if (filters.onlyWithPostSales && Number(item.usdt_sold_after || 0) <= 1e-8) {
+      return false;
+    }
+    if (dateFrom || dateTo) {
+      const d = (item.date_vet || item.timestamp_vet || "").slice(0, 10);
+      if (!d) return false;
+      if (dateFrom && d < dateFrom) return false;
+      if (dateTo && d > dateTo) return false;
+    }
+    if (qNorm) {
+      const hay = normalizeText(
+        `${item.timestamp_vet} ${item.txid_base || ""} ${item.from_asset} ${item.to_asset} ${item.from_amount} ${item.to_amount} ${item.convert_total_cost_ves} ${item.audit_status} ${item.purpose}`
+      );
+      if (!hay.includes(qNorm)) return false;
+    }
+    return true;
+  });
+}
+
+/** Resume totales de la vista filtrada de Auditoría Convert ↔ FIFO. */
+export function summarizeConvertAuditItems(
+  items: readonly ConvertAuditItem[]
+): ConvertAuditFilteredSummary {
+  let workP2pCount = 0;
+  let nonP2pCount = 0;
+  let squaredCount = 0;
+  let bcvFallbackCount = 0;
+  let postDeficitCount = 0;
+  let totalToAmount = 0;
+  let totalCostVes = 0;
+  let totalPostSalesUsdt = 0;
+
+  for (const it of items) {
+    if (it.purpose === "WORK_P2P") workP2pCount += 1;
+    else nonP2pCount += 1;
+    if (it.audit_status === "CUADRADO") squaredCount += 1;
+    else if (it.audit_status === "SIN_ORIGEN_SRC_BCV") bcvFallbackCount += 1;
+    else if (it.audit_status === "DEFICIT_POST_CONVERT") postDeficitCount += 1;
+    totalToAmount += Number(it.to_amount || 0);
+    totalCostVes += Number(it.convert_total_cost_ves || 0);
+    totalPostSalesUsdt += Number(it.usdt_sold_after || 0);
+  }
+
+  return {
+    count: items.length,
+    workP2pCount,
+    nonP2pCount,
+    squaredCount,
+    bcvFallbackCount,
+    postDeficitCount,
+    totalToAmount: Math.round(totalToAmount * 10000) / 10000,
+    totalCostVes: Math.round(totalCostVes * 100) / 100,
+    totalPostSalesUsdt: Math.round(totalPostSalesUsdt * 10000) / 10000,
+  };
 }

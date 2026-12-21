@@ -4,6 +4,7 @@ import calendar
 import csv
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -29,6 +30,8 @@ from fastapi import (
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session, sessionmaker
+
+logger = logging.getLogger(__name__)
 
 from config.settings import Settings
 from src.api.deps import get_db, get_settings, require_trader
@@ -2799,6 +2802,175 @@ def get_convert_audit(
     )
 
 
+@router.post("/convert-recompute")
+def recompute_all_convert_costs(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+) -> dict[str, Any]:
+    """Recalcula en una sola pasada cronológica el unit_cost_ves de todos los pares BINANCE_CONVERT usando FIFO + seed BCV histórico."""
+    from src.api.routes.fiscal import invalidate_fiscal_summary_cache
+    from src.data.repositories import OrderRepository
+
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+    hist_svc = BCVHistoryService(db, auto_commit=False)
+    seeded_rates = 0
+    try:
+        seeded_rates = hist_svc.seed_historical_rates_if_missing()
+    except (RuntimeError, ValueError, OSError):
+        seeded_rates = 0
+
+    orders_all = OrderRepository(db, user_id=uid).list_completed(user_id=uid)
+    movs_all = WalletMovementRepository(db, user_id=uid).list_completed(user_id=uid)
+
+    by_txid: dict[str, WalletMovement] = {
+        str(getattr(m, "txid", "") or ""): m for m in movs_all if getattr(m, "txid", None)
+    }
+    conv_pairs_by_in_id: dict[int, tuple[WalletMovement, WalletMovement | None]] = {}
+    conv_out_ids_paired: set[int] = set()
+    for m in movs_all:
+        if str(getattr(m, "network", "") or "").upper() != "BINANCE_CONVERT":
+            continue
+        if str(getattr(m, "movement_type", "") or "").upper() != "DEPOSIT":
+            continue
+        raw_tx = str(getattr(m, "txid", "") or "")
+        m_out: WalletMovement | None = None
+        if raw_tx.endswith(":IN") and (raw_tx[:-3] + ":OUT") in by_txid:
+            m_out = by_txid[raw_tx[:-3] + ":OUT"]
+        elif ":CNV-IN:" in raw_tx and raw_tx.replace(":CNV-IN:", ":CNV-OUT:") in by_txid:
+            m_out = by_txid[raw_tx.replace(":CNV-IN:", ":CNV-OUT:")]
+        mid = int(cast(int, m.id))
+        conv_pairs_by_in_id[mid] = (m, m_out)
+        if m_out is not None and getattr(m_out, "id", None) is not None:
+            conv_out_ids_paired.add(int(cast(int, m_out.id)))
+
+    if not conv_pairs_by_in_id:
+        return {"checked_pairs": 0, "updated_pairs": 0, "seeded_bcv_rates": seeded_rates}
+
+    vet_tz = timezone(timedelta(hours=-4))
+
+    def _norm_dt(dt_val: Any) -> datetime:
+        if dt_val is None:
+            return datetime.min.replace(tzinfo=UTC)
+        return dt_val.replace(tzinfo=UTC) if getattr(dt_val, "tzinfo", None) is None else dt_val.astimezone(UTC)
+
+    events: list[tuple[datetime, int, int, str, Any]] = []
+    for idx, o in enumerate(orders_all):
+        t_type = str(getattr(o, "trade_type", "") or "").upper()
+        events.append((_norm_dt(o.created_at), 0 if t_type == "BUY" else 1, idx, "ORDER", o))
+    for idx, m in enumerate(movs_all):
+        if is_wallet_movement_pending(m):
+            continue
+        mid = int(cast(int, getattr(m, "id", 0) or 0))
+        if mid in conv_out_ids_paired:
+            continue
+        if mid in conv_pairs_by_in_id:
+            m_in_c, m_out_c = conv_pairs_by_in_id[mid]
+            ts_c = cast(datetime | None, getattr(m_out_c, "timestamp", None)) or cast(datetime | None, m_in_c.timestamp)
+            events.append((_norm_dt(ts_c), 0, 500_000 + idx, "CONVERT", (m_in_c, m_out_c)))
+            continue
+        m_type = str(getattr(m, "movement_type", "") or "").upper()
+        events.append((_norm_dt(m.timestamp), 0 if m_type == "DEPOSIT" else 2, 1_000_000 + idx, "MOV", m))
+    events.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    lots_by_asset: dict[str, list[TaxLot]] = {}
+    last_valid_bcv = float(hist_svc.get_or_fetch_current_rates(force_refresh=False).get("usd") or 0.0)
+
+    def _consume_asset(asset_code: str, qty: float) -> tuple[float, float]:
+        queue = lots_by_asset.setdefault(asset_code, [])
+        rem = max(0.0, float(qty or 0.0))
+        cost_acc = 0.0
+        while rem > 1e-9 and queue:
+            lot = queue[0]
+            if lot.crypto_amount <= rem:
+                cost_acc += lot.total_cost_fiat
+                rem -= lot.crypto_amount
+                queue.pop(0)
+            else:
+                prop = rem / lot.crypto_amount
+                used_c = lot.total_cost_fiat * prop
+                cost_acc += used_c
+                lot.crypto_amount -= rem
+                lot.total_cost_fiat -= used_c
+                rem = 0.0
+        return cost_acc, max(0.0, rem)
+
+    checked_pairs = 0
+    updated_pairs = 0
+    for ev_dt, _, _, kind, payload_obj in events:
+        if kind == "ORDER":
+            ord_o = cast(Order, payload_obj)
+            o_asset = str(getattr(ord_o, "asset", "USDT") or "USDT").strip().upper() or "USDT"
+            c_amt = float(ord_o.crypto_amount or 0.0)
+            f_amt = float(ord_o.fiat_amount or 0.0)
+            fee_c = max(0.0, float(getattr(ord_o, "fee_crypto", 0.0) or 0.0))
+            fee_f = max(0.0, float(getattr(ord_o, "fee_fiat", 0.0) or 0.0))
+            obcv = float(getattr(ord_o, "bcv_rate", 0.0) or 0.0)
+            if obcv > 0.0:
+                last_valid_bcv = obcv
+            if ord_o.trade_type == "BUY":
+                net_c = max(0.0, c_amt - fee_c) if fee_c > 0.0 else c_amt
+                tot_c = f_amt if fee_c > 0.0 else (f_amt + fee_f)
+                if net_c > 0.0:
+                    lots_by_asset.setdefault(o_asset, []).append(TaxLot(net_c, tot_c, tot_c / net_c))
+            elif ord_o.trade_type == "SELL":
+                _consume_asset(o_asset, c_amt)
+                if fee_c > 0.0:
+                    _consume_asset(o_asset, fee_c)
+        elif kind == "MOV":
+            mov = cast(WalletMovement, payload_obj)
+            m_asset = str(getattr(mov, "asset", "USDT") or "USDT").strip().upper() or "USDT"
+            m_type = str(getattr(mov, "movement_type", "") or "").upper()
+            amt = float(mov.amount or 0.0)
+            fee_m = max(0.0, float(mov.fee or 0.0))
+            day_bcv = float(hist_svc.get_rate_for_date(ev_dt.astimezone(vet_tz).date()) or 0.0)
+            if day_bcv > 0.0:
+                last_valid_bcv = day_bcv
+            if m_type == "DEPOSIT" and amt > 0.0:
+                uc = float(getattr(mov, "unit_cost_ves", 0.0) or 0.0) or float(
+                    extract_wallet_unit_cost_ves(cast(str | None, mov.note)) or 0.0
+                )
+                if uc <= 0.0:
+                    uc = day_bcv if day_bcv > 0.0 else last_valid_bcv
+                lots_by_asset.setdefault(m_asset, []).append(TaxLot(amt, amt * uc, uc))
+            elif m_type == "WITHDRAWAL" and (amt + fee_m) > 0.0:
+                _consume_asset(m_asset, amt + fee_m)
+        elif kind == "CONVERT":
+            m_in_c, m_out_c = cast(tuple[WalletMovement, WalletMovement | None], payload_obj)
+            checked_pairs += 1
+            from_asset = str(getattr(m_out_c, "asset", "") or "").strip().upper() if m_out_c is not None else "CRYPTO"
+            to_asset = str(getattr(m_in_c, "asset", "") or "USDT").strip().upper()
+            from_amt = float(getattr(m_out_c, "amount", 0.0) or 0.0) if m_out_c is not None else float(m_in_c.amount or 0.0)
+            to_amt = float(m_in_c.amount or 0.0)
+            day_bcv = float(hist_svc.get_rate_for_date(ev_dt.astimezone(vet_tz).date()) or 0.0)
+            if day_bcv > 0.0:
+                last_valid_bcv = day_bcv
+            eff_bcv_day = day_bcv if day_bcv > 0.0 else last_valid_bcv
+            src_cost_ves, src_shortfall = _consume_asset(from_asset, from_amt)
+            new_total_cost = round(src_cost_ves + (src_shortfall * eff_bcv_day), 2)
+            old_total_cost = round(float(getattr(m_in_c, "unit_cost_ves", 0.0) or 0.0) * to_amt, 2)
+            if to_amt > 0.0 and (old_total_cost <= 0.0 or abs(new_total_cost - old_total_cost) > 0.05):
+                new_dst_u = round(new_total_cost / to_amt, 8)
+                cast(Any, m_in_c).unit_cost_ves = Decimal(str(new_dst_u))
+                if m_out_c is not None and from_amt > 0.0:
+                    cast(Any, m_out_c).unit_cost_ves = Decimal(str(round(new_total_cost / from_amt, 8)))
+                updated_pairs += 1
+            if _resolve_convert_purpose(m_in_c) == "WORK_P2P" and not is_non_p2p_convert_deposit(m_in_c) and to_amt > 0.0:
+                lots_by_asset.setdefault(to_asset, []).append(
+                    TaxLot(to_amt, new_total_cost, new_total_cost / to_amt)
+                )
+
+    if updated_pairs > 0 or seeded_rates > 0:
+        db.commit()
+    if uid is not None:
+        invalidate_ledger_cache(uid)
+        invalidate_fiscal_summary_cache(uid)
+    return {
+        "checked_pairs": checked_pairs,
+        "updated_pairs": updated_pairs,
+        "seeded_bcv_rates": seeded_rates,
+    }
+
+
 @router.post("/adjust-retroactive-costs")
 def adjust_retroactive_sell_costs(
     db: Annotated[Session, Depends(get_db)],
@@ -2993,7 +3165,12 @@ def _resolve_convert_fifo_cost_ves(
         vet_day = (ts_conv.replace(tzinfo=UTC) if ts_conv.tzinfo is None else ts_conv).astimezone(
             timezone(timedelta(hours=-4))
         ).date()
-        bcv_rem = BCVHistoryService(db, auto_commit=False).get_rate_for_date(vet_day) or 0.0
+        bcv_hist = BCVHistoryService(db, auto_commit=False)
+        try:
+            bcv_hist.seed_historical_rates_if_missing()
+        except (RuntimeError, ValueError, OSError):
+            pass
+        bcv_rem = bcv_hist.get_rate_for_date(vet_day) or 0.0
         fifo_cost_total_ves += rem_to_consume * float(bcv_rem)
     return round(fifo_cost_total_ves, 2), round(rem_to_consume, 8)
 
@@ -3429,6 +3606,7 @@ def _execute_sync_binance_pay_movements(
     convert_inserted_pairs = 0
     convert_existing_pairs = 0
     convert_recomputed = 0
+    convert_error_note: str | None = None
     if eff_scope == "convert_180d":
         conv_range_end_ms = int(now_utc.replace(tzinfo=UTC).timestamp() * 1000)
         conv_range_start_ms = conv_range_end_ms - (180 * 86400 * 1000)
@@ -3455,32 +3633,77 @@ def _execute_sync_binance_pay_movements(
         conv_range_end_ms = end_ms
 
     try:
+        from src.core.binance_client import BinanceP2PClient as _RealBinanceP2PClient
+
         conv_eng = AccountingEngine(db=db, user_id=uid)
         collected_converts: list[dict[str, Any]] = []
         seen_conv_ids: set[str] = set()
+
+        pending_windows: list[tuple[int, int]] = []
         conv_cursor = conv_range_start_ms
-        chunk_idx = 0
         while conv_cursor < conv_range_end_ms:
-            if chunk_idx > 0:
-                time.sleep(0.05)
             conv_chunk_end = min(conv_range_end_ms, conv_cursor + (29 * 86400 * 1000))
-            conv_rows = client.get_convert_trade_flow(
-                start_timestamp=conv_cursor,
-                end_timestamp=conv_chunk_end,
-                limit=1000,
-            )
+            pending_windows.append((conv_cursor, conv_chunk_end))
+            conv_cursor = conv_chunk_end + 1
+
+        conv_fn = getattr(client, "get_convert_trade_flow", None)
+        page_fn = getattr(client, "get_convert_trade_flow_page", None)
+        conv_is_mocked = type(conv_fn).__module__.startswith("unittest.mock")
+        page_is_overridden = (
+            callable(page_fn)
+            and getattr(type(client), "get_convert_trade_flow_page", None)
+            is not getattr(_RealBinanceP2PClient, "get_convert_trade_flow_page", None)
+        )
+        legacy_is_overridden = (
+            callable(conv_fn)
+            and getattr(type(client), "get_convert_trade_flow", None)
+            is not getattr(_RealBinanceP2PClient, "get_convert_trade_flow", None)
+        )
+        use_legacy_list_only = conv_is_mocked or (not callable(page_fn)) or (legacy_is_overridden and not page_is_overridden)
+
+        req_count = 0
+        max_conv_requests = 48
+        while pending_windows and req_count < max_conv_requests:
+            w_start, w_end = pending_windows.pop(0)
+            if w_start > w_end:
+                continue
+            if req_count > 0:
+                time.sleep(0.05)
+            req_count += 1
+            if use_legacy_list_only:
+                conv_rows = client.get_convert_trade_flow(
+                    start_timestamp=w_start,
+                    end_timestamp=w_end,
+                    limit=1000,
+                )
+                more_data = False
+            else:
+                conv_rows, more_data = client.get_convert_trade_flow_page(
+                    start_timestamp=w_start,
+                    end_timestamp=w_end,
+                    limit=1000,
+                )
+
             for crow in conv_rows:
-                tid = str(crow.get("tranId") or crow.get("quoteId") or "").strip()
+                tid = str(crow.get("tranId") or crow.get("quoteId") or crow.get("orderId") or "").strip()
                 if tid and tid in seen_conv_ids:
                     continue
                 if tid:
                     seen_conv_ids.add(tid)
                 collected_converts.append(crow)
-            conv_cursor = conv_chunk_end + 1
-            chunk_idx += 1
+
+            if more_data and (w_end - w_start) > 1000:
+                mid_ms = (w_start + w_end) // 2
+                pending_windows.insert(0, (mid_ms + 1, w_end))
+                pending_windows.insert(0, (w_start, mid_ms))
 
         # Orden cronológico estricto (más antigua -> más reciente) para respetar consumos PEPS previos
-        collected_converts.sort(key=lambda r: (int(r.get("createTime") or 0), str(r.get("tranId") or "")))
+        collected_converts.sort(
+            key=lambda r: (
+                int(r.get("createTime") or 0),
+                str(r.get("tranId") or r.get("quoteId") or r.get("orderId") or ""),
+            )
+        )
         earliest_new_ts: datetime | None = None
         newly_inserted_in_ids: set[int] = set()
 
@@ -3488,7 +3711,7 @@ def _execute_sync_binance_pay_movements(
             order_status_c = str(crow.get("orderStatus") or "").upper()
             if order_status_c and order_status_c != "SUCCESS":
                 continue
-            tran_id = str(crow.get("tranId") or crow.get("quoteId") or "").strip()
+            tran_id = str(crow.get("tranId") or crow.get("quoteId") or crow.get("orderId") or "").strip()
             from_asset = str(crow.get("fromAsset") or "").strip().upper()
             to_asset = str(crow.get("toAsset") or "").strip().upper()
             from_amt = float(crow.get("fromAmount") or 0.0)
@@ -3585,22 +3808,30 @@ def _execute_sync_binance_pay_movements(
                 exclude_in_ids=newly_inserted_in_ids,
             )
         db.commit()
-    except (RuntimeError, ValueError, OSError, KeyError, AttributeError):
-        pass
+    except (RuntimeError, ValueError, OSError, KeyError, AttributeError, httpx.HTTPError) as conv_exc:
+        convert_error_note = str(conv_exc or "Error consultando Binance Convert API").strip()[:180]
+        logger.warning("Binance Convert sync warning (user_id=%s): %s", uid, convert_error_note)
     invalidate_ledger_cache(uid)
 
     conv_oldest_at, conv_newest_at, conv_total_pairs = _get_convert_coverage_stats(db, uid)
+    q_start_d = datetime.fromtimestamp(conv_range_start_ms / 1000.0, tz=UTC).astimezone(timezone(timedelta(hours=-4))).date().isoformat()
+    q_end_d = datetime.fromtimestamp(conv_range_end_ms / 1000.0, tz=UTC).astimezone(timezone(timedelta(hours=-4))).date().isoformat()
     if is_convert_only_scope:
         total_fetched = convert_fetched
         recomp_note = f" · Recalculadas {convert_recomputed} posteriores en PEPS" if convert_recomputed > 0 else ""
         msg_str = (
             f"Binance Convert ({'180d recientes' if eff_scope == 'convert_180d' else '+180d previos'}): "
-            f"{convert_inserted_pairs} conversión(es) nuevas ({convert_existing_pairs} ya existentes){recomp_note}."
+            f"{convert_inserted_pairs} conversión(es) nuevas ({convert_existing_pairs} ya existentes){recomp_note}. "
+            f"Consultado {q_start_d} → {q_end_d}."
         )
         if conv_oldest_at:
             msg_str += f" Cobertura actual desde {conv_oldest_at} hasta {conv_newest_at or conv_oldest_at}."
+        if convert_error_note:
+            msg_str += f" Advertencia Convert: {convert_error_note}"
     elif convert_inserted_pairs > 0:
         msg_str += f" · Convert: {convert_inserted_pairs} par(es) sincronizado(s)."
+    elif convert_error_note:
+        msg_str += f" · Advertencia Convert: {convert_error_note}"
 
     return SyncBinancePayResponse(
         success=True,

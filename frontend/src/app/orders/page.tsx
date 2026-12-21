@@ -16,12 +16,15 @@ import {
   StatementPreviewResponse,
   User,
   VENEZUELAN_BANK_CATALOG,
+  downloadOrdersAuditCsv,
   downloadOrdersExport,
   getCachedApiResponse,
   getCachedApiResponseByPrefix,
   getCurrentUser,
   getFiscalSummary,
   getOrders,
+  getOrdersCalculationAudit,
+  type OrdersAuditResponse,
   buildFiscalSummaryPath,
   previewBankStatement,
   reconcileOrphanVouchers,
@@ -203,6 +206,14 @@ export default function OrdersPage() {
   const [statementSourceFile, setStatementSourceFile] = useState<File | null>(null);
   const [reconcilingBank, setReconcilingBank] = useState<boolean>(false);
   const [showSupportGuideModal, setShowSupportGuideModal] = useState<boolean>(false);
+  const [showCalcAuditModal, setShowCalcAuditModal] = useState<boolean>(false);
+  const [calcAuditData, setCalcAuditData] = useState<OrdersAuditResponse | null>(null);
+  const [loadingCalcAudit, setLoadingCalcAudit] = useState<boolean>(false);
+  const [calcAuditPage, setCalcAuditPage] = useState<number>(1);
+  const [calcAuditEventKind, setCalcAuditEventKind] = useState<string>("ALL");
+  const [calcAuditStatus, setCalcAuditStatus] = useState<string>("ALL");
+  const [calcAuditSortOrder, setCalcAuditSortOrder] = useState<"asc" | "desc">("desc");
+  const [calcAuditQuery, setCalcAuditQuery] = useState<string>("");
   const [feedback, setFeedback] = useState<{
     type: "success" | "error";
     text: string;
@@ -233,6 +244,63 @@ export default function OrdersPage() {
     searchQuery,
     bankReconFilter,
   ]);
+
+  function buildOrdersAuditParams(
+    targetPage: number = calcAuditPage,
+    overrideKind: string = calcAuditEventKind,
+    overrideStatus: string = calcAuditStatus,
+    overrideSort: "asc" | "desc" = calcAuditSortOrder,
+    overrideQuery: string = calcAuditQuery
+  ) {
+    const cleanMin = minAmount.trim() ? Number(minAmount) : undefined;
+    const cleanMax = maxAmount.trim() ? Number(maxAmount) : undefined;
+    const cleanSearch = searchQuery.trim() || undefined;
+    const isAllTime = !dateFrom && !dateTo;
+    return {
+      cost_method: costMethod === "AVERAGE" ? "AVG" : "FIFO",
+      trade_type: tradeFilter === "ALL" ? undefined : tradeFilter,
+      order_status: statusFilter,
+      payment_method: bankFilter || undefined,
+      date_from: dateFrom || undefined,
+      date_to: dateTo || undefined,
+      min_amount: cleanMin,
+      max_amount: cleanMax,
+      search: cleanSearch,
+      asset: assetFilter,
+      all_time: isAllTime,
+      event_kind: overrideKind,
+      audit_status: overrideStatus,
+      audit_query: overrideQuery.trim() || undefined,
+      sort_order: overrideSort,
+      page: targetPage,
+      page_size: 100,
+    };
+  }
+
+  async function loadOrdersAuditModal(
+    targetPage: number = 1,
+    overrideKind: string = calcAuditEventKind,
+    overrideStatus: string = calcAuditStatus,
+    overrideSort: "asc" | "desc" = calcAuditSortOrder,
+    overrideQuery: string = calcAuditQuery
+  ) {
+    setShowCalcAuditModal(true);
+    setLoadingCalcAudit(true);
+    setCalcAuditPage(targetPage);
+    try {
+      const res = await getOrdersCalculationAudit(
+        buildOrdersAuditParams(targetPage, overrideKind, overrideStatus, overrideSort, overrideQuery)
+      );
+      setCalcAuditData(res);
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo cargar el auditor de cálculos PEPS y comisiones.",
+      });
+    } finally {
+      setLoadingCalcAudit(false);
+    }
+  }
 
   function handleResetFilters() {
     setPage(1);
@@ -764,6 +832,15 @@ export default function OrdersPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={() => void loadOrdersAuditModal(1)}
+            title="Abre la trazabilidad fila por fila del saldo FIFO previo, lotes agregados/consumidos, PEPS acumulado y comisiones acumuladas"
+            className="px-3 py-1.5 rounded-lg bg-primary-container/15 border border-primary-container/40 hover:bg-primary-container/25 text-xs font-mono font-semibold text-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]">fact_check</span>
+            <span>Auditor PEPS / Comisiones</span>
+          </button>
+          <button
+            type="button"
             onClick={async () => {
               try {
                 await downloadOrdersExport("csv_semicolon", {
@@ -787,6 +864,15 @@ export default function OrdersPage() {
               download
             </span>
             <span>CSV</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void loadOrdersAuditModal(1)}
+            title="Abre la trazabilidad fila por fila del saldo FIFO previo, lotes agregados/consumidos, PEPS acumulado y comisiones acumuladas"
+            className="px-3 py-1.5 rounded-lg bg-primary-container/15 border border-primary-container/40 hover:bg-primary-container/25 text-xs font-mono font-semibold text-primary flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <span className="material-symbols-outlined text-[16px]">fact_check</span>
+            <span>Auditor PEPS / Comisiones</span>
           </button>
           <button
             type="button"
@@ -1621,73 +1707,73 @@ export default function OrdersPage() {
                             {isBuy ? "COMPRA" : "VENTA"}
                           </span>
                         </div>
-                        <div className="text-[11px] text-slate-300 truncate mt-0.5">
+                        <div className="text-xs text-slate-200 truncate mt-1">
                           {o.counterparty_name || "Contraparte P2P"}
                         </div>
                         {o.payment_method && (
-                          <span className="mt-1 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-[9px] font-mono text-secondary">
-                            <BankLogo bankName={o.payment_method} size={13} />
+                          <span className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-[11px] font-mono text-secondary">
+                            <BankLogo bankName={o.payment_method} size={14} />
                             <span>{o.payment_method}</span>
                           </span>
                         )}
                       </div>
                       <div className="text-right shrink-0">
                         <span
-                          className={`px-2 py-0.5 rounded text-[9px] font-mono ${
+                          className={`px-2 py-0.5 rounded text-[11px] font-mono ${
                             isCancelled
                               ? "bg-error/15 text-red-300 border border-error/30"
-                              : "bg-surface-container-high text-slate-300"
+                              : "bg-surface-container-high text-slate-200"
                           }`}
                         >
                           {statusTxt}
                         </span>
-                        <div className="text-[10px] font-mono text-slate-500 mt-1">
+                        <div className="text-[11px] font-mono text-slate-400 mt-1">
                           {o.created_at?.slice(0, 16).replace("T", " ")}
                         </div>
                       </div>
                     </div>
 
-                    <div className="grid grid-cols-3 gap-2 pt-1 border-t border-[#1e2430]/50 font-mono tabular-nums text-[11px]">
+                    <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[#1e2430]/50 font-mono tabular-nums text-xs">
                       <div>
-                        <div className="text-[9px] text-slate-500 uppercase">Cantidad</div>
-                        <div className="text-white font-semibold inline-flex items-center justify-end gap-1">
-                          <CryptoIcon asset={o.asset} size={13} />
+                        <div className="text-[10px] text-slate-400 uppercase">Cantidad</div>
+                        <div className="text-sm text-white font-semibold inline-flex items-center justify-end gap-1">
+                          <CryptoIcon asset={o.asset} size={14} />
                           <span>{o.crypto_amount.toFixed(2)} {o.asset}</span>
                         </div>
-                        <div className="text-[10px] text-slate-400">
+                        <div className="text-[11px] text-slate-300">
                           @ Bs. {o.unit_price.toFixed(2)}
                         </div>
                         {o.fee_crypto > 0 &&
                           o.effective_unit_price &&
                           Math.abs(o.effective_unit_price - o.unit_price) > 0.005 && (
-                            <div className="text-[9px] text-primary">
+                            <div className="text-[11px] text-primary">
                               Efec. Bs. {o.effective_unit_price.toFixed(2)}
                             </div>
                           )}
                       </div>
                       <div>
-                        <div className="text-[9px] text-slate-500 uppercase">Total VES</div>
-                        <div className="text-white font-semibold">
+                        <div className="text-[10px] text-slate-400 uppercase">Total VES</div>
+                        <div className="text-sm text-white font-bold">
                           Bs.{" "}
                           {o.fiat_amount.toLocaleString("es-VE", {
                             minimumFractionDigits: 2,
                             maximumFractionDigits: 2,
                           })}
                         </div>
-                        <div className="text-[10px] text-secondary">
+                        <div className="text-[11px] text-secondary">
                           BCV {o.bcv_rate > 0 ? o.bcv_rate.toFixed(2) : "--"}
                         </div>
                       </div>
                       <div className="text-right">
-                        <div className="text-[9px] text-slate-500 uppercase">Comisión</div>
-                        <div className="text-slate-300">
+                        <div className="text-[10px] text-slate-400 uppercase">Comisión</div>
+                        <div className="text-slate-200 font-medium">
                           {o.fee_crypto > 0
                             ? `${o.fee_crypto.toFixed(3)} ${o.asset}`
                             : `Bs. ${o.fee_fiat.toFixed(2)}`}
                         </div>
                         <div
-                          className={`text-[9px] mt-0.5 ${
-                            o.bank_reconciled ? "text-tertiary" : "text-slate-500"
+                          className={`text-[11px] mt-0.5 ${
+                            o.bank_reconciled ? "text-tertiary" : "text-slate-400"
                           }`}
                         >
                           {o.bank_reconciled
@@ -1705,28 +1791,28 @@ export default function OrdersPage() {
           <div className="hidden md:block overflow-x-auto overscroll-x-contain">
             <table className="w-full text-left border-collapse">
               <thead className="sticky top-0 z-10 bg-surface-container">
-                <tr className="border-b border-[#1e2430] bg-surface-container/95 text-[10px] font-mono uppercase tracking-wider text-slate-400">
-                  <th scope="col" className="py-3 px-4">Fecha / Nº Orden</th>
-                  <th scope="col" className="py-3 px-4">Tipo</th>
-                  <th scope="col" className="py-3 px-4">Contraparte / Banco</th>
-                  <th scope="col" className="py-3 px-4 text-right">Cantidad USDT</th>
-                  <th scope="col" className="py-3 px-4 text-right">Precio Unit.</th>
-                  <th scope="col" className="py-3 px-4 text-right">Total VES</th>
-                  <th scope="col" className="py-3 px-4 text-right">BCV Hist.</th>
-                  <th scope="col" className="py-3 px-4 text-right">Comisión</th>
-                  <th scope="col" className="py-3 px-4 text-right">Estado</th>
+                <tr className="border-b border-[#1e2430] bg-surface-container/95 text-xs font-mono uppercase tracking-wider text-slate-300">
+                  <th scope="col" className="py-3.5 px-4">Fecha / Nº Orden</th>
+                  <th scope="col" className="py-3.5 px-4">Tipo</th>
+                  <th scope="col" className="py-3.5 px-4">Contraparte / Banco</th>
+                  <th scope="col" className="py-3.5 px-4 text-right">Cantidad USDT</th>
+                  <th scope="col" className="py-3.5 px-4 text-right">Precio Unit.</th>
+                  <th scope="col" className="py-3.5 px-4 text-right">Total VES</th>
+                  <th scope="col" className="py-3.5 px-4 text-right">BCV Hist.</th>
+                  <th scope="col" className="py-3.5 px-4 text-right">Comisión</th>
+                  <th scope="col" className="py-3.5 px-4 text-right">Estado</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-[#1e2430]/70 text-xs">
+              <tbody className="divide-y divide-[#1e2430]/75 text-[13px]">
                 {loading ? (
                   <tr>
-                    <td colSpan={9} className="py-10 text-center text-slate-400 font-mono">
+                    <td colSpan={9} className="py-12 text-center text-sm text-slate-400 font-mono">
                       Cargando libro de órdenes P2P...
                     </td>
                   </tr>
                 ) : orders.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="py-10 text-center text-slate-400 font-mono">
+                    <td colSpan={9} className="py-12 text-center text-sm text-slate-400 font-mono">
                       No se encontraron órdenes. Usa &ldquo;Sincronizar&rdquo; o importa tu CSV/Excel de Binance.
                     </td>
                   </tr>
@@ -1738,17 +1824,17 @@ export default function OrdersPage() {
                         key={o.order_number}
                         className="hover:bg-surface-container/70 transition-colors"
                       >
-                        <td className="py-3 px-4 font-mono tabular-nums">
-                          <div className="text-white font-semibold">
+                        <td className="py-3.5 px-4 font-mono tabular-nums whitespace-nowrap">
+                          <div className="text-sm text-white font-semibold">
                             #{o.order_number.slice(-8)}
                           </div>
-                          <div className="text-[10px] text-slate-500">
+                          <div className="text-xs text-slate-400 mt-0.5">
                             {o.created_at?.slice(0, 16).replace("T", " ")}
                           </div>
                         </td>
-                        <td className="py-3 px-4">
+                        <td className="py-3.5 px-4 whitespace-nowrap">
                           <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold uppercase ${
+                            className={`px-2.5 py-1 rounded text-[11px] font-mono font-bold uppercase ${
                               isBuy
                                 ? "bg-tertiary/15 text-tertiary border border-tertiary/30"
                                 : "bg-primary-container/15 text-primary border border-primary-container/30"
@@ -1757,52 +1843,52 @@ export default function OrdersPage() {
                             {isBuy ? "COMPRA" : "VENTA"}
                           </span>
                         </td>
-                        <td className="py-3 px-4 max-w-[180px]">
-                          <div className="text-slate-300 truncate">
+                        <td className="py-3.5 px-4 max-w-[230px]">
+                          <div className="text-sm text-slate-200 font-medium truncate">
                             {o.counterparty_name || "Contraparte P2P"}
                           </div>
                           {o.payment_method && (
-                            <span className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-[10px] font-mono text-secondary max-w-[175px]">
-                              <BankLogo bankName={o.payment_method} size={14} />
+                            <span className="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-surface-container-high border border-[#242c3b] text-xs font-mono text-secondary max-w-[220px]">
+                              <BankLogo bankName={o.payment_method} size={15} />
                               <span className="truncate">{o.payment_method}</span>
                             </span>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-white font-semibold">
+                        <td className="py-3.5 px-4 text-right font-mono tabular-nums text-sm text-white font-semibold whitespace-nowrap">
                           <span className="inline-flex items-center justify-end gap-1.5">
-                            <CryptoIcon asset={o.asset} size={13} />
+                            <CryptoIcon asset={o.asset} size={15} />
                             <span>{o.crypto_amount.toFixed(2)} {o.asset}</span>
                           </span>
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-300">
-                          <div>Bs. {o.unit_price.toFixed(2)}</div>
+                        <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-200 whitespace-nowrap">
+                          <div className="text-sm font-medium">Bs. {o.unit_price.toFixed(2)}</div>
                           {o.fee_crypto > 0 &&
                             o.effective_unit_price &&
                             Math.abs(o.effective_unit_price - o.unit_price) > 0.005 && (
-                              <div className="text-[10px] text-primary">
+                              <div className="text-xs text-primary mt-0.5">
                                 Efec. Bs. {o.effective_unit_price.toFixed(2)}
                               </div>
                             )}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-white font-semibold">
+                        <td className="py-3.5 px-4 text-right font-mono tabular-nums text-sm text-white font-bold whitespace-nowrap">
                           Bs.{" "}
                           {o.fiat_amount.toLocaleString("es-VE", {
                             minimumFractionDigits: 2,
                             maximumFractionDigits: 2,
                           })}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-secondary">
+                        <td className="py-3.5 px-4 text-right font-mono tabular-nums text-[13px] font-medium text-secondary whitespace-nowrap">
                           {o.bcv_rate > 0 ? `Bs. ${o.bcv_rate.toFixed(2)}` : "--"}
                         </td>
-                        <td className="py-3 px-4 text-right font-mono tabular-nums text-slate-400">
-                          <div>
+                        <td className="py-3.5 px-4 text-right font-mono tabular-nums text-slate-300 whitespace-nowrap">
+                          <div className="text-[13px]">
                             {o.fee_crypto > 0
-                              ? `${o.fee_crypto.toFixed(3)} USDT`
+                              ? `${o.fee_crypto.toFixed(3)} ${o.asset}`
                               : `Bs. ${o.fee_fiat.toFixed(2)}`}
                           </div>
                           <div
-                            className={`text-[10px] ${
-                              o.bank_reconciled ? "text-tertiary" : "text-slate-500"
+                            className={`text-xs mt-0.5 ${
+                              o.bank_reconciled ? "text-tertiary" : "text-slate-400"
                             }`}
                           >
                             {o.bank_reconciled
@@ -1810,13 +1896,13 @@ export default function OrdersPage() {
                               : "Sin conciliar"}
                           </div>
                         </td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3.5 px-4 text-right whitespace-nowrap">
                           <span
-                            className={`px-2 py-0.5 rounded text-[10px] font-mono ${
+                            className={`px-2.5 py-1 rounded text-[11px] font-mono ${
                               o.order_status === "CANCELLED" ||
                               o.order_status === "CANCELLED_BY_SYSTEM"
                                 ? "bg-error/15 text-red-300 border border-error/30"
-                                : "bg-surface-container-high text-slate-300"
+                                : "bg-surface-container-high text-slate-200"
                             }`}
                           >
                             {o.order_status === "COMPLETED"
@@ -1957,6 +2043,342 @@ export default function OrdersPage() {
                 Ir a Contabilidad
               </Link>
             </div>
+          </div>
+        </div>
+      )}
+
+      {showCalcAuditModal && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Auditoría cronológica PEPS FIFO y Comisiones"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-2 sm:p-4"
+        >
+          <div className="w-[96vw] max-w-[1440px] max-h-[92vh] flex flex-col rounded-2xl bg-[#10141d] border border-[#2a3345] shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 border-b border-[#1e2430] flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base sm:text-lg font-bold text-white">
+                  Auditoría Cronológica PEPS / FIFO y Acumulado de Comisiones
+                </h3>
+                <p className="text-xs text-slate-300 mt-1 max-w-4xl">
+                  Muestra paso a paso el saldo FIFO que venía en cola (lleva), lo que agrega o consume cada orden/movimiento, el saldo resultante, la ganancia PEPS acumulada y las comisiones acumuladas (Binance 5.1.02 + Banco 5.2.01).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!calcAuditData || calcAuditData.total_filtered === 0}
+                  onClick={() => {
+                    void downloadOrdersAuditCsv(buildOrdersAuditParams(1)).catch((err: any) =>
+                      setFeedback({
+                        type: "error",
+                        text: err.message || "Error al exportar CSV del auditor.",
+                      })
+                    );
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-surface-container-high border border-[#324055] text-xs font-mono text-slate-100 hover:border-slate-400 disabled:opacity-40 cursor-pointer"
+                >
+                  CSV Contador
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCalcAuditModal(false)}
+                  aria-label="Cerrar auditor PEPS y comisiones"
+                  className="text-slate-400 hover:text-white text-base px-2.5 py-1 rounded-lg hover:bg-surface-container cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            {calcAuditData && (
+              <div className="px-5 py-3 bg-surface-container/60 border-b border-[#1e2430] flex flex-wrap items-center gap-x-5 gap-y-2 text-xs font-mono tabular-nums">
+                <span className="text-slate-300">
+                  Alcance: <strong className="text-white">{calcAuditData.summary.period_scope}</strong> ({calcAuditData.summary.cost_method})
+                </span>
+                <span className="text-slate-300">
+                  Eventos: <strong className="text-white">{calcAuditData.total_filtered}</strong> ({calcAuditData.summary.total_orders_in_scope} órd. / {calcAuditData.summary.total_movements_in_scope} movs.)
+                </span>
+                <span className="text-tertiary">
+                  PEPS Acum.:{" "}
+                  <strong>
+                    Bs. {calcAuditData.summary.scoped_gross_peps_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </strong>
+                </span>
+                <span className="text-primary">
+                  Com. Binance Acum.:{" "}
+                  <strong>{calcAuditData.summary.scoped_binance_fees_crypto.toFixed(4)} USDT</strong>
+                </span>
+                <span className="text-slate-200">
+                  Deducibles (5.1.02 + 5.2.01):{" "}
+                  <strong>
+                    Bs. {calcAuditData.summary.scoped_deductible_fees_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </strong>
+                </span>
+                <span className="text-white">
+                  Utilidad Neta:{" "}
+                  <strong className={calcAuditData.summary.scoped_net_profit_ves >= 0 ? "text-tertiary" : "text-red-300"}>
+                    Bs. {calcAuditData.summary.scoped_net_profit_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  </strong>
+                </span>
+                {calcAuditData.summary.scoped_uncovered_crypto > 1e-6 && (
+                  <span className="text-amber-300">
+                    Sin lote base: <strong>{calcAuditData.summary.scoped_uncovered_crypto.toFixed(4)} USDT</strong>
+                  </span>
+                )}
+                <span className="text-secondary">
+                  FIFO cierre:{" "}
+                  <strong>
+                    {calcAuditData.summary.closing_fifo_qty.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
+                  </strong>
+                </span>
+              </div>
+            )}
+
+            {/* Filtros del Auditor */}
+            <div className="px-5 py-3 bg-[#0d1119] border-b border-[#1e2430] flex flex-wrap items-center gap-2.5 text-xs font-mono">
+              <input
+                type="text"
+                value={calcAuditQuery}
+                onChange={(e) => setCalcAuditQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void loadOrdersAuditModal(1);
+                }}
+                placeholder="Buscar #orden, txid, contraparte o banco…"
+                aria-label="Buscar en auditoría PEPS"
+                className="w-full sm:w-64 px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-[#2a3345] text-xs text-white placeholder:text-slate-500"
+              />
+              <select
+                aria-label="Filtrar auditor por tipo de evento"
+                value={calcAuditEventKind}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setCalcAuditEventKind(v);
+                  void loadOrdersAuditModal(1, v, calcAuditStatus, calcAuditSortOrder, calcAuditQuery);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#2a3345] text-xs text-slate-100"
+              >
+                <option value="ALL">Tipo: Todos</option>
+                <option value="BUY">Compras P2P (Agregan FIFO)</option>
+                <option value="SELL">Ventas P2P (Consumen PEPS)</option>
+                <option value="DEPOSIT">Depósitos / Convert IN</option>
+                <option value="WITHDRAWAL">Retiros / Salidas</option>
+              </select>
+              <select
+                aria-label="Filtrar auditor por estado PEPS"
+                value={calcAuditStatus}
+                onChange={(e) => {
+                  const v = e.target.value;
+                  setCalcAuditStatus(v);
+                  void loadOrdersAuditModal(1, calcAuditEventKind, v, calcAuditSortOrder, calcAuditQuery);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#2a3345] text-xs text-slate-100"
+              >
+                <option value="ALL">Estado PEPS: Todos</option>
+                <option value="SIN_COSTO_PEPS">Sin costo base (Faltante)</option>
+                <option value="LOTE_ENVEJECIDO">Lote envejecido (≥30d)</option>
+                <option value="MARGEN_NEGATIVO">Ganancia negativa</option>
+                <option value="OK">Cuadrado / OK</option>
+              </select>
+              <select
+                aria-label="Orden cronológico del auditor"
+                value={calcAuditSortOrder}
+                onChange={(e) => {
+                  const v = e.target.value as "asc" | "desc";
+                  setCalcAuditSortOrder(v);
+                  void loadOrdersAuditModal(1, calcAuditEventKind, calcAuditStatus, v, calcAuditQuery);
+                }}
+                className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-[#2a3345] text-xs text-slate-100"
+              >
+                <option value="desc">Orden: Más recientes primero</option>
+                <option value="asc">Orden: Cronológico (1 → N)</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => void loadOrdersAuditModal(1)}
+                className="px-3 py-1.5 rounded-lg bg-primary-container text-on-primary text-xs font-bold cursor-pointer"
+              >
+                Aplicar
+              </button>
+              {(calcAuditEventKind !== "ALL" || calcAuditStatus !== "ALL" || calcAuditQuery.trim() !== "") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCalcAuditEventKind("ALL");
+                    setCalcAuditStatus("ALL");
+                    setCalcAuditQuery("");
+                    void loadOrdersAuditModal(1, "ALL", "ALL", calcAuditSortOrder, "");
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-surface-container border border-[#324055] text-xs text-slate-200 hover:text-white cursor-pointer"
+                >
+                  Limpiar
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-auto p-4 sm:p-5">
+              {loadingCalcAudit ? (
+                <div className="py-16 text-center text-sm font-mono text-slate-300">
+                  Reconstruyendo cola FIFO cronológica, lotes PEPS y acumulado de comisiones…
+                </div>
+              ) : !calcAuditData || calcAuditData.items.length === 0 ? (
+                <div className="py-16 text-center text-sm font-mono text-slate-400">
+                  No hay registros en este alcance/filtro.
+                </div>
+              ) : (
+                <table className="w-full min-w-[1220px] text-left border-collapse text-xs font-mono tabular-nums">
+                  <thead className="sticky top-0 z-10 bg-[#10141d]">
+                    <tr className="border-b border-[#243044] text-[11px] uppercase tracking-wider text-slate-300">
+                      <th className="py-3 pr-4"># / Fecha VET / BCV</th>
+                      <th className="py-3 pr-4">Operación / Banco</th>
+                      <th className="py-3 pr-4 text-right">FIFO Previo (Lleva)</th>
+                      <th className="py-3 pr-4 text-right">Agrega / Consume (±)</th>
+                      <th className="py-3 pr-4 text-right">FIFO Post. (Queda)</th>
+                      <th className="py-3 pr-4 text-right">PEPS Fila / Acum. PEPS</th>
+                      <th className="py-3 pr-4 text-right">Comisión / Acum. Comis.</th>
+                      <th className="py-3 text-right">Estado</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#1e2430]/80">
+                    {calcAuditData.items.map((r) => {
+                      const isIn = r.delta_qty > 0;
+                      const badgeLabel =
+                        r.event_kind === "BUY"
+                          ? "COMPRA P2P"
+                          : r.event_kind === "SELL"
+                          ? "VENTA P2P"
+                          : r.event_kind === "DEPOSIT"
+                          ? "DEPÓSITO / IN"
+                          : "RETIRO / OUT";
+                      const badgeCls =
+                        r.event_kind === "BUY" || r.event_kind === "DEPOSIT"
+                          ? "bg-tertiary/15 border-tertiary/35 text-tertiary"
+                          : "bg-primary-container/15 border-primary-container/35 text-primary";
+                      const statusBadge =
+                        r.audit_status === "SIN_COSTO_PEPS"
+                          ? { cls: "bg-amber-500/15 border-amber-500/35 text-amber-300", txt: `Sin costo (${r.uncovered_crypto.toFixed(2)})` }
+                          : r.audit_status === "LOTE_ENVEJECIDO"
+                          ? { cls: "bg-amber-500/15 border-amber-500/35 text-amber-200", txt: `Lote ${r.max_lot_age_days.toFixed(0)}d` }
+                          : r.audit_status === "MARGEN_NEGATIVO"
+                          ? { cls: "bg-error/15 border-error/35 text-red-300", txt: "Margen neg." }
+                          : r.audit_status === "MOV_CARGA"
+                          ? { cls: "bg-surface-container-high border-[#2c384b] text-slate-200", txt: "Carga FIFO" }
+                          : r.audit_status === "MOV_SALIDA"
+                          ? { cls: "bg-surface-container-high border-[#2c384b] text-slate-200", txt: "Salida FIFO" }
+                          : { cls: "bg-tertiary/15 border-tertiary/35 text-tertiary", txt: "OK" };
+
+                      return (
+                        <tr key={`${r.seq}-${r.reference}`} className="hover:bg-surface-container/60 transition-colors">
+                          <td className="py-3.5 pr-4 whitespace-nowrap align-top">
+                            <div className="text-sm font-semibold text-white">
+                              #{r.seq} · {r.timestamp_vet}
+                            </div>
+                            <div className="text-xs text-slate-300 mt-0.5">
+                              BCV: Bs. {r.bcv_rate > 0 ? r.bcv_rate.toFixed(2) : "--"} · {r.asset}
+                            </div>
+                          </td>
+                          <td className="py-3.5 pr-4 align-top max-w-[230px]">
+                            <div className="flex items-center gap-2">
+                              <span className={`px-2 py-0.5 rounded border text-[11px] font-bold ${badgeCls}`}>
+                                {badgeLabel}
+                              </span>
+                              <span className="text-xs text-slate-200 truncate">
+                                #{r.reference.slice(-10)}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-300 truncate mt-1">
+                              {r.payment_method} · {r.counterparty}
+                            </div>
+                          </td>
+                          <td className="py-3.5 pr-4 text-right whitespace-nowrap align-top">
+                            <div className="text-sm font-semibold text-slate-100">
+                              {r.fifo_qty_before.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {r.asset}
+                            </div>
+                            <div className="text-xs text-slate-400 mt-0.5">
+                              Bs. {r.fifo_cost_before_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                          </td>
+                          <td className="py-3.5 pr-4 text-right whitespace-nowrap align-top">
+                            <div className={`text-sm font-bold ${isIn ? "text-tertiary" : "text-primary"}`}>
+                              {isIn ? "+" : ""}
+                              {r.delta_qty.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {r.asset}
+                            </div>
+                            <div className="text-xs text-slate-300 mt-0.5">
+                              {r.delta_cost_ves >= 0 ? "+" : ""}Bs.{" "}
+                              {r.delta_cost_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (@ {r.effective_unit_price_ves.toFixed(2)})
+                            </div>
+                          </td>
+                          <td className="py-3.5 pr-4 text-right whitespace-nowrap align-top">
+                            <div className="text-sm font-bold text-white">
+                              {r.fifo_qty_after.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} {r.asset}
+                            </div>
+                            <div className="text-xs text-slate-400 mt-0.5">
+                              Bs. {r.fifo_cost_after_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                          </td>
+                          <td className="py-3.5 pr-4 text-right whitespace-nowrap align-top">
+                            <div className={`text-sm font-semibold ${r.order_gross_peps_ves > 0 ? "text-tertiary" : r.order_gross_peps_ves < 0 ? "text-red-300" : "text-slate-400"}`}>
+                              {r.event_kind === "SELL"
+                                ? `${r.order_gross_peps_ves >= 0 ? "+" : ""}Bs. ${r.order_gross_peps_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+                                : "--"}
+                            </div>
+                            <div className="text-xs text-slate-200 mt-0.5">
+                              Acum. PEPS: Bs. {r.cum_gross_peps_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              Acum. Neta: Bs. {r.cum_net_profit_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                          </td>
+                          <td className="py-3.5 pr-4 text-right whitespace-nowrap align-top">
+                            <div className="text-sm text-primary font-semibold">
+                              {r.fee_binance_crypto > 0 ? `${r.fee_binance_crypto.toFixed(4)} ${r.asset}` : "0.0000"}
+                              {r.fee_bank_ves > 0 ? ` + Bs. ${r.fee_bank_ves.toFixed(2)} bco` : ""}
+                            </div>
+                            <div className="text-xs text-slate-200 mt-0.5">
+                              Acum. Bin: {r.cum_fee_binance_crypto.toFixed(4)} USDT
+                            </div>
+                            <div className="text-[11px] text-slate-400">
+                              Deduc. acum.: Bs. {r.cum_deductible_fees_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </div>
+                          </td>
+                          <td className="py-3.5 text-right whitespace-nowrap align-top">
+                            <span className={`inline-block px-2.5 py-1 rounded-md border text-xs font-semibold ${statusBadge.cls}`}>
+                              {statusBadge.txt}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            {calcAuditData && calcAuditData.total_pages > 1 && (
+              <div className="px-5 py-3 border-t border-[#1e2430] flex items-center justify-between text-xs font-mono text-slate-300">
+                <span>
+                  Página {calcAuditData.page} de {calcAuditData.total_pages} ({calcAuditData.total_filtered} registros)
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={calcAuditPage <= 1 || loadingCalcAudit}
+                    onClick={() => void loadOrdersAuditModal(Math.max(1, calcAuditPage - 1))}
+                    className="px-3 py-1 rounded bg-surface-container border border-[#2a3345] disabled:opacity-40 hover:text-white cursor-pointer"
+                  >
+                    Anterior
+                  </button>
+                  <button
+                    type="button"
+                    disabled={calcAuditPage >= calcAuditData.total_pages || loadingCalcAudit}
+                    onClick={() => void loadOrdersAuditModal(Math.min(calcAuditData.total_pages, calcAuditPage + 1))}
+                    className="px-3 py-1 rounded bg-surface-container border border-[#2a3345] disabled:opacity-40 hover:text-white cursor-pointer"
+                  >
+                    Siguiente
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
