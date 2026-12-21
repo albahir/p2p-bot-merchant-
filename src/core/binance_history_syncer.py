@@ -664,6 +664,7 @@ class BinanceHistorySyncer:
         db: Session,
         user_id: int | None = None,
         only_completed: bool = False,
+        max_rows: int = 200_000,
     ) -> SyncHistoryResult:
         """Parsea e importa órdenes de Binance P2P desde archivos Excel (.xlsx) o CSV descargados por el usuario.
         Respeta la columna real de estado (jamás marca canceladas como COMPLETED), extrae método de pago y comisiones.
@@ -679,7 +680,8 @@ class BinanceHistorySyncer:
         sell_count = 0
         vol_usdt = 0.0
         vol_fiat = 0.0
-        max_rows = 20000
+        max_rows = max(1, int(max_rows))
+        warnings: list[str] = []
 
         try:
             if len(file_bytes) > MAX_ORDERS_UPLOAD_BYTES:
@@ -723,6 +725,11 @@ class BinanceHistorySyncer:
                     df = pd.read_csv(io.BytesIO(file_bytes), sep=";", nrows=max_rows)
 
             col_map = {str(c).strip().lower().replace("_", " "): c for c in df.columns}
+            if len(df) >= max_rows:
+                warnings.append(
+                    f"El archivo alcanzó el límite de {max_rows} filas por carga; "
+                    "si contiene más registros, divídelo por trimestre o semestre."
+                )
 
             def _get_val(
                 row: Any,
@@ -752,7 +759,6 @@ class BinanceHistorySyncer:
                 snap_q = snap_q.filter(FiscalPeriodSnapshot.user_id == user_id)
             sealed_periods: set[str] = {str(r[0]) for r in snap_q.all() if r and r[0]}
             sealed_skipped_periods: set[str] = set()
-            warnings: list[str] = []
 
             def _parse_fee_cell(raw_val: Any, col_label: str, ord_lbl: str) -> tuple[bool, bool, float]:
                 try:

@@ -7,6 +7,7 @@
 - **Entorno Virtual**: `.venv` configurado y verificado con Python 3.13.
 - **Base de Datos**: `p2p_bot.db` (SQLite local) activo y poblado.
 - **Punto de Entrada Central**: `src/main.py` (`P2PBotEngine`).
+- **Fix Importación CSV/Excel 365d (`import_orders_file`)**: Eliminado el truncamiento silencioso a `max_rows = 20000` en `src/core/binance_history_syncer.py` (elevado a `200_000` con advertencia explícita en `warnings` y propagación en `src/api/routes/orders.py`), cubierto por TDD en `tests/unit/test_import_orders_file.py` (`15 passed` + `ruff check`).
 - **Agentes del Sistema (`.github/agents/`)**:
   - `pm.md`: Product Manager.
   - `architect.md`: Arquitecto de Software.

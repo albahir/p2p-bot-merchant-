@@ -2181,7 +2181,7 @@ export default function AccountingPage() {
                   <span>Saldo USDT</span>
                 </div>
                 <div className="mt-0.5 sm:mt-1 text-base sm:text-lg xl:text-xl font-mono font-bold text-white tabular-nums whitespace-nowrap">
-                  {displayedTheoreticalUsdt.toFixed(2)} USDT
+                  {displayedTheoreticalUsdt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} USDT
                 </div>
               </div>
               <div className="w-full sm:w-auto sm:text-right shrink-0">
@@ -2203,13 +2203,13 @@ export default function AccountingPage() {
                 <div className="p-2 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
                   <div className="text-[9px] text-slate-400 uppercase truncate">Compras P2P</div>
                   <div className="text-tertiary font-semibold mt-0.5 truncate">
-                    +{(liveBalance?.inflow_usdt ?? 0).toFixed(2)}
+                    +{(liveBalance?.inflow_usdt ?? 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </div>
                 </div>
                 <div className="p-2 rounded-lg bg-surface-container border border-[#1e2430] min-w-0">
                   <div className="text-[9px] text-slate-400 uppercase truncate">Ventas P2P</div>
                   <div className="text-slate-200 font-semibold mt-0.5 truncate">
-                    -{(liveBalance?.outflow_usdt ?? 0).toFixed(2)}
+                    -{(liveBalance?.outflow_usdt ?? 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </div>
                 </div>
                 <div
@@ -2220,7 +2220,7 @@ export default function AccountingPage() {
                     Pay / Depósitos
                   </div>
                   <div className="text-tertiary font-semibold mt-0.5 truncate">
-                    +{otherInflowUsdt.toFixed(2)}
+                    +{otherInflowUsdt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </div>
                 </div>
                 <div
@@ -2235,7 +2235,7 @@ export default function AccountingPage() {
                       otherOutflowUsdt > 0 ? "text-amber-300" : "text-slate-200"
                     }`}
                   >
-                    -{otherOutflowUsdt.toFixed(2)}
+                    -{otherOutflowUsdt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                   </div>
                 </div>
               </div>
@@ -2254,7 +2254,7 @@ export default function AccountingPage() {
                     </div>
                   </div>
                   <div className="text-xs sm:text-sm font-bold text-amber-300 whitespace-nowrap shrink-0">
-                    -{p2pFeeUsdt.toFixed(4)} USDT
+                    -{p2pFeeUsdt.toLocaleString("es-VE", { minimumFractionDigits: 4, maximumFractionDigits: 4 })} USDT
                   </div>
                 </div>
               )}

@@ -169,3 +169,50 @@ def test_import_orders_file_preserves_fees_on_invalid_or_omitted_cells_and_taker
     assert keep_omit.fee_fiat == 330.0
     assert new_taker.fee_crypto == 0.125
     assert new_taker.fee_fiat == 125.0
+
+
+def test_import_orders_file_handles_over_20000_csv_rows():
+    db = setup_in_memory_db()
+    syncer = BinanceHistorySyncer()
+
+    header = "Order Number,Order Type,Asset,Fiat,Total Price,Quantity,Unit Price,Cummulative Gas Fee,Maker Fee,Taker Fee,Counterparty,Order Status,Created Time"
+    rows = [
+        f"229389801728512{i:05d},Sell,USDT,VES,10000,950.0,10.52,,0.02,,TestUser,Completed,2026-10-01 10:18:42"
+        for i in range(20050)
+    ]
+    csv_bytes = ("\n".join([header, *rows])).encode("utf-8")
+
+    res = syncer.import_orders_file(
+        file_bytes=csv_bytes,
+        filename="orders_365d.csv",
+        db=db,
+        user_id=3,
+        only_completed=True,
+    )
+
+    assert res.success is True
+    assert res.orders_inserted == 20050
+
+
+def test_import_orders_file_warns_when_hitting_max_rows():
+    db = setup_in_memory_db()
+    syncer = BinanceHistorySyncer()
+
+    header = "Order Number,Order Type,Asset,Fiat,Total Price,Quantity,Unit Price,Order Status,Created Time"
+    rows = [
+        f"ORD-CAP-{i:03d},Buy,USDT,VES,10000,950.0,10.52,Completed,2026-10-01 10:18:42"
+        for i in range(7)
+    ]
+    csv_bytes = ("\n".join([header, *rows])).encode("utf-8")
+
+    res = syncer.import_orders_file(
+        file_bytes=csv_bytes,
+        filename="orders_cap.csv",
+        db=db,
+        max_rows=5,
+    )
+
+    assert res.success is True
+    assert res.orders_inserted == 5
+    assert any("límite" in w.lower() for w in res.warnings)
+
