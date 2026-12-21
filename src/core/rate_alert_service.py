@@ -310,16 +310,20 @@ class RateAlertService:
                         )
                     )
                 # 2. Garantizar que el día hábil vigente en curso también tenga su registro en BD
-                existing_today = repo.get_rate_by_date(effective_today)
-                if existing_today is None:
-                    repo.upsert_rate(
-                        BCVRateHistory(
-                            fecha_valor=effective_today,
-                            usd_rate=usd_rate,
-                            eur_rate=eur_rate,
-                            source="bcv_official",
+                #    SOLO si la tasa publicada no corresponde a una Fecha Valor futura (ej. lunes bancario o tarde previa);
+                #    si parsed_date > effective_today, nunca copiar la tasa futura sobre effective_today.
+                is_future_rate = parsed_date is not None and parsed_date > effective_today
+                if not is_future_rate:
+                    existing_today = repo.get_rate_by_date(effective_today)
+                    if existing_today is None:
+                        repo.upsert_rate(
+                            BCVRateHistory(
+                                fecha_valor=effective_today,
+                                usd_rate=usd_rate,
+                                eur_rate=eur_rate,
+                                source="bcv_official",
+                            )
                         )
-                    )
             finally:
                 db.close()
         except (SQLAlchemyError, ValueError, KeyError, OSError, RuntimeError, ImportError) as e:

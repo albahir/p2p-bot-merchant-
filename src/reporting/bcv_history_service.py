@@ -276,7 +276,13 @@ class BCVHistoryService:
             if live_val > 0:
                 return live_val
 
-        # 4. Última tasa disponible en el sistema
+        # 4. Si la fecha es anterior al primer registro histórico (ej. 2026-01-01 feriado antes del 2026-01-02),
+        #    usar la tasa más antigua disponible en el histórico en lugar de la más reciente de fin de año.
+        earliest = self.repo.get_earliest_rate()
+        if earliest and earliest.fecha_valor and target_date < earliest.fecha_valor and earliest.usd_rate > 0:
+            return float(earliest.usd_rate)
+
+        # 5. Última tasa disponible en el sistema
         latest = self.repo.get_latest_rate()
         if latest and latest.usd_rate > 0:
             return float(latest.usd_rate)

@@ -756,6 +756,14 @@ class BCVHistoryRepository:
             .first()
         )
 
+    def get_earliest_rate(self) -> BCVRateHistory | None:
+        """Retorna la tasa histórica más antigua registrada en el sistema."""
+        return (
+            self.db.query(BCVRateHistory)
+            .order_by(BCVRateHistory.fecha_valor.asc())
+            .first()
+        )
+
 
 class JournalEntryRepository:
     """Gestor de asientos contables del Libro Diario con trazabilidad y encadenamiento criptográfico."""

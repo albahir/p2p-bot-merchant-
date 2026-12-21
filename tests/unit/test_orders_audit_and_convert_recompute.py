@@ -350,3 +350,56 @@ def test_foreign_fiat_cop_order_does_not_inflate_ves_revenue_or_fifo_profit() ->
     # CSV es_VE (sep=';') debe usar coma decimal
     assert "940,0000" in csv_resp.text
 
+
+def test_rate_alert_service_does_not_overwrite_holiday_with_future_fecha_valor(monkeypatch) -> None:
+    """En lunes bancario/feriado, RateAlertService no debe copiar la tasa futura (Martes) sobre la fecha de hoy."""
+    from datetime import date, timezone
+
+    from src.core.rate_alert_service import RateAlertService
+    from src.data.models import BCVRateHistory
+
+    db = _make_session()
+    # Simula hoy = Lunes 2026-12-14 09:00 VET (lunes bancario) y BCV publicando Fecha Valor Martes 2026-12-15
+    vet_tz = timezone(timedelta(hours=-4))
+    fake_now = datetime(2026, 12, 14, 9, 0, 0, tzinfo=vet_tz)
+
+    class FakeDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return fake_now if tz is not None else fake_now.replace(tzinfo=None)
+
+    monkeypatch.setattr("src.data.database.SessionLocal", lambda: db)
+    monkeypatch.setattr("datetime.datetime", FakeDateTime)
+
+    # Evitar que db.close() cierre la sesión en memoria antes de inspeccionarla
+    orig_close = db.close
+    db.close = lambda: None  # type: ignore[method-assign]
+    try:
+        svc = RateAlertService()
+        svc._persist_bcv_to_history_db(
+            usd_rate=939.5581,
+            eur_rate=1013.58,
+            fecha_valor_str="Martes, 15 Diciembre 2026",
+        )
+    finally:
+        db.close = orig_close  # type: ignore[method-assign]
+
+    row_15 = db.query(BCVRateHistory).filter(BCVRateHistory.fecha_valor == date(2026, 12, 15)).first()
+    row_14 = db.query(BCVRateHistory).filter(BCVRateHistory.fecha_valor == date(2026, 12, 14)).first()
+    assert row_15 is not None and abs(float(row_15.usd_rate) - 939.5581) < 1e-4
+    assert row_14 is None
+
+
+def test_bcv_history_uses_earliest_rate_for_jan1_holiday_instead_of_latest_december() -> None:
+    """Para 2026-01-01 (feriado previo al primer registro 2026-01-02), debe usar 301.3709 y no la tasa de diciembre (~947)."""
+    from datetime import date
+
+    from src.reporting.bcv_history_service import BCVHistoryService
+
+    db = _make_session()
+    svc = BCVHistoryService(db, auto_commit=True)
+    rate_jan1 = svc.get_rate_for_date(date(2026, 1, 1))
+    assert abs(rate_jan1 - 301.3709) < 0.01
+
+
+
