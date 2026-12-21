@@ -947,22 +947,48 @@ export async function uploadOrdersFile(file: File): Promise<any> {
   const headers: Record<string, string> = {};
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
-  const res = await fetch(`${getApiBaseUrl()}/api/orders/upload`, {
+  const startRes = await fetch(`${getApiBaseUrl()}/api/orders/upload/jobs`, {
     method: "POST",
     headers,
     body: formData,
   });
-  if (!res.ok) {
+  if (!startRes.ok) {
     let detail = "Error al subir archivo de órdenes";
     try {
-      const errJson = await res.json();
+      const errJson = await startRes.json();
       detail = formatApiErrorDetail(errJson.detail, detail);
     } catch {
       // Ignorar fallo de parseo JSON
     }
     throw new Error(detail);
   }
-  return res.json();
+  const started = (await startRes.json()) as { job_id: string };
+  const deadline = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 900));
+    const statusRes = await fetch(`${getApiBaseUrl()}/api/orders/upload/jobs/${encodeURIComponent(started.job_id)}`, {
+      method: "GET",
+      headers,
+    });
+    if (!statusRes.ok) {
+      let detail = "Error consultando progreso de importación";
+      try {
+        const errJson = await statusRes.json();
+        detail = formatApiErrorDetail(errJson.detail, detail);
+      } catch {
+        // Ignorar
+      }
+      throw new Error(detail);
+    }
+    const job = (await statusRes.json()) as { status: string; error?: string | null; result?: any };
+    if (job.status === "COMPLETED" && job.result) {
+      return job.result;
+    }
+    if (job.status === "FAILED") {
+      throw new Error(job.error || "No se pudo procesar el archivo de órdenes.");
+    }
+  }
+  throw new Error("La importación del archivo excedió el tiempo de espera.");
 }
 
 export async function downloadOrdersExport(

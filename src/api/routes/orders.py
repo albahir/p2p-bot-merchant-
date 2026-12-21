@@ -569,6 +569,36 @@ def get_sync_binance_orders_job(
         )
 
 
+def _build_upload_orders_response(result: Any) -> SyncOrdersResponse:
+    parts = [f"Archivo importado: {result.orders_inserted} órdenes completadas nuevas"]
+    if result.orders_updated > 0:
+        parts.append(f"{result.orders_updated} actualizadas")
+    if result.orders_existing > 0:
+        parts.append(f"{result.orders_existing} ya existentes")
+    if result.cancelled_skipped > 0:
+        parts.append(f"{result.cancelled_skipped} canceladas omitidas automáticamente")
+    if result.reconciled_vouchers > 0:
+        parts.append(f"{result.reconciled_vouchers} comprobante(s) auto-conciliado(s)")
+    if result.warnings:
+        parts.extend(result.warnings)
+
+    return SyncOrdersResponse(
+        success=True,
+        total_fetched=result.total_fetched,
+        orders_inserted=result.orders_inserted,
+        orders_existing=result.orders_existing,
+        orders_updated=result.orders_updated,
+        cancelled_skipped=result.cancelled_skipped,
+        reconciled_vouchers=result.reconciled_vouchers,
+        buy_orders=result.buy_orders,
+        sell_orders=result.sell_orders,
+        total_volume_usdt=result.total_volume_usdt,
+        total_volume_fiat=result.total_volume_fiat,
+        warnings=list(result.warnings or []),
+        message=", ".join(parts) + ".",
+    )
+
+
 @router.post("/upload", response_model=SyncOrdersResponse)
 def upload_orders_file(
     file: Annotated[UploadFile, File()],
@@ -600,32 +630,88 @@ def upload_orders_file(
 
         invalidate_ledger_cache(uid)
 
-    parts = [f"Archivo importado: {result.orders_inserted} órdenes completadas nuevas"]
-    if result.orders_updated > 0:
-        parts.append(f"{result.orders_updated} actualizadas")
-    if result.orders_existing > 0:
-        parts.append(f"{result.orders_existing} ya existentes")
-    if result.cancelled_skipped > 0:
-        parts.append(f"{result.cancelled_skipped} canceladas omitidas automáticamente")
-    if result.reconciled_vouchers > 0:
-        parts.append(f"{result.reconciled_vouchers} comprobante(s) auto-conciliado(s)")
-    if result.warnings:
-        parts.extend(result.warnings)
+    return _build_upload_orders_response(result)
 
-    return SyncOrdersResponse(
-        success=True,
-        total_fetched=result.total_fetched,
-        orders_inserted=result.orders_inserted,
-        orders_existing=result.orders_existing,
-        orders_updated=result.orders_updated,
-        cancelled_skipped=result.cancelled_skipped,
-        reconciled_vouchers=result.reconciled_vouchers,
-        buy_orders=result.buy_orders,
-        sell_orders=result.sell_orders,
-        total_volume_usdt=result.total_volume_usdt,
-        total_volume_fiat=result.total_volume_fiat,
-        message=", ".join(parts) + ".",
-    )
+
+@router.post("/upload/jobs", response_model=SyncOrdersJobStartResponse)
+def start_upload_orders_job(
+    file: Annotated[UploadFile, File()],
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    only_completed: bool = Query(default=True, description="Omitir órdenes canceladas al importar el archivo"),
+) -> SyncOrdersJobStartResponse:
+    """Inicia la importación de CSV/Excel de órdenes en hilo de segundo plano (inmune a HTTP 502/524)."""
+    content = read_upload_bounded(file, MAX_ORDERS_UPLOAD_BYTES)
+    fname = file.filename or "orders.csv"
+    uid = int(current_user.id) if current_user and current_user.id is not None else None
+
+    job_id = secrets.token_urlsafe(16)
+    now_ts = time.monotonic()
+    with _ORDER_SYNC_JOBS_LOCK:
+        _prune_order_sync_jobs(now_ts)
+        _ORDER_SYNC_JOBS[job_id] = {
+            "user_id": uid,
+            "status": "PENDING",
+            "stage": "Procesando archivo de órdenes",
+            "error": None,
+            "result": None,
+            "updated_at": now_ts,
+        }
+
+    session_factory = sessionmaker(bind=db.get_bind(), autocommit=False, autoflush=False)
+
+    def _worker() -> None:
+        bg_db = session_factory()
+        try:
+            with _ORDER_SYNC_JOBS_LOCK:
+                if job_id in _ORDER_SYNC_JOBS:
+                    _ORDER_SYNC_JOBS[job_id]["status"] = "RUNNING"
+                    _ORDER_SYNC_JOBS[job_id]["updated_at"] = time.monotonic()
+            result = BinanceHistorySyncer().import_orders_file(
+                file_bytes=content,
+                filename=fname,
+                db=bg_db,
+                user_id=uid,
+                only_completed=only_completed,
+            )
+            if not result.success:
+                with _ORDER_SYNC_JOBS_LOCK:
+                    if job_id in _ORDER_SYNC_JOBS:
+                        _ORDER_SYNC_JOBS[job_id]["status"] = "FAILED"
+                        _ORDER_SYNC_JOBS[job_id]["error"] = result.error_message or "Error procesando archivo de órdenes."
+                        _ORDER_SYNC_JOBS[job_id]["updated_at"] = time.monotonic()
+                return
+            if uid is not None:
+                from src.api.routes.accounting import invalidate_ledger_cache
+
+                invalidate_ledger_cache(uid)
+            resp = _build_upload_orders_response(result)
+            with _ORDER_SYNC_JOBS_LOCK:
+                if job_id in _ORDER_SYNC_JOBS:
+                    _ORDER_SYNC_JOBS[job_id]["status"] = "COMPLETED"
+                    _ORDER_SYNC_JOBS[job_id]["stage"] = "Completado"
+                    _ORDER_SYNC_JOBS[job_id]["result"] = resp
+                    _ORDER_SYNC_JOBS[job_id]["updated_at"] = time.monotonic()
+        except Exception as exc:  # noqa: BLE001
+            with _ORDER_SYNC_JOBS_LOCK:
+                if job_id in _ORDER_SYNC_JOBS:
+                    _ORDER_SYNC_JOBS[job_id]["status"] = "FAILED"
+                    _ORDER_SYNC_JOBS[job_id]["error"] = str(exc) or "Error importando archivo de órdenes."
+                    _ORDER_SYNC_JOBS[job_id]["updated_at"] = time.monotonic()
+        finally:
+            bg_db.close()
+
+    threading.Thread(target=_worker, name=f"order-upload-{job_id[:8]}", daemon=True).start()
+    return SyncOrdersJobStartResponse(job_id=job_id, status="PENDING")
+
+
+@router.get("/upload/jobs/{job_id}", response_model=SyncOrdersJobStatusResponse)
+def get_upload_orders_job(
+    job_id: str,
+    current_user: Annotated[User, Depends(require_trader)],
+) -> SyncOrdersJobStatusResponse:
+    """Consulta el estado de un trabajo de importación CSV/Excel de órdenes."""
+    return get_sync_binance_orders_job(job_id=job_id, current_user=current_user)
 
 
 

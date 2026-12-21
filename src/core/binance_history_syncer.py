@@ -10,6 +10,7 @@ import json
 import logging
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_EVEN, Decimal
@@ -763,28 +764,61 @@ class BinanceHistorySyncer:
                 except (ValueError, UnicodeDecodeError, OSError):
                     df = pd.read_csv(io.BytesIO(file_bytes), sep=";", nrows=eff_max_rows)
 
-            col_map = {str(c).strip().lower().replace("_", " "): c for c in df.columns}
+            col_map = {str(c).strip().lower().replace("_", " "): i for i, c in enumerate(df.columns)}
             if eff_max_rows is not None and len(df) >= eff_max_rows:
                 warnings.append(
                     f"El archivo alcanzó el límite de {eff_max_rows} filas por carga; "
                     "si contiene más registros, divídelo por trimestre o semestre."
                 )
 
-            def _get_val(
-                row: Any,
+            def _resolve_col_idx(
                 *keys: str,
                 exclude_tokens: tuple[str, ...] = (),
-            ) -> Any:
+            ) -> int | None:
                 for k in keys:
                     if k in col_map:
-                        return row[col_map[k]]
+                        return col_map[k]
                 for k in keys:
-                    for c_clean, c_orig in col_map.items():
+                    for c_clean, c_idx in col_map.items():
                         if exclude_tokens and any(tok in c_clean for tok in exclude_tokens):
                             continue
                         if k in c_clean:
-                            return row[c_orig]
+                            return c_idx
                 return None
+
+            idx_order_num = _resolve_col_idx(
+                "order number",
+                "order no",
+                "número de pedido",
+                "numero de pedido",
+                "número de orden",
+                "numero de orden",
+                "nº de orden",
+                "orden",
+            )
+            idx_status = _resolve_col_idx("order status", "status", "estado")
+            idx_trade_type = _resolve_col_idx("order type", "trade type", "tipo de orden", "type", "tipo")
+            idx_asset = _resolve_col_idx("asset", "crypto", "cripto", "criptomoneda", "activo")
+            idx_fiat = _resolve_col_idx("fiat", "moneda fiat", "fiat currency", "tipo de fiat")
+            idx_fiat_amt = _resolve_col_idx("total price", "total fiat", "monto fiat", "monto total", "precio total", "total")
+            idx_crypto_amt = _resolve_col_idx("quantity", "amount", "cantidad cripto", "cantidad")
+            idx_unit_price = _resolve_col_idx("unit price", "precio unitario", "price", "precio")
+            idx_maker_fee = _resolve_col_idx("maker fee", "tarifa de creador", "comisión maker", "comision maker")
+            idx_taker_fee = _resolve_col_idx("taker fee", "comisión de tomador", "comision de tomador", "comisión taker")
+            idx_generic_fee = _resolve_col_idx(
+                "comisión cripto",
+                "comision cripto",
+                "commission",
+                "fee",
+                exclude_tokens=("maker", "taker", "creador", "tomador", "fiat"),
+            )
+            idx_role = _resolve_col_idx("advertisementrole", "rol", "role", "tu rol", "your role")
+            idx_cp = _resolve_col_idx("counterparty", "contraparte", "counterpart", "usuario")
+            idx_pm = _resolve_col_idx("payment method", "método de pago", "metodo de pago", "pay method")
+            idx_time = _resolve_col_idx("created time", "create time", "hora de creación", "hora de creacion", "fecha", "fecha/hora", "date")
+
+            def _cell(row_tup: tuple[Any, ...], idx: int | None) -> Any:
+                return row_tup[idx] if idx is not None else None
 
             from src.reporting.bcv_history_service import BCVHistoryService
 
@@ -821,18 +855,10 @@ class BinanceHistorySyncer:
             parsed_items: list[tuple[Order, bool, str]] = []
             parsed_nums: list[str] = []
 
-            for _, row in df.iterrows():
-                order_num = _get_val(
-                    row,
-                    "order number",
-                    "order no",
-                    "número de pedido",
-                    "numero de pedido",
-                    "número de orden",
-                    "numero de orden",
-                    "nº de orden",
-                    "orden",
-                )
+            for row_idx, row in enumerate(df.itertuples(index=False, name=None)):
+                if row_idx > 0 and (row_idx % 2000) == 0:
+                    time.sleep(0)
+                order_num = _cell(row, idx_order_num)
                 if not order_num or pd.isna(order_num):
                     continue
 
@@ -840,7 +866,7 @@ class BinanceHistorySyncer:
                 if not order_num or "no hay datos" in order_num.lower():
                     continue
 
-                raw_status = _get_val(row, "order status", "status", "estado")
+                raw_status = _cell(row, idx_status)
                 norm_status = self._normalize_order_status(raw_status)
 
                 if only_completed and norm_status != "COMPLETED":
@@ -848,45 +874,29 @@ class BinanceHistorySyncer:
                         cancelled_skipped += 1
                     continue
 
-                t_type_raw = str(_get_val(row, "order type", "trade type", "tipo de orden", "type", "tipo") or "BUY").upper()
+                t_type_raw = str(_cell(row, idx_trade_type) or "BUY").upper()
                 trade_type = "SELL" if "SELL" in t_type_raw or "VENTA" in t_type_raw else "BUY"
 
-                asset = str(_get_val(row, "asset", "crypto", "cripto", "criptomoneda", "activo") or "USDT").strip().upper()
-                fiat = str(_get_val(row, "fiat", "moneda fiat", "fiat currency", "tipo de fiat") or "VES").strip().upper()
+                asset = str(_cell(row, idx_asset) or "USDT").strip().upper()
+                fiat = str(_cell(row, idx_fiat) or "VES").strip().upper()
 
-                fiat_amt = self._parse_numeric_cell(
-                    _get_val(row, "total price", "total fiat", "monto fiat", "monto total", "precio total", "total"),
-                    0.0,
-                )
-                crypto_amt = self._parse_numeric_cell(
-                    _get_val(row, "quantity", "amount", "cantidad cripto", "cantidad"),
-                    0.0,
-                )
-                unit_price = self._parse_numeric_cell(
-                    _get_val(row, "unit price", "precio unitario", "price", "precio"),
-                    0.0,
-                )
+                fiat_amt = self._parse_numeric_cell(_cell(row, idx_fiat_amt), 0.0)
+                crypto_amt = self._parse_numeric_cell(_cell(row, idx_crypto_amt), 0.0)
+                unit_price = self._parse_numeric_cell(_cell(row, idx_unit_price), 0.0)
                 if unit_price <= 0.0 and crypto_amt > 0.0:
                     unit_price = fiat_amt / crypto_amt
                 if crypto_amt <= 0.0 and unit_price > 0.0:
                     crypto_amt = fiat_amt / unit_price
 
-                raw_maker_fee = _get_val(row, "maker fee", "tarifa de creador", "comisión maker", "comision maker")
-                raw_taker_fee = _get_val(row, "taker fee", "comisión de tomador", "comision de tomador", "comisión taker")
-                raw_generic_fee = _get_val(
-                    row,
-                    "comisión cripto",
-                    "comision cripto",
-                    "commission",
-                    "fee",
-                    exclude_tokens=("maker", "taker", "creador", "tomador", "fiat"),
-                )
+                raw_maker_fee = _cell(row, idx_maker_fee)
+                raw_taker_fee = _cell(row, idx_taker_fee)
+                raw_generic_fee = _cell(row, idx_generic_fee)
 
                 has_maker, valid_maker, maker_fee = _parse_fee_cell(raw_maker_fee, "maker", order_num)
                 has_taker, valid_taker, taker_fee = _parse_fee_cell(raw_taker_fee, "taker", order_num)
                 has_generic, valid_generic, generic_fee = _parse_fee_cell(raw_generic_fee, "genérica", order_num)
 
-                raw_role = _get_val(row, "advertisementrole", "rol", "role", "tu rol", "your role")
+                raw_role = _cell(row, idx_role)
                 role_str = "" if (raw_role is None or pd.isna(raw_role)) else str(raw_role).strip().upper()
                 if "MAKER" in role_str or "CREADOR" in role_str:
                     fee_ok = valid_maker and (has_maker or valid_generic)
@@ -921,19 +931,26 @@ class BinanceHistorySyncer:
                     else 0.0
                 )
 
-                raw_cp = _get_val(row, "counterparty", "contraparte", "counterpart", "usuario")
+                raw_cp = _cell(row, idx_cp)
                 counterparty = "" if (raw_cp is None or pd.isna(raw_cp)) else str(raw_cp).strip()[:100]
 
-                raw_pm = _get_val(row, "payment method", "método de pago", "metodo de pago", "pay method")
+                raw_pm = _cell(row, idx_pm)
                 payment_method = (
                     None
                     if (raw_pm is None or pd.isna(raw_pm) or not str(raw_pm).strip())
                     else str(raw_pm).strip()[:50]
                 )
 
-                time_val = _get_val(row, "created time", "create time", "hora de creación", "hora de creacion", "fecha", "fecha/hora", "date")
+                time_val = _cell(row, idx_time)
                 try:
-                    created_dt = pd.to_datetime(time_val).to_pydatetime()
+                    if isinstance(time_val, datetime):
+                        created_dt = time_val
+                    else:
+                        t_str = str(time_val).strip()
+                        try:
+                            created_dt = datetime.fromisoformat(t_str)
+                        except ValueError:
+                            created_dt = pd.to_datetime(t_str).to_pydatetime()
                     if created_dt.tzinfo is None:
                         created_dt = created_dt.replace(tzinfo=UTC)
                 except (ValueError, TypeError, OverflowError):
@@ -1012,6 +1029,9 @@ class BinanceHistorySyncer:
                     db.add(order_entity)
                     existing_map[o_num] = order_entity
                     inserted_count += 1
+                    if (inserted_count % 2000) == 0:
+                        db.flush()
+                        time.sleep(0)
 
             db.commit()
 
