@@ -2962,13 +2962,16 @@ def recompute_all_convert_costs(
                     TaxLot(to_amt, new_total_cost, new_total_cost / to_amt)
                 )
 
-    synced_journal_entries = AccountingEngine(db=db, user_id=uid).sync_open_period_convert_entries(
-        resolved_convert_targets,
-        auto_commit=False,
-    )
+    from src.reporting.accounting_engine import get_user_journal_lock
 
-    if updated_pairs > 0 or seeded_rates > 0 or synced_journal_entries:
-        db.commit()
+    with get_user_journal_lock(uid):
+        synced_journal_entries = AccountingEngine(db=db, user_id=uid).sync_open_period_convert_entries(
+            resolved_convert_targets,
+            auto_commit=False,
+        )
+
+        if updated_pairs > 0 or seeded_rates > 0 or synced_journal_entries:
+            db.commit()
     if uid is not None:
         invalidate_ledger_cache(uid)
         invalidate_fiscal_summary_cache(uid)
@@ -4744,4 +4747,239 @@ def get_opening_diagnostic(
         current_initial_usdt=round(float(resolved.initial_usdt or 0.0), 4),
         orders_evaluated=len([o for o in orders if str(o.asset or "").upper() == "USDT"]),
         note=note,
+    )
+
+
+class IntegrityAuditJobStartResponse(BaseModel):
+    job_id: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
+    progress_pct: int = 0
+    stage: str = "Iniciando auditoría integral"
+    result: dict[str, Any] | None = None
+
+
+class IntegrityAuditJobStatusResponse(BaseModel):
+    job_id: str
+    status: Literal["PENDING", "RUNNING", "COMPLETED", "FAILED"]
+    progress_pct: int = 0
+    stage: str = "Iniciando"
+    error: str | None = None
+    result: dict[str, Any] | None = None
+
+
+_INTEGRITY_AUDIT_JOBS: dict[str, dict[str, Any]] = {}
+_INTEGRITY_AUDIT_CACHE: dict[tuple[int, str], tuple[tuple[int, ...], float, dict[str, Any]]] = {}
+_INTEGRITY_AUDIT_LOCK = threading.Lock()
+_INTEGRITY_AUDIT_CACHE_TTL_SECONDS = 300.0
+
+
+def _integrity_audit_fingerprint(db: Session, uid: int) -> tuple[int, ...]:
+    from sqlalchemy import func
+
+    from src.data.models import BCVRateHistory, JournalEntry
+
+    return (
+        int(db.query(func.count(Order.id)).filter(Order.user_id == uid).scalar() or 0),
+        int(db.query(func.count(WalletMovement.id)).filter(WalletMovement.user_id == uid).scalar() or 0),
+        int(db.query(func.count(JournalEntry.id)).filter(JournalEntry.user_id == uid).scalar() or 0),
+        int(db.query(func.count(BankVoucher.id)).filter(BankVoucher.user_id == uid).scalar() or 0),
+        int(db.query(func.count(AccountingPeriodBalance.id)).filter(AccountingPeriodBalance.user_id == uid).scalar() or 0),
+        int(db.query(func.count(FiscalPeriodSnapshot.id)).filter(FiscalPeriodSnapshot.user_id == uid).scalar() or 0),
+        int(db.query(func.count(BCVRateHistory.fecha_valor)).scalar() or 0),
+    )
+
+
+def _prune_integrity_audit_jobs(now_ts: float) -> None:
+    expired = [
+        jid
+        for jid, info in _INTEGRITY_AUDIT_JOBS.items()
+        if (now_ts - float(info.get("updated_at", 0.0))) > _STATEMENT_JOB_TTL_SECONDS
+        or (
+            info.get("delivered_at") is not None
+            and (now_ts - float(info["delivered_at"])) > _STATEMENT_JOB_DELIVERED_TTL_SECONDS
+        )
+    ]
+    for jid in expired:
+        _INTEGRITY_AUDIT_JOBS.pop(jid, None)
+
+
+@router.post("/integrity-audit/jobs", response_model=IntegrityAuditJobStartResponse)
+def start_integrity_audit_job(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    cost_method: Annotated[str, Query(pattern="^(FIFO|AVG|PROMEDIO|WEIGHTED_AVG)$")] = "FIFO",
+    force: bool = Query(default=False),
+) -> IntegrityAuditJobStartResponse:
+    """Lanza la auditoría contable integral en 4 hilos paralelos con singleflight por usuario."""
+    from src.reporting.integrity_audit import run_integrity_audit
+
+    uid = int(current_user.id) if current_user and current_user.id is not None else 0
+    norm_method = "AVG" if cost_method.strip().upper() in ("AVG", "PROMEDIO", "WEIGHTED_AVG") else "FIFO"
+    fp = _integrity_audit_fingerprint(db, uid)
+    now_ts = time.monotonic()
+
+    with _INTEGRITY_AUDIT_LOCK:
+        _prune_integrity_audit_jobs(now_ts)
+        if not force:
+            cached = _INTEGRITY_AUDIT_CACHE.get((uid, norm_method))
+            if cached is not None and cached[0] == fp and (now_ts - cached[1]) <= _INTEGRITY_AUDIT_CACHE_TTL_SECONDS:
+                job_id = secrets.token_urlsafe(12)
+                _INTEGRITY_AUDIT_JOBS[job_id] = {
+                    "user_id": uid,
+                    "cost_method": norm_method,
+                    "status": "COMPLETED",
+                    "progress_pct": 100,
+                    "stage": "Completado (caché)",
+                    "error": None,
+                    "result": cached[2],
+                    "updated_at": now_ts,
+                    "delivered_at": now_ts,
+                }
+                return IntegrityAuditJobStartResponse(
+                    job_id=job_id,
+                    status="COMPLETED",
+                    progress_pct=100,
+                    stage="Completado (caché)",
+                    result=cached[2],
+                )
+
+            for active_jid, active_info in _INTEGRITY_AUDIT_JOBS.items():
+                if (
+                    active_info.get("user_id") == uid
+                    and active_info.get("cost_method") == norm_method
+                    and active_info.get("status") in ("PENDING", "RUNNING")
+                ):
+                    return IntegrityAuditJobStartResponse(
+                        job_id=active_jid,
+                        status=active_info["status"],
+                        progress_pct=int(active_info.get("progress_pct", 0)),
+                        stage=str(active_info.get("stage", "Auditando...")),
+                    )
+
+        job_id = secrets.token_urlsafe(12)
+        _INTEGRITY_AUDIT_JOBS[job_id] = {
+            "user_id": uid,
+            "cost_method": norm_method,
+            "status": "PENDING",
+            "progress_pct": 0,
+            "stage": "Preparando hilos de auditoría contable...",
+            "error": None,
+            "result": None,
+            "updated_at": now_ts,
+        }
+
+    session_factory = sessionmaker(bind=db.get_bind(), autocommit=False, autoflush=False)
+
+    def _on_progress(stage_txt: str, pct: int) -> None:
+        with _INTEGRITY_AUDIT_LOCK:
+            info = _INTEGRITY_AUDIT_JOBS.get(job_id)
+            if info is not None and info.get("status") in ("PENDING", "RUNNING"):
+                info["status"] = "RUNNING"
+                info["stage"] = stage_txt
+                info["progress_pct"] = pct
+                info["updated_at"] = time.monotonic()
+
+    def _coordinator() -> None:
+        try:
+            _on_progress("Ejecutando 4 auditores en paralelo...", 10)
+            report = run_integrity_audit(
+                session_factory=session_factory,
+                user_id=uid,
+                cost_method=norm_method,
+                on_progress=_on_progress,
+            )
+            fin_db = session_factory()
+            try:
+                fin_fp = _integrity_audit_fingerprint(fin_db, uid)
+            finally:
+                fin_db.close()
+            done_ts = time.monotonic()
+            with _INTEGRITY_AUDIT_LOCK:
+                _INTEGRITY_AUDIT_CACHE[(uid, norm_method)] = (fin_fp, done_ts, report)
+                info = _INTEGRITY_AUDIT_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "COMPLETED"
+                    info["progress_pct"] = 100
+                    info["stage"] = "Completado"
+                    info["result"] = report
+                    info["updated_at"] = done_ts
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Error en Auditor Contable Integral (%s): %s", type(exc).__name__, str(exc)[:200])
+            with _INTEGRITY_AUDIT_LOCK:
+                info = _INTEGRITY_AUDIT_JOBS.get(job_id)
+                if info is not None:
+                    info["status"] = "FAILED"
+                    info["stage"] = "Error"
+                    info["error"] = f"Error ejecutando auditoría ({type(exc).__name__}): {str(exc)[:180]}"
+                    info["updated_at"] = time.monotonic()
+
+    threading.Thread(target=_coordinator, name=f"acct-int-audit-{job_id[:8]}", daemon=True).start()
+    return IntegrityAuditJobStartResponse(
+        job_id=job_id,
+        status="PENDING",
+        progress_pct=0,
+        stage="Preparando hilos de auditoría contable...",
+    )
+
+
+@router.get("/integrity-audit/jobs/{job_id}", response_model=IntegrityAuditJobStatusResponse)
+def get_integrity_audit_job(
+    job_id: str,
+    current_user: Annotated[User, Depends(require_trader)],
+) -> IntegrityAuditJobStatusResponse:
+    """Consulta el estado y mini-reporte de una auditoría contable integral en segundo plano."""
+    uid = int(current_user.id) if current_user and current_user.id is not None else 0
+    with _INTEGRITY_AUDIT_LOCK:
+        info = _INTEGRITY_AUDIT_JOBS.get(job_id)
+        if info is None or info.get("user_id") != uid:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Trabajo de auditoría contable no encontrado o expirado.",
+            )
+        if info["status"] in ("COMPLETED", "FAILED") and info.get("delivered_at") is None:
+            info["delivered_at"] = time.monotonic()
+        return IntegrityAuditJobStatusResponse(
+            job_id=job_id,
+            status=info["status"],
+            progress_pct=int(info.get("progress_pct", 0)),
+            stage=str(info.get("stage", "")),
+            error=info.get("error"),
+            result=info.get("result"),
+        )
+
+
+@router.get("/integrity-audit/export")
+def export_integrity_audit_csv(
+    db: Annotated[Session, Depends(get_db)],
+    current_user: Annotated[User, Depends(require_trader)],
+    cost_method: Annotated[str, Query(pattern="^(FIFO|AVG|PROMEDIO|WEIGHTED_AVG)$")] = "FIFO",
+) -> Response:
+    """Exporta en CSV es_VE el mini-reporte de hallazgos y continuidad mes a mes del Auditor Integral."""
+    from src.reporting.integrity_audit import format_integrity_audit_csv, run_integrity_audit
+
+    uid = int(current_user.id) if current_user and current_user.id is not None else 0
+    norm_method = "AVG" if cost_method.strip().upper() in ("AVG", "PROMEDIO", "WEIGHTED_AVG") else "FIFO"
+    fp = _integrity_audit_fingerprint(db, uid)
+    now_ts = time.monotonic()
+
+    report: dict[str, Any] | None = None
+    with _INTEGRITY_AUDIT_LOCK:
+        cached = _INTEGRITY_AUDIT_CACHE.get((uid, norm_method))
+        if cached is not None and cached[0] == fp and (now_ts - cached[1]) <= _INTEGRITY_AUDIT_CACHE_TTL_SECONDS:
+            report = cached[2]
+
+    if report is None:
+        session_factory = sessionmaker(bind=db.get_bind(), autocommit=False, autoflush=False)
+        report = run_integrity_audit(session_factory=session_factory, user_id=uid, cost_method=norm_method)
+        with _INTEGRITY_AUDIT_LOCK:
+            _INTEGRITY_AUDIT_CACHE[(uid, norm_method)] = (fp, time.monotonic(), report)
+
+    csv_bytes = format_integrity_audit_csv(report)
+    return Response(
+        content=csv_bytes,
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="auditoria_contable_integral.csv"',
+            "Content-Type": "text/csv; charset=utf-8",
+        },
     )

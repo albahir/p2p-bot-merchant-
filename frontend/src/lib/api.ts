@@ -2208,6 +2208,134 @@ export async function adjustRetroactiveSellCosts(
   );
 }
 
+export interface IntegrityAuditFinding {
+  severity: "CRITICO" | "ALTO" | "MEDIO" | "INFO";
+  area: string;
+  period: string;
+  title: string;
+  what_failed: string;
+  why_it_happened: string;
+  recommended_action: string;
+  href: string;
+}
+
+export interface IntegrityAuditMonthlyRow {
+  period: string;
+  source: string;
+  has_activity: boolean;
+  initial_usdt: number;
+  closing_usdt: number;
+  continuity_jump_usdt: number;
+  peps_profit_ves: number;
+  ledger_drift_ves: number;
+  pending_count: number;
+  is_closed: boolean;
+  is_manual_opening: boolean;
+  status_flags: string[];
+}
+
+export interface IntegrityAuditReport {
+  user_id: number;
+  cost_method: string;
+  generated_at_vet: string;
+  scorecards: {
+    rates_status: "OK" | "WARN" | "CRITICAL";
+    journal_status: "OK" | "WARN" | "CRITICAL";
+    assets_status: "OK" | "WARN" | "CRITICAL";
+    continuity_status: "OK" | "WARN" | "CRITICAL";
+  };
+  rates_summary: {
+    total_completed_orders: number;
+    orders_zero_bcv: number;
+    orders_bcv_drift: number;
+    non_ves_orders: Record<string, number>;
+    orders_missing_payment_method: number;
+    missing_pm_by_month: Record<string, string>;
+  };
+  journal_summary: {
+    total_rows: number;
+    total_entries: number;
+    total_debit_ves: number;
+    total_credit_ves: number;
+    unbalanced_entries: number;
+    hash_breaks_count: number;
+    missing_order_journal_count: number;
+    cancelled_in_journal_count: number;
+    convert_3101_residual_count: number;
+    convert_3101_residual_ves: number;
+    suspense_accounts: Record<string, number>;
+    vouchers_by_status: Record<string, number>;
+  };
+  assets_summary: {
+    total_movements: number;
+    pending_count: number;
+    pending_by_month_map: Record<string, number>;
+    classified_deposits_zero_cost: number;
+    convert_in_count: number;
+    convert_out_count: number;
+    convert_orphan_count: number;
+  };
+  monthly_continuity: IntegrityAuditMonthlyRow[];
+  sum_monthly_peps_ves: number;
+  fiscal_parity: {
+    fiscal_all_time_peps_ves: number;
+    orders_audit_all_time_peps_ves: number;
+    peps_audit_diff_ves: number;
+    closing_fifo_qty: number;
+    uncovered_crypto_qty: number;
+  };
+  findings: IntegrityAuditFinding[];
+  conclusion_summary: string;
+}
+
+export async function runIntegrityAuditJob(
+  costMethod: string = "FIFO",
+  force: boolean = false,
+  onProgress?: (stage: string, pct: number) => void
+): Promise<IntegrityAuditReport> {
+  const start = await apiRequest<{
+    job_id: string;
+    status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+    progress_pct: number;
+    stage: string;
+    result?: IntegrityAuditReport | null;
+  }>(
+    `/api/accounting/integrity-audit/jobs?cost_method=${encodeURIComponent(costMethod)}&force=${force ? "true" : "false"}`,
+    { method: "POST" }
+  );
+  if (start.status === "COMPLETED" && start.result) {
+    return start.result;
+  }
+  onProgress?.(start.stage || "Iniciando auditoría...", start.progress_pct || 5);
+  const deadline = Date.now() + 90_000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 800));
+    const st = await apiRequest<{
+      job_id: string;
+      status: "PENDING" | "RUNNING" | "COMPLETED" | "FAILED";
+      progress_pct: number;
+      stage: string;
+      error?: string | null;
+      result?: IntegrityAuditReport | null;
+    }>(`/api/accounting/integrity-audit/jobs/${encodeURIComponent(start.job_id)}`, { fresh: true });
+    onProgress?.(st.stage || "Auditando...", st.progress_pct || 0);
+    if (st.status === "COMPLETED" && st.result) {
+      return st.result;
+    }
+    if (st.status === "FAILED") {
+      throw new Error(st.error || "Falló la auditoría contable integral.");
+    }
+  }
+  throw new Error("Tiempo de espera agotado ejecutando la auditoría contable integral.");
+}
+
+export async function downloadIntegrityAuditCsv(costMethod: string = "FIFO"): Promise<void> {
+  await downloadAuthenticatedFile(
+    `/api/accounting/integrity-audit/export?cost_method=${encodeURIComponent(costMethod)}`,
+    "auditoria_contable_integral.csv"
+  );
+}
+
 export type BinanceSyncScope = "month" | "convert_180d" | "convert_prev_180d";
 
 export async function syncBinancePayMovements(

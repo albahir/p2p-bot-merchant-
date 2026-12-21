@@ -8,6 +8,7 @@ así como la consolidación mensual del Libro Mayor con saldos iniciales y final
 import calendar
 import hashlib
 import logging
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
@@ -34,6 +35,20 @@ from src.reporting.islr_calculator import (
 from src.reporting.tax_engine import FIFOCostMethod, TaxLot
 
 logger = logging.getLogger("accounting_engine")
+
+_JOURNAL_LOCKS_GUARD = threading.Lock()
+_JOURNAL_USER_LOCKS: dict[int, threading.RLock] = {}
+
+
+def get_user_journal_lock(user_id: int | None) -> threading.RLock:
+    """Lock reentrante por usuario para serializar numeración y cadena SHA-256 del Libro Diario."""
+    key = int(user_id) if user_id is not None else 0
+    with _JOURNAL_LOCKS_GUARD:
+        lock = _JOURNAL_USER_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _JOURNAL_USER_LOCKS[key] = lock
+        return lock
 
 
 @dataclass
@@ -132,50 +147,51 @@ class AccountingEngine:
         """Persiste líneas balanceadas en el Libro Diario encadenado con SHA-256."""
         if not lines:
             return []
-        eff_entry_num = entry_number if entry_number is not None else self.journal_repo.get_next_entry_number()
-        if prev_hash is not None:
-            current_prev_hash = prev_hash
-        else:
-            last_entry = self.journal_repo.get_last_entry()
-            current_prev_hash = str(last_entry.entry_hash) if last_entry else "0" * 64
+        with get_user_journal_lock(eff_uid):
+            eff_entry_num = entry_number if entry_number is not None else self.journal_repo.get_next_entry_number()
+            if prev_hash is not None:
+                current_prev_hash = prev_hash
+            else:
+                last_entry = self.journal_repo.get_last_entry()
+                current_prev_hash = str(last_entry.entry_hash) if last_entry else "0" * 64
 
-        created: list[JournalEntry] = []
-        for idx, line in enumerate(lines):
-            safe_ref = str(line.get("reference") or default_ref)[:50]
-            safe_acc_name = str(line["account_name"])[:100]
-            debit_val = round(float(line["debit"]), 2)
-            credit_val = round(float(line["credit"]), 2)
-            entry_hash = self._compute_hash(
-                prev_hash=current_prev_hash,
-                entry_number=eff_entry_num,
-                date_time=dt,
-                account_code=str(line["account_code"]),
-                debit=debit_val,
-                credit=credit_val,
-                reference=safe_ref,
-            )
-            entry = JournalEntry(
-                user_id=eff_uid,
-                entry_number=eff_entry_num,
-                date_time=dt,
-                account_code=str(line["account_code"]),
-                account_name=safe_acc_name,
-                debit=debit_val,
-                credit=credit_val,
-                reference=safe_ref,
-                description=str(line["description"]),
-                voucher_id=voucher_id,
-                order_number=order_number,
-                prev_hash=current_prev_hash,
-                entry_hash=entry_hash,
-            )
-            saved = self.journal_repo.create_entry(
-                entry,
-                auto_commit=(auto_commit and idx == len(lines) - 1),
-            )
-            created.append(saved)
-            current_prev_hash = entry_hash
-        return created
+            created: list[JournalEntry] = []
+            for idx, line in enumerate(lines):
+                safe_ref = str(line.get("reference") or default_ref)[:50]
+                safe_acc_name = str(line["account_name"])[:100]
+                debit_val = round(float(line["debit"]), 2)
+                credit_val = round(float(line["credit"]), 2)
+                entry_hash = self._compute_hash(
+                    prev_hash=current_prev_hash,
+                    entry_number=eff_entry_num,
+                    date_time=dt,
+                    account_code=str(line["account_code"]),
+                    debit=debit_val,
+                    credit=credit_val,
+                    reference=safe_ref,
+                )
+                entry = JournalEntry(
+                    user_id=eff_uid,
+                    entry_number=eff_entry_num,
+                    date_time=dt,
+                    account_code=str(line["account_code"]),
+                    account_name=safe_acc_name,
+                    debit=debit_val,
+                    credit=credit_val,
+                    reference=safe_ref,
+                    description=str(line["description"]),
+                    voucher_id=voucher_id,
+                    order_number=order_number,
+                    prev_hash=current_prev_hash,
+                    entry_hash=entry_hash,
+                )
+                saved = self.journal_repo.create_entry(
+                    entry,
+                    auto_commit=(auto_commit and idx == len(lines) - 1),
+                )
+                created.append(saved)
+                current_prev_hash = entry_hash
+            return created
 
     def _load_period_fifo_inputs(
         self,
@@ -588,6 +604,21 @@ class AccountingEngine:
                 if cand_uid is not None:
                     eff_uid = int(cast(int, cand_uid))
                     break
+
+        with get_user_journal_lock(eff_uid):
+            return self._sync_open_period_convert_entries_locked(
+                convert_pairs,
+                eff_uid=eff_uid,
+                auto_commit=auto_commit,
+            )
+
+    def _sync_open_period_convert_entries_locked(
+        self,
+        convert_pairs: list[tuple[WalletMovement, WalletMovement | None, float]],
+        *,
+        eff_uid: int | None,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
 
         snap_q: Any = self.db.query(FiscalPeriodSnapshot.period)
         if eff_uid is not None:
@@ -1036,9 +1067,25 @@ class AccountingEngine:
         auto_commit: bool = True,
     ) -> list[JournalEntry]:
         """Genera asientos faltantes de WalletMovement CLASSIFIED sin registro en 1.1.05 (idempotente)."""
-        from src.reporting.period_continuity import period_vet_bounds_utc
-
         eff_uid = self.user_id
+        with get_user_journal_lock(eff_uid):
+            return self._backfill_missing_wallet_entries_locked(
+                year=year,
+                month=month,
+                eff_uid=eff_uid,
+                auto_commit=auto_commit,
+            )
+
+    def _backfill_missing_wallet_entries_locked(
+        self,
+        *,
+        year: int | None = None,
+        month: int | None = None,
+        eff_uid: int | None = None,
+        auto_commit: bool = True,
+    ) -> list[JournalEntry]:
+        """Implementación serializada por usuario para backfill_missing_wallet_entries."""
+        from src.reporting.period_continuity import period_vet_bounds_utc
         q = self.db.query(WalletMovement).filter(WalletMovement.asset == "USDT")
         if eff_uid is not None:
             q = q.filter(WalletMovement.user_id == eff_uid)
@@ -1551,6 +1598,35 @@ class AccountingEngine:
         if user_id is not None and self.user_id is None:
             self.user_id = user_id
             self.journal_repo.user_id = user_id
+
+        raw_lock_uid = (
+            self.user_id
+            if self.user_id is not None
+            else (voucher.user_id if voucher.user_id is not None else order.user_id)
+        )
+        lock_uid: int | None = int(cast(int, raw_lock_uid)) if raw_lock_uid is not None else None
+        with get_user_journal_lock(lock_uid):
+            return self._record_p2p_trade_locked(
+                order=order,
+                voucher=voucher,
+                auto_commit=auto_commit,
+                entry_number_override=entry_number_override,
+                prev_hash_override=prev_hash_override,
+                cost_of_sales_ves=cost_of_sales_ves,
+                sell_fee_cost_ves=sell_fee_cost_ves,
+            )
+
+    def _record_p2p_trade_locked(
+        self,
+        order: Order,
+        voucher: BankVoucher,
+        *,
+        auto_commit: bool = True,
+        entry_number_override: int | None = None,
+        prev_hash_override: str | None = None,
+        cost_of_sales_ves: float | None = None,
+        sell_fee_cost_ves: float | None = None,
+    ) -> list[JournalEntry]:
 
         existing_voucher_entries: list[JournalEntry] = []
         if voucher.id is not None:

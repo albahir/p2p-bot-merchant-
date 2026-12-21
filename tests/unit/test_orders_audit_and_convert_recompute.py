@@ -729,4 +729,92 @@ def test_recompute_convert_costs_syncs_open_period_legacy_journal_entries_append
     assert db.query(JournalEntry).filter(JournalEntry.user_id == user.id).count() == count_before
 
 
+def test_batch_backfill_and_convert_sync_preserve_consecutive_entry_numbers_and_sha256_chain() -> None:
+    """Ejecuciones en lote con autoflush=False (como SessionLocal en producción) y concurrencia no deben repetir entry_number ni romper prev_hash."""
+    from sqlalchemy.orm import sessionmaker as sa_sessionmaker
+
+    from src.data.models import JournalEntry
+    from src.reporting.accounting_engine import AccountingEngine
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    prod_session_factory = sa_sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = prod_session_factory()
+    user = _seed_user(db, "chain_batch_u")
+    client = _make_client(db, user)
+
+    t0 = datetime(2026, 12, 2, 15, 0, 0)
+    movs = []
+    for idx in range(3):
+        ts = t0 + timedelta(hours=idx)
+        m_out = WalletMovement(
+            user_id=user.id,
+            movement_type="WITHDRAWAL",
+            asset="USDC",
+            amount=100.0 + idx,
+            fee=0.0,
+            network="BINANCE_CONVERT",
+            txid=f"CONVERT:BATCH{idx}:OUT",
+            status="COMPLETED",
+            classification_status="CLASSIFIED",
+            fiscal_category="OWN_TRANSFER",
+            unit_cost_ves=Decimal("900.0"),
+            timestamp=ts,
+        )
+        m_in = WalletMovement(
+            user_id=user.id,
+            movement_type="DEPOSIT",
+            asset="USDT",
+            amount=100.0 + idx,
+            fee=0.0,
+            network="BINANCE_CONVERT",
+            txid=f"CONVERT:BATCH{idx}:IN",
+            status="COMPLETED",
+            classification_status="CLASSIFIED",
+            fiscal_category="OWN_TRANSFER",
+            unit_cost_ves=Decimal("900.0"),
+            timestamp=ts + timedelta(milliseconds=1),
+        )
+        movs.extend([m_out, m_in])
+    db.add_all(movs)
+    db.commit()
+
+    # 1) Backfill en lote debe generar 3 asientos consecutivos (1, 2, 3) con cadena SHA-256 lineal
+    eng = AccountingEngine(db=db, user_id=int(user.id))
+    created = eng.backfill_missing_wallet_entries(year=2026, month=12)
+    assert len(created) == 6
+    all_rows = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.user_id == user.id)
+        .order_by(JournalEntry.entry_number.asc(), JournalEntry.id.asc())
+        .all()
+    )
+    entry_nums = sorted({int(r.entry_number) for r in all_rows})
+    assert entry_nums == [1, 2, 3]
+    for i in range(1, len(all_rows)):
+        assert all_rows[i].prev_hash == all_rows[i - 1].entry_hash
+
+    # 2) Forzamos un cambio de costo en BD para que convert-recompute emita 3 asientos de ajuste en lote
+    for m in db.query(WalletMovement).filter(WalletMovement.user_id == user.id).all():
+        m.unit_cost_ves = Decimal("800.0")  # type: ignore[assignment]
+    db.commit()
+
+    resp = client.post("/api/accounting/convert-recompute")
+    assert resp.status_code == 200
+    all_rows_after = (
+        db.query(JournalEntry)
+        .filter(JournalEntry.user_id == user.id)
+        .order_by(JournalEntry.entry_number.asc(), JournalEntry.id.asc())
+        .all()
+    )
+    entry_nums_after = sorted({int(r.entry_number) for r in all_rows_after})
+    assert entry_nums_after == [1, 2, 3, 4, 5, 6]
+    for i in range(1, len(all_rows_after)):
+        assert all_rows_after[i].prev_hash == all_rows_after[i - 1].entry_hash
+
+
 

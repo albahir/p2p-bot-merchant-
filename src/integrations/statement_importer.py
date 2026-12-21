@@ -4224,6 +4224,36 @@ class BankStatementImporter:
             amt_bucket = round(float(ord_item.fiat_amount or 0.0))
             orders_by_bucket.setdefault((t_type, amt_bucket), []).append(ord_item)
 
+        # Desambiguación acotada (máx 25 consultas getUserOrderDetail) si hay múltiples órdenes de igual monto sin banco
+        ambiguous_nums: list[str] = []
+        seen_ambiguous: set[str] = set()
+        for row in preview.rows:
+            if row.suggested_action in ("BANK_FEE", "IGNORE"):
+                continue
+            exp_trade = "BUY" if row.movement_type == "DEBIT" else "SELL"
+            b_amt = round(row.amount_ves)
+            b_pool: list[Order] = []
+            for b in (b_amt - 1, b_amt, b_amt + 1):
+                b_pool.extend(orders_by_bucket.get((exp_trade, b), ()))
+            exact_cands = [o for o in b_pool if abs(float(o.fiat_amount or 0.0) - row.amount_ves) <= 0.05]
+            if len(exact_cands) >= 2:
+                for cand in exact_cands:
+                    cnum = str(cand.order_number)
+                    if not str(cand.payment_method or "").strip() and cnum not in seen_ambiguous:
+                        seen_ambiguous.add(cnum)
+                        ambiguous_nums.append(cnum)
+                        if len(ambiguous_nums) >= 25:
+                            break
+            if len(ambiguous_nums) >= 25:
+                break
+        if ambiguous_nums:
+            try:
+                from src.core.binance_history_syncer import enrich_orders_payment_methods_on_demand
+
+                enrich_orders_payment_methods_on_demand(db, user_id, ambiguous_nums, max_lookups=25)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Desambiguación getUserOrderDetail omitida en preview: %s", exc)
+
         dup_count = 0
         match_count = 0
         fee_count = 0

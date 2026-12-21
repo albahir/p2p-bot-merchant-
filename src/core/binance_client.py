@@ -345,6 +345,58 @@ class BinanceP2PClient:
         validated_history = BinanceOrderHistoryResponse.model_validate(raw_data)
         return cast(BinanceOrderHistoryResponse, validated_history)
 
+    @staticmethod
+    def extract_payment_method_from_order_detail(raw_payload: dict[str, Any] | None) -> str | None:
+        """Extrae el banco/método de pago real desde la respuesta getUserOrderDetail de Binance C2C."""
+        if not isinstance(raw_payload, dict):
+            return None
+        data = raw_payload.get("data") if isinstance(raw_payload.get("data"), dict) else raw_payload
+        if not isinstance(data, dict):
+            return None
+
+        direct = str(data.get("payMethodName") or "").strip()
+        if direct:
+            return direct[:50]
+
+        names: list[str] = []
+        raw_methods = data.get("payMethods") or data.get("payMethodList") or []
+        if isinstance(raw_methods, list):
+            for pm in raw_methods:
+                if not isinstance(pm, dict):
+                    continue
+                lbl = str(
+                    pm.get("payMethodName")
+                    or pm.get("tradeMethodName")
+                    or pm.get("identifier")
+                    or ""
+                ).strip()
+                if lbl and lbl not in names:
+                    names.append(lbl)
+        if names:
+            return " / ".join(names)[:50]
+        return None
+
+    @retry(
+        stop=stop_after_attempt(2),
+        wait=wait_exponential(multiplier=1, min=1, max=4),
+        retry=retry_if_exception_type((httpx.TimeoutException, httpx.TransportError, BinanceTransientError)),
+        reraise=True,
+    )
+    def get_user_order_detail(self, order_number: str) -> dict[str, Any]:
+        """Consulta el detalle de una orden P2P en Binance para desambiguar su método de pago/banco."""
+        url = f"{self.base_url}/sapi/v1/c2c/orderMatch/getUserOrderDetail"
+        params: dict[str, Any] = {
+            "orderNumber": str(order_number).strip(),
+            "recvWindow": self.recv_window,
+            "timestamp": self.get_synced_timestamp(),
+        }
+        signed_payload = self.sign_params(params)
+        headers = {"X-MBX-APIKEY": self.api_key}
+        client = self._get_http_client(timeout=10.0)
+        response = client.post(url, json=signed_payload, headers=headers)
+        self.check_weight(response.headers)
+        return self._handle_response_errors(response)
+
     def create_ad(self, ad_payload: dict[str, Any]) -> dict[str, Any]:
         """Crea un anuncio en Binance P2P."""
         url = f"{self.base_url}/sapi/v1/c2c/ads/post"

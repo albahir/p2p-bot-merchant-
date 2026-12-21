@@ -20,7 +20,11 @@ import pandas as pd
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from src.core.binance_client import BinanceAuthError, BinanceWeightExceededError
+from src.core.binance_client import (
+    BinanceAuthError,
+    BinanceP2PClient,
+    BinanceWeightExceededError,
+)
 from src.core.binance_schemas import BinanceOrderMatchItem
 from src.data.models import FiscalPeriodSnapshot, Order, SystemState
 from src.security.file_guards import (
@@ -1011,5 +1015,76 @@ class BinanceHistorySyncer:
                 success=False,
                 error_message=f"No se pudo procesar el archivo: {err}",
             )
+
+
+def enrich_orders_payment_methods_on_demand(
+    db: Session,
+    user_id: int | None,
+    order_numbers: list[str],
+    *,
+    client: BinanceP2PClient | None = None,
+    max_lookups: int = 25,
+) -> int:
+    """Recupera el método de pago/banco vía getUserOrderDetail solo para órdenes ambiguas sin banco (acotado por weight)."""
+    clean_nums = list(dict.fromkeys(str(n).strip() for n in order_numbers if str(n or "").strip()))
+    if not clean_nums or max_lookups <= 0:
+        return 0
+
+    q = db.query(Order).filter(
+        Order.order_number.in_(clean_nums),
+        Order.order_status == "COMPLETED",
+    )
+    if user_id is not None:
+        q = q.filter(Order.user_id == user_id)
+    target_orders = [
+        o for o in q.all() if not str(getattr(o, "payment_method", "") or "").strip()
+    ][:max_lookups]
+    if not target_orders:
+        return 0
+
+    owned_client = False
+    eff_client = client
+    if eff_client is None:
+        try:
+            from config.settings import Settings
+            from src.security.api_key_manager import ApiKeyManager
+
+            settings = Settings()
+            if not settings.MASTER_ENCRYPTION_KEY:
+                return 0
+            km = ApiKeyManager(master_key=settings.MASTER_ENCRYPTION_KEY, db_session_factory=lambda: db)
+            key_name = f"user_{user_id}:binance_api_key" if user_id is not None else "binance_api_key"
+            priv_name = f"user_{user_id}:binance_private_key" if user_id is not None else "binance_private_key"
+            api_key = km.get_secret(key_name) or ""
+            priv_pem = km.get_secret(priv_name) or ""
+            if not api_key or not priv_pem:
+                return 0
+            eff_client = BinanceP2PClient(api_key=api_key, private_key_pem=priv_pem)
+            eff_client.sync_time()
+            owned_client = True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Enriquecimiento payment_method omitido (sin credenciales o init): %s", exc)
+            return 0
+
+    updated = 0
+    try:
+        for ord_item in target_orders:
+            try:
+                if int(getattr(eff_client, "last_used_weight", 0) or 0) >= 4800:
+                    break
+                detail = eff_client.get_user_order_detail(str(ord_item.order_number))
+                pm = BinanceP2PClient.extract_payment_method_from_order_detail(detail)
+                if pm:
+                    cast(Any, ord_item).payment_method = pm[:50]
+                    updated += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("getUserOrderDetail omitido para %s: %s", ord_item.order_number, exc)
+                continue
+        if updated > 0:
+            db.commit()
+    finally:
+        if owned_client and eff_client is not None:
+            eff_client.close()
+    return updated
 
 

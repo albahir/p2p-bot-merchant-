@@ -780,6 +780,9 @@ class JournalEntryRepository:
         if auto_commit:
             self.db.commit()
             self.db.refresh(entry)
+        else:
+            # Flush inmediato para que get_next_entry_number/get_last_entry vean la línea previa aun con autoflush=False
+            self.db.flush()
         return entry
 
     def get_next_entry_number(self, user_id: int | None = None) -> int:

@@ -24,6 +24,7 @@ import {
   VENEZUELAN_BANK_CATALOG,
   WalletFiscalCategory,
   WalletMovementItem,
+  IntegrityAuditReport,
   adjustRetroactiveSellCosts,
   bankMatchesProfile,
   canonicalBankName,
@@ -36,6 +37,7 @@ import {
   deleteWalletMovement,
   downloadAccountingExcel,
   downloadAccountingPdf,
+  downloadIntegrityAuditCsv,
   getAccountingPeriodConfig,
   getCachedApiResponse,
   getCachedApiResponseByPrefix,
@@ -56,6 +58,7 @@ import {
   previewBankStatement,
   recomputeConvertCosts,
   reconcileOrphanVouchers,
+  runIntegrityAuditJob,
   saveAccountingPeriodConfig,
   saveUserBanksSettings,
   syncBinancePayMovements,
@@ -442,6 +445,14 @@ export default function AccountingPage() {
   const [loadingConvertAudit, setLoadingConvertAudit] = useState<boolean>(false);
   const [updatingConvertId, setUpdatingConvertId] = useState<number | null>(null);
   const [recomputingConvert, setRecomputingConvert] = useState<boolean>(false);
+  const [showIntegrityAuditModal, setShowIntegrityAuditModal] = useState<boolean>(false);
+  const [integrityAuditData, setIntegrityAuditData] = useState<IntegrityAuditReport | null>(null);
+  const [loadingIntegrityAudit, setLoadingIntegrityAudit] = useState<boolean>(false);
+  const [integrityAuditProgress, setIntegrityAuditProgress] = useState<{ stage: string; pct: number }>({
+    stage: "Listo",
+    pct: 0,
+  });
+  const [integritySeverityFilter, setIntegritySeverityFilter] = useState<string>("ALL");
 
   const convertOriginAssets = Array.from(
     new Set((convertAuditData?.items ?? []).map((it) => (it.from_asset || "").toUpperCase()).filter(Boolean))
@@ -940,6 +951,25 @@ export default function AccountingPage() {
       });
     } finally {
       setLoadingConvertAudit(false);
+    }
+  }
+
+  async function handleOpenIntegrityAuditModal(force: boolean = false) {
+    setShowIntegrityAuditModal(true);
+    setLoadingIntegrityAudit(true);
+    setIntegrityAuditProgress({ stage: "Lanzando 4 hilos de auditoría...", pct: 8 });
+    try {
+      const rep = await runIntegrityAuditJob(costMethod, force, (stage, pct) => {
+        setIntegrityAuditProgress({ stage, pct });
+      });
+      setIntegrityAuditData(rep);
+    } catch (err: any) {
+      setFeedback({
+        type: "error",
+        text: err.message || "No se pudo ejecutar el Auditor Contable Integral.",
+      });
+    } finally {
+      setLoadingIntegrityAudit(false);
     }
   }
 
@@ -1768,6 +1798,16 @@ export default function AccountingPage() {
                 cloud_upload
               </span>
               <span>{syncingSheets ? "Sheets..." : "Sheets"}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void handleOpenIntegrityAuditModal(false)}
+              title="Ejecutar Auditor Contable Integral en segundo plano (tasas BCV, SHA-256, Convert, PENDING y continuidad mensual)"
+              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-cyan-400/60 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[15px] text-cyan-400">fact_check</span>
+              <span>Auditoría</span>
             </button>
 
             <button
@@ -5128,6 +5168,229 @@ export default function AccountingPage() {
                     ))}
                   </tbody>
                 </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {showIntegrityAuditModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+          <div className="w-full max-w-[1440px] max-h-[90vh] bg-[#141920] border border-[#242c3a] rounded-xl shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-b border-[#1e2430]">
+              <div>
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <span className="material-symbols-outlined text-cyan-400 text-[20px]">fact_check</span>
+                  <span>Auditor Contable Integral Multi-Hilo</span>
+                </h3>
+                <p className="text-xs text-slate-400 font-mono mt-0.5">
+                  Revisión en segundo plano (4 hilos) de tasas BCV, Diario SHA-256, activos/Convert y continuidad mes a mes.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={loadingIntegrityAudit}
+                  onClick={() => void handleOpenIntegrityAuditModal(true)}
+                  className="px-3 py-1.5 rounded-lg bg-[#19202b] border border-cyan-500/40 hover:border-cyan-400 text-xs font-mono text-cyan-200 cursor-pointer disabled:opacity-45"
+                >
+                  {loadingIntegrityAudit ? "Auditando..." : "Re-auditar ahora"}
+                </button>
+                <button
+                  type="button"
+                  disabled={!integrityAuditData}
+                  onClick={() =>
+                    void downloadIntegrityAuditCsv(costMethod).catch((err: any) =>
+                      setFeedback({ type: "error", text: err.message || "Error exportando auditoría integral." })
+                    )
+                  }
+                  className="px-3 py-1.5 rounded-lg bg-[#19202b] border border-[#2a3345] hover:border-slate-400 text-xs font-mono text-slate-100 cursor-pointer disabled:opacity-45"
+                >
+                  Exportar CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowIntegrityAuditModal(false)}
+                  className="px-2.5 py-1.5 rounded-lg border border-[#283140] text-xs font-mono text-slate-300 hover:text-white cursor-pointer"
+                >
+                  Cerrar
+                </button>
+              </div>
+            </div>
+
+            {loadingIntegrityAudit && (
+              <div className="px-6 py-4 bg-[#10151c] border-b border-[#1e2430]">
+                <div className="flex items-center justify-between text-xs font-mono text-slate-300 mb-1.5">
+                  <span>{integrityAuditProgress.stage}</span>
+                  <span>{integrityAuditProgress.pct}%</span>
+                </div>
+                <div className="w-full h-1.5 bg-[#1e2633] rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-cyan-400 transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.max(5, integrityAuditProgress.pct))}%` }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-6">
+              {integrityAuditData && (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                    {[
+                      {
+                        label: "Tasas BCV & Bancos",
+                        status: integrityAuditData.scorecards.rates_status,
+                        line: `Sin BCV: ${integrityAuditData.rates_summary.orders_zero_bcv} · Desfase: ${integrityAuditData.rates_summary.orders_bcv_drift}`,
+                        sub: `Sin banco: ${integrityAuditData.rates_summary.orders_missing_payment_method} órd.`,
+                      },
+                      {
+                        label: "Libro Diario & SHA-256",
+                        status: integrityAuditData.scorecards.journal_status,
+                        line: `Descuadrados: ${integrityAuditData.journal_summary.unbalanced_entries} · Saltos hash: ${integrityAuditData.journal_summary.hash_breaks_count}`,
+                        sub: `Órd. sin asiento: ${integrityAuditData.journal_summary.missing_order_journal_count} · 3.1.01 Conv: ${integrityAuditData.journal_summary.convert_3101_residual_count}`,
+                      },
+                      {
+                        label: "Activos, PENDING & Convert",
+                        status: integrityAuditData.scorecards.assets_status,
+                        line: `PENDING: ${integrityAuditData.assets_summary.pending_count} · Sin costo: ${integrityAuditData.assets_summary.classified_deposits_zero_cost}`,
+                        sub: `Convert IN/OUT: ${integrityAuditData.assets_summary.convert_in_count}/${integrityAuditData.assets_summary.convert_out_count} (huérf: ${integrityAuditData.assets_summary.convert_orphan_count})`,
+                      },
+                      {
+                        label: "Continuidad & Paridad PEPS",
+                        status: integrityAuditData.scorecards.continuity_status,
+                        line: `Diff /orders vs Auditor: Bs. ${integrityAuditData.fiscal_parity.peps_audit_diff_ves.toLocaleString("es-VE", { minimumFractionDigits: 2 })}`,
+                        sub: `${integrityAuditData.monthly_continuity.length} mes(es) auditados · ${integrityAuditData.generated_at_vet}`,
+                      },
+                    ].map((card) => (
+                      <div key={card.label} className="p-3.5 rounded-lg bg-[#10151c] border border-[#1e2633]">
+                        <div className="flex items-center justify-between gap-2 mb-1.5">
+                          <span className="text-xs font-semibold text-slate-200">{card.label}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold ${
+                              card.status === "OK"
+                                ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
+                                : card.status === "WARN"
+                                ? "bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                                : "bg-red-500/15 text-red-300 border border-red-500/30"
+                            }`}
+                          >
+                            {card.status}
+                          </span>
+                        </div>
+                        <div className="text-xs font-mono text-white">{card.line}</div>
+                        <div className="text-[11px] font-mono text-slate-400 mt-0.5">{card.sub}</div>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="p-3.5 rounded-lg bg-[#0f141b] border border-cyan-500/25 text-xs font-mono text-slate-200">
+                    <span className="text-cyan-300 font-bold">Conclusión: </span>
+                    {integrityAuditData.conclusion_summary}
+                  </div>
+
+                  <div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                      <h4 className="text-sm font-bold text-white">
+                        Mini-Reporte de Hallazgos ({integrityAuditData.findings.length})
+                      </h4>
+                      <select
+                        aria-label="Filtrar hallazgos por severidad"
+                        value={integritySeverityFilter}
+                        onChange={(e) => setIntegritySeverityFilter(e.target.value)}
+                        className="px-2.5 py-1 rounded-lg bg-[#10151c] border border-[#283140] text-xs font-mono text-slate-200"
+                      >
+                        <option value="ALL">Todas las severidades</option>
+                        <option value="CRITICO">CRÍTICO</option>
+                        <option value="ALTO">ALTO</option>
+                        <option value="MEDIO">MEDIO</option>
+                        <option value="INFO">INFO</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                      {integrityAuditData.findings
+                        .filter((f) => integritySeverityFilter === "ALL" || f.severity === integritySeverityFilter)
+                        .map((f, idx) => (
+                          <div
+                            key={`${f.area}-${f.period}-${idx}`}
+                            className="p-3 rounded-lg bg-[#10151c] border border-[#1e2633] text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                              <div className="flex items-center gap-2">
+                                <span
+                                  className={`px-2 py-0.5 rounded font-mono text-[10px] font-bold ${
+                                    f.severity === "CRITICO"
+                                      ? "bg-red-500/20 text-red-300"
+                                      : f.severity === "ALTO"
+                                      ? "bg-amber-500/20 text-amber-300"
+                                      : f.severity === "MEDIO"
+                                      ? "bg-cyan-500/20 text-cyan-300"
+                                      : "bg-slate-700/60 text-slate-200"
+                                  }`}
+                                >
+                                  {f.severity}
+                                </span>
+                                <span className="font-semibold text-white">{f.title}</span>
+                                <span className="font-mono text-slate-400">
+                                  ({f.area} · {f.period})
+                                </span>
+                              </div>
+                            </div>
+                            <div className="text-slate-200 font-mono">Qué falló: {f.what_failed}</div>
+                            <div className="text-slate-400 font-mono mt-0.5">Causa: {f.why_it_happened}</div>
+                            <div className="text-cyan-300 font-mono mt-0.5">Acción: {f.recommended_action}</div>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <h4 className="text-sm font-bold text-white mb-2">Continuidad Mensual de Saldos y Cruce Fiscal</h4>
+                    <div className="overflow-x-auto border border-[#1e2430] rounded-lg">
+                      <table className="w-full text-left border-collapse text-xs font-mono">
+                        <thead className="bg-[#10151c] text-slate-400 border-b border-[#1e2430]">
+                          <tr>
+                            <th className="py-2.5 px-3">Período</th>
+                            <th className="py-2.5 px-3">Origen</th>
+                            <th className="py-2.5 px-3 text-right">Inicial USDT</th>
+                            <th className="py-2.5 px-3 text-right">Cierre USDT</th>
+                            <th className="py-2.5 px-3 text-right">PEPS (Bs.)</th>
+                            <th className="py-2.5 px-3 text-right">Drift Diario</th>
+                            <th className="py-2.5 px-3 text-right">Pend.</th>
+                            <th className="py-2.5 px-3">Estado</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-[#1a202c] text-slate-200">
+                          {integrityAuditData.monthly_continuity.map((m) => (
+                            <tr key={m.period} className="hover:bg-[#19202b]">
+                              <td className="py-2 px-3 font-bold text-white">{m.period}</td>
+                              <td className="py-2 px-3 text-slate-300">{m.source}</td>
+                              <td className="py-2 px-3 text-right">
+                                {m.initial_usdt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                              <td
+                                className={`py-2 px-3 text-right font-semibold ${
+                                  m.closing_usdt < -0.01 ? "text-red-300" : "text-emerald-300"
+                                }`}
+                              >
+                                {m.closing_usdt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                              <td className="py-2 px-3 text-right">
+                                {m.peps_profit_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                              <td className="py-2 px-3 text-right">
+                                {m.ledger_drift_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                              </td>
+                              <td className="py-2 px-3 text-right">{m.pending_count}</td>
+                              <td className="py-2 px-3">{m.status_flags.join(" · ")}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
               )}
             </div>
           </div>
