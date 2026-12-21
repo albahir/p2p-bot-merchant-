@@ -1349,7 +1349,11 @@ export default function OrdersPage() {
                     }}
                     className={`px-2.5 py-1 rounded-md text-center transition-colors ${
                       tradeFilter === tab.id
-                        ? "bg-primary-container text-on-primary font-bold"
+                        ? tab.id === "BUY"
+                          ? "bg-emerald-500 text-black font-bold"
+                          : tab.id === "SELL"
+                          ? "bg-red-600 text-white font-bold"
+                          : "bg-primary-container text-on-primary font-bold"
                         : "text-slate-400 hover:text-white"
                     }`}
                   >
@@ -1691,8 +1695,8 @@ export default function OrdersPage() {
                           <span
                             className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-bold uppercase ${
                               isBuy
-                                ? "bg-tertiary/15 text-tertiary border border-tertiary/30"
-                                : "bg-primary-container/15 text-primary border border-primary-container/30"
+                                ? "bg-emerald-500 text-black border border-emerald-400"
+                                : "bg-red-600 text-white border border-red-500"
                             }`}
                           >
                             {isBuy ? "COMPRA" : "VENTA"}
@@ -1827,8 +1831,8 @@ export default function OrdersPage() {
                           <span
                             className={`px-2.5 py-1 rounded text-[11px] font-mono font-bold uppercase ${
                               isBuy
-                                ? "bg-tertiary/15 text-tertiary border border-tertiary/30"
-                                : "bg-primary-container/15 text-primary border border-primary-container/30"
+                                ? "bg-emerald-500 text-black border border-emerald-400"
+                                : "bg-red-600 text-white border border-red-500"
                             }`}
                           >
                             {isBuy ? "COMPRA" : "VENTA"}
@@ -2243,8 +2247,8 @@ export default function OrdersPage() {
                           : "RETIRO / OUT";
                       const badgeCls =
                         r.event_kind === "BUY" || r.event_kind === "DEPOSIT"
-                          ? "bg-tertiary/15 border-tertiary/35 text-tertiary"
-                          : "bg-primary-container/15 border-primary-container/35 text-primary";
+                          ? "bg-emerald-500 border-emerald-400 text-black font-bold"
+                          : "bg-red-600 border-red-500 text-white font-bold";
                       const statusBadge =
                         r.audit_status === "SIN_COSTO_PEPS"
                           ? { cls: "bg-amber-500/15 border-amber-500/35 text-amber-300", txt: `Sin costo (${r.uncovered_crypto.toFixed(2)})` }

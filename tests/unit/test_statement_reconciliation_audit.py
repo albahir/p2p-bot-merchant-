@@ -183,3 +183,150 @@ def test_statement_preview_api_returns_audit_trace() -> None:
     assert payload["rows"][0]["matched_order_number"] == "API-BAN-1"
     assert payload["rows"][0]["match_audit"]["score_breakdown"]["bank_pts"] == 35.0
     db.close()
+
+
+def test_preview_enrichment_via_api_key_manager_does_not_detach_orders(monkeypatch) -> None:
+    """Regresión DetachedInstanceError: enriquecimiento bajo demanda vía ApiKeyManager nunca cierra la sesión padre."""
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from config.settings import Settings
+    from src.core.binance_client import BinanceP2PClient
+    from src.integrations.statement_importer import BankStatementImporter
+    from src.security.api_key_manager import ApiKeyManager
+
+    engine = create_engine(
+        "sqlite:///:memory:",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+    db = session_factory()
+    user = User(
+        username="enrich_detach_u",
+        password_hash="x",
+        role="TRADER",
+        tax_id="V99887766",
+        spe_qualified=False,
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    dt_order = datetime(2026, 12, 10, 16, 0, 0)
+    db.add_all(
+        [
+            Order(
+                user_id=user.id,
+                order_number="AMB-DET-1",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=100.0,
+                fiat_amount=100_000.0,
+                unit_price=1000.0,
+                fee_crypto=0.0,
+                fee_fiat=0.0,
+                bcv_rate=938.4,
+                order_status="COMPLETED",
+                payment_method=None,
+                created_at=dt_order,
+            ),
+            Order(
+                user_id=user.id,
+                order_number="AMB-DET-2",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=100.0,
+                fiat_amount=100_000.0,
+                unit_price=1000.0,
+                fee_crypto=0.0,
+                fee_fiat=0.0,
+                bcv_rate=938.4,
+                order_status="COMPLETED",
+                payment_method=None,
+                created_at=dt_order,
+            ),
+        ]
+    )
+    db.commit()
+
+    master_hex = AESGCM.generate_key(bit_length=256).hex()
+    km = ApiKeyManager(master_key=master_hex, db_session_factory=session_factory)
+    km.store_secret(f"user_{user.id}:binance_api_key", "test-api-key")
+    km.store_secret(f"user_{user.id}:binance_private_key", "test-priv-pem")
+
+    monkeypatch.setenv("MASTER_ENCRYPTION_KEY", master_hex)
+    monkeypatch.setattr(Settings, "MASTER_ENCRYPTION_KEY", master_hex, raising=False)
+    monkeypatch.setattr(BinanceP2PClient, "sync_time", lambda self: 0)
+    monkeypatch.setattr(
+        BinanceP2PClient,
+        "get_user_order_detail",
+        lambda self, num: {
+            "data": {
+                "orderNumber": num,
+                "payMethods": [
+                    {
+                        "identifier": "Mercantil" if num == "AMB-DET-1" else "Banesco",
+                        "payMethodName": "Mercantil" if num == "AMB-DET-1" else "Banesco",
+                    }
+                ],
+            }
+        },
+    )
+    monkeypatch.setattr(BinanceP2PClient, "close", lambda self: None)
+
+    csv_bytes = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-12-10;554433;COMPRA BANESCO P2P;100000,00;0,00;500000,00\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="banesco_amb.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+    assert preview.total_rows == 1
+    assert preview.rows[0].matched_order_number == "AMB-DET-2"
+    db.close()
+
+
+def test_resolve_period_opening_caches_intermediate_months() -> None:
+    """resolve_period_opening debe almacenar en caché los meses intermedios recorridos para evitar O(N^2) en Cold Start."""
+    from src.reporting import period_continuity as pc
+
+    db, user = _make_db()
+    db.add(
+        Order(
+            user_id=user.id,
+            order_number="CACHE-JAN-1",
+            trade_type="BUY",
+            asset="USDT",
+            fiat="VES",
+            crypto_amount=50.0,
+            fiat_amount=20_000.0,
+            unit_price=400.0,
+            fee_crypto=0.0,
+            fee_fiat=0.0,
+            bcv_rate=301.37,
+            order_status="COMPLETED",
+            payment_method="Banesco",
+            created_at=datetime(2026, 1, 15, 16, 0, 0),
+        )
+    )
+    db.commit()
+
+    pc.invalidate_opening_cache(int(user.id))
+    res = pc.resolve_period_opening(db, user, 2026, 3, cost_method="FIFO")
+    assert res.initial_usdt == 50.0
+    assert (int(user.id), 2026, 3, "FIFO") in pc._OPENING_CACHE
+    assert (int(user.id), 2026, 2, "FIFO") in pc._OPENING_CACHE
+    assert (int(user.id), 2026, 1, "FIFO") in pc._OPENING_CACHE
+    db.close()

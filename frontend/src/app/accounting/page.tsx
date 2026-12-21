@@ -427,6 +427,7 @@ export default function AccountingPage() {
   const [manualOrderNumber, setManualOrderNumber] = useState<string>("");
 
   const [loading, setLoading] = useState<boolean>(!initialJournal && !initialBalance);
+  const [loadingEntries, setLoadingEntries] = useState<boolean>(!initialJournal);
   const [uploadingOcr, setUploadingOcr] = useState<boolean>(false);
   const [uploadingStatement, setUploadingStatement] = useState<boolean>(false);
   const [statementProgress, setStatementProgress] = useState<string | null>(null);
@@ -1199,51 +1200,75 @@ export default function AccountingPage() {
 
       const seq = ++reqSeqRef.current;
       setLoading(true);
+      setLoadingEntries(true);
       const periodStr = `${year}-${String(month).padStart(2, "0")}`;
       const effCutoff = cutoffOverride !== undefined ? cutoffOverride : cutoffStartDate;
       const startDate =
         effCutoff && effCutoff.startsWith(periodStr) ? effCutoff : `${periodStr}-01`;
       const lastDay = new Date(year, month, 0).getDate();
       const endDate = `${periodStr}-${String(lastDay).padStart(2, "0")}T23:59:59`;
+      const targetScopeKey = `${periodStr}|${startDate}`;
 
       try {
-        let journalFetchError = false;
-        const [liveRes, journalRes, ledgerRes, fiscalRes, snapshotRes, wmRes] =
-          await Promise.all([
-            getLiveBalance(year, month, committedUsdt, committedVes, committedBankMap).catch(
-              () => null
-            ),
-            getJournalEntries(startDate, endDate).catch(() => {
-              journalFetchError = true;
-              return null;
+        await Promise.all([
+          getJournalEntries(startDate, endDate)
+            .then((journalRes) => {
+              if (seq !== reqSeqRef.current) return;
+              setRawJournalEntries(journalRes || []);
+              setJournalStatus("verified");
+              setJournalScopeKey(targetScopeKey);
+            })
+            .catch(() => {
+              if (seq !== reqSeqRef.current) return;
+              setJournalStatus("error");
+              setJournalScopeKey(null);
+              setFeedback({
+                type: "error",
+                text: "No se pudo verificar el Libro Diario; el método PEPS y las exportaciones permanecen bloqueados por seguridad.",
+              });
+            })
+            .finally(() => {
+              if (seq === reqSeqRef.current) {
+                setLoadingEntries(false);
+              }
             }),
-            getLedgerSummaries(year, month, undefined, committedVes).catch(() => []),
-            getFiscalSummary(periodStr, committedUsdt, undefined, costMethod).catch(() => null),
-            getFiscalSnapshot(periodStr).catch(() => null),
-            listWalletMovements(year, month).catch(() => []),
-          ]);
-
-        // Descartar respuestas antiguas fuera de orden (evita que un dígito previo sobrescriba la tarjeta)
-        if (seq !== reqSeqRef.current) return;
-
-        const targetScopeKey = `${periodStr}|${startDate}`;
-        if (liveRes) setLiveBalance(liveRes);
-        if (journalFetchError || journalRes === null) {
-          setJournalStatus("error");
-          setJournalScopeKey(null);
-          setFeedback({
-            type: "error",
-            text: "No se pudo verificar el Libro Diario; el método PEPS y las exportaciones permanecen bloqueados por seguridad.",
-          });
-        } else {
-          setRawJournalEntries(journalRes || []);
-          setJournalStatus("verified");
-          setJournalScopeKey(targetScopeKey);
-        }
-        setLedgerSummaries(ledgerRes || []);
-        if (fiscalRes) setFiscalSummary(fiscalRes);
-        setPeriodClosed(Boolean(snapshotRes?.is_closed));
-        setWalletMovements(wmRes || []);
+          getLiveBalance(year, month, committedUsdt, committedVes, committedBankMap)
+            .then((liveRes) => {
+              if (seq !== reqSeqRef.current || !liveRes) return;
+              setLiveBalance(liveRes);
+            })
+            .catch(() => null),
+          getLedgerSummaries(year, month, undefined, committedVes)
+            .then((ledgerRes) => {
+              if (seq !== reqSeqRef.current) return;
+              setLedgerSummaries(ledgerRes || []);
+            })
+            .catch(() => {
+              if (seq === reqSeqRef.current) setLedgerSummaries([]);
+            }),
+          getFiscalSummary(periodStr, committedUsdt, undefined, costMethod)
+            .then((fiscalRes) => {
+              if (seq !== reqSeqRef.current || !fiscalRes) return;
+              setFiscalSummary(fiscalRes);
+            })
+            .catch(() => null),
+          getFiscalSnapshot(periodStr)
+            .then((snapshotRes) => {
+              if (seq !== reqSeqRef.current) return;
+              setPeriodClosed(Boolean(snapshotRes?.is_closed));
+            })
+            .catch(() => {
+              if (seq === reqSeqRef.current) setPeriodClosed(false);
+            }),
+          listWalletMovements(year, month)
+            .then((wmRes) => {
+              if (seq !== reqSeqRef.current) return;
+              setWalletMovements(wmRes || []);
+            })
+            .catch(() => {
+              if (seq === reqSeqRef.current) setWalletMovements([]);
+            }),
+        ]);
       } catch (err: any) {
         if (seq !== reqSeqRef.current) return;
         setJournalStatus("error");
@@ -1255,6 +1280,7 @@ export default function AccountingPage() {
       } finally {
         if (seq === reqSeqRef.current) {
           setLoading(false);
+          setLoadingEntries(false);
         }
       }
     },
@@ -2747,7 +2773,7 @@ export default function AccountingPage() {
 
             {/* Tarjetas compactas móvil (< md) */}
             <div className="md:hidden divide-y divide-[#1e2430]/70 text-xs">
-              {loading ? (
+              {loadingEntries ? (
                 <div className="py-10 text-center text-slate-400 font-mono">
                   Cargando asientos...
                 </div>
@@ -2820,7 +2846,7 @@ export default function AccountingPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#1e2430]/70 text-xs">
-                  {loading ? (
+                  {loadingEntries ? (
                     <tr>
                       <td colSpan={5} className="py-10 text-center text-slate-400 font-mono">
                         Cargando asientos...

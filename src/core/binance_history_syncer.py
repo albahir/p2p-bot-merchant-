@@ -18,7 +18,7 @@ from typing import Any, cast
 import httpx
 import pandas as pd
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from src.core.binance_client import (
     BinanceAuthError,
@@ -1052,7 +1052,13 @@ def enrich_orders_payment_methods_on_demand(
             settings = Settings()
             if not settings.MASTER_ENCRYPTION_KEY:
                 return 0
-            km = ApiKeyManager(master_key=settings.MASTER_ENCRYPTION_KEY, db_session_factory=lambda: db)
+            bind = db.get_bind()
+            secret_sf = (
+                sessionmaker(bind=bind, autocommit=False, autoflush=False)
+                if bind is not None
+                else (lambda: db)
+            )
+            km = ApiKeyManager(master_key=settings.MASTER_ENCRYPTION_KEY, db_session_factory=secret_sf)
             key_name = f"user_{user_id}:binance_api_key" if user_id is not None else "binance_api_key"
             priv_name = f"user_{user_id}:binance_private_key" if user_id is not None else "binance_private_key"
             api_key = km.get_secret(key_name) or ""

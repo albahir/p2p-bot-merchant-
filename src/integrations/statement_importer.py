@@ -36,7 +36,7 @@ from pdfplumber.utils.exceptions import PdfminerException
 from PIL import Image, ImageFilter, ImageOps
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from src.data.models import BankVoucher, FiscalPeriodSnapshot, Order
 from src.data.repositories import BankVoucherRepository, OrderRepository, _apply_user_scope
@@ -4407,7 +4407,30 @@ class BankStatementImporter:
             try:
                 from src.core.binance_history_syncer import enrich_orders_payment_methods_on_demand
 
-                enrich_orders_payment_methods_on_demand(db, user_id, ambiguous_nums, max_lookups=25)
+                bind = db.get_bind()
+                if bind is not None:
+                    enrich_db = sessionmaker(bind=bind, autocommit=False, autoflush=False)()
+                    try:
+                        updated_cnt = enrich_orders_payment_methods_on_demand(
+                            enrich_db,
+                            user_id,
+                            ambiguous_nums,
+                            max_lookups=25,
+                        )
+                        if updated_cnt > 0:
+                            refreshed_pms = dict(
+                                enrich_db.query(Order.order_number, Order.payment_method)
+                                .filter(Order.order_number.in_(ambiguous_nums))
+                                .all()
+                            )
+                            for ord_item in completed_orders:
+                                pm_val = refreshed_pms.get(str(ord_item.order_number))
+                                if pm_val:
+                                    cast(Any, ord_item).payment_method = pm_val
+                    finally:
+                        enrich_db.close()
+                else:
+                    enrich_orders_payment_methods_on_demand(db, user_id, ambiguous_nums, max_lookups=25)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Desambiguación getUserOrderDetail omitida en preview: %s", exc)
 

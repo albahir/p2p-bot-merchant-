@@ -8,6 +8,7 @@ para evitar cualquier doble conteo PEPS.
 from __future__ import annotations
 
 import calendar
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta, timezone
@@ -62,7 +63,18 @@ class ResolvedPeriodOpening:
 
 
 _OPENING_CACHE: dict[tuple[int | None, int, int, str], tuple[float, ResolvedPeriodOpening]] = {}
-_OPENING_CACHE_TTL_SEC: float = 120.0
+_OPENING_CACHE_TTL_SEC: float = 300.0
+_OPENING_LOCKS: dict[int | None, threading.RLock] = {}
+_OPENING_LOCKS_GUARD = threading.Lock()
+
+
+def _get_opening_lock(uid: int | None) -> threading.RLock:
+    with _OPENING_LOCKS_GUARD:
+        lock = _OPENING_LOCKS.get(uid)
+        if lock is None:
+            lock = threading.RLock()
+            _OPENING_LOCKS[uid] = lock
+        return lock
 
 
 def invalidate_opening_cache(user_id: int | None = None) -> int:
@@ -430,10 +442,37 @@ def resolve_period_opening(
     """Resuelve los saldos iniciales y lotes FIFO reales de un período YYYY-MM con continuidad automática."""
     uid = int(user.id) if user is not None and user.id is not None else None
     cache_key = (uid, year, month, cost_method.strip().upper())
-    if _depth == 0:
+    with _get_opening_lock(uid):
         cached = _OPENING_CACHE.get(cache_key)
         if cached is not None and (time.monotonic() - cached[0]) < _OPENING_CACHE_TTL_SEC:
             return _clone_opening(cached[1])
+        return _resolve_period_opening_locked(
+            db,
+            user,
+            year,
+            month,
+            uid=uid,
+            cache_key=cache_key,
+            cost_method=cost_method,
+            _depth=_depth,
+            _max_depth=_max_depth,
+            _earliest_ym=_earliest_ym,
+        )
+
+
+def _resolve_period_opening_locked(
+    db: Session,
+    user: User | None,
+    year: int,
+    month: int,
+    *,
+    uid: int | None,
+    cache_key: tuple[int | None, int, int, str],
+    cost_method: str = "FIFO",
+    _depth: int = 0,
+    _max_depth: int = 36,
+    _earliest_ym: tuple[int, int] | None = None,
+) -> ResolvedPeriodOpening:
 
     period = f"{year:04d}-{month:02d}"
     row = _get_period_row(db, uid, period)
@@ -533,8 +572,7 @@ def resolve_period_opening(
             bcv_day1_rate=round(bcv_day1, 4),
             history_chain_start_utc=start_utc,
         )
-        if _depth == 0:
-            _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_manual))
+        _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_manual))
         return res_manual
 
     # Revisar si existe historial anterior para heredar en cadena sin recorrer meses vacíos inútiles
@@ -590,8 +628,7 @@ def resolve_period_opening(
                 bcv_day1_rate=round(bcv_day1, 4),
                 history_chain_start_utc=prev_opening.history_chain_start_utc,
             )
-            if _depth == 0:
-                _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_carried))
+            _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_carried))
             return res_carried
 
     # Fallback para el primer mes sin predecesor
@@ -632,8 +669,7 @@ def resolve_period_opening(
             bcv_day1_rate=round(bcv_day1, 4),
             history_chain_start_utc=start_utc,
         )
-        if _depth == 0:
-            _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_saved))
+        _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_saved))
         return res_saved
 
     res_empty = ResolvedPeriodOpening(
@@ -654,6 +690,5 @@ def resolve_period_opening(
         bcv_day1_rate=round(bcv_day1, 4),
         history_chain_start_utc=start_utc,
     )
-    if _depth == 0:
-        _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_empty))
+    _OPENING_CACHE[cache_key] = (time.monotonic(), _clone_opening(res_empty))
     return res_empty
