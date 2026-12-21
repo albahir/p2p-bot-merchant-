@@ -327,8 +327,27 @@ _BANK_FEE_KEYWORDS: tuple[str, ...] = (
     "EMISION EDO",
     "EMISION DE ESTADO",
     "EMISION ESTADO",
+    "PAGO MOVIL RECHAZADO",
+    "RECHAZO PAGO MOVIL",
 )
 _COMIS_ABBREV_RE = re.compile(r"\bCOMIS[.,]?\b")
+# Tarifario oficial BCV por vigencia histórica (G.O. 43.231 / 43.249 -> G.O. 43.427 / Ext. 7.073)
+_BCV_PAGO_MOVIL_P2P_PCT = 0.003
+
+
+def _resolve_bcv_pago_movil_tariff(date_vet: str) -> tuple[float, tuple[float, ...]]:
+    """Retorna (pct_p2p, tarifas_minimas_ves) vigentes según fecha VET (UTC-4) en Venezuela.
+
+    - < 2026-08-01 (G.O. N° 43.231 / 43.249): 0,30% y piso mínimo / rechazo Bs. 2,00.
+    - 2026-08-01 .. 2026-09-17 (transición G.O. N° 43.427 -> G.O. Ext. N° 7.073): acepta Bs. 2,00 o Bs. 14,00.
+    - >= 2026-09-18 (G.O. Ext. N° 7.073): 0,30% y piso mínimo / rechazo Bs. 14,00.
+    """
+    d_key = (date_vet or "")[:10]
+    if d_key and d_key < "2026-08-01":
+        return _BCV_PAGO_MOVIL_P2P_PCT, (2.00,)
+    if d_key and d_key < "2026-09-18":
+        return _BCV_PAGO_MOVIL_P2P_PCT, (2.00, 14.00)
+    return _BCV_PAGO_MOVIL_P2P_PCT, (14.00,)
 
 _PAGO_MOVIL_KEYWORDS: tuple[str, ...] = PAGO_MOVIL_KEYWORDS
 
@@ -4284,9 +4303,11 @@ class BankStatementImporter:
                 ignore_count += 1
                 continue
 
-            # Comisión implícita Banesco: fila inmediata con misma ref por ~0.30%
+            # Comisión implícita Banesco: fila inmediata con misma ref por ~0.30% o tarifa mínima Bs. 14.00
             is_implicit_banesco_fee = False
+            implicit_fee_note = "Comisión bancaria 0.30% Banesco Pago Móvil detectada"
             curr_compact = re.sub(r"\s+", "", normalize_text(r.concept))
+            is_banesco_stmt = normalize_bank_name(result.bank_name) == "BANESCO"
             if (
                 idx > 0
                 and r.movement_type == "DEBIT"
@@ -4294,32 +4315,46 @@ class BankStatementImporter:
             ):
                 prev_r = chron_rows[idx - 1]
                 prev_compact = re.sub(r"\s+", "", normalize_text(prev_r.concept))
+                has_banesco_or_movil_cue = (
+                    is_banesco_stmt
+                    or "BANESCO" in curr_compact
+                    or "PAGOMOVIL" in curr_compact
+                    or "MOVIL" in curr_compact
+                    or "CCE" in curr_compact
+                    or "BANESCO" in prev_compact
+                    or "PAGOMOVIL" in prev_compact
+                    or "MOVIL" in prev_compact
+                    or "CCE" in prev_compact
+                )
                 if (
                     prev_r.movement_type == "DEBIT"
                     and prev_r.suggested_action != "BANK_FEE"
                     and prev_r.date_vet == r.date_vet
                     and prev_r.reference_number == r.reference_number
-                    and (
-                        "BANESCO" in curr_compact
-                        or "PAGOMOVIL" in curr_compact
-                        or "MOVIL" in curr_compact
-                        or "CCE" in curr_compact
-                        or "BANESCO" in prev_compact
-                        or "PAGOMOVIL" in prev_compact
-                        or "MOVIL" in prev_compact
-                        or "CCE" in prev_compact
-                    )
+                    and has_banesco_or_movil_cue
                     and 0.0 < r.amount_ves < prev_r.amount_ves
                 ):
-                    expected_fee = round(prev_r.amount_ves * 0.003, 2)
+                    pm_pct, min_fees = _resolve_bcv_pago_movil_tariff(r.date_vet)
+                    expected_fee = round(prev_r.amount_ves * pm_pct, 2)
                     tol = max(0.05, round(prev_r.amount_ves * 0.0005, 2))
                     if abs(r.amount_ves - expected_fee) <= tol:
                         is_implicit_banesco_fee = True
+                    else:
+                        for min_fee in min_fees:
+                            if (
+                                expected_fee <= (min_fee + 0.05)
+                                and abs(r.amount_ves - min_fee) <= 0.05
+                            ):
+                                is_implicit_banesco_fee = True
+                                implicit_fee_note = (
+                                    f"Comisión bancaria mínima Bs. {min_fee:.2f} Banesco detectada"
+                                )
+                                break
 
             if is_implicit_banesco_fee:
                 r.suggested_action = "BANK_FEE"
                 r.bank_fee_ves = r.amount_ves
-                r.notes = "Comisión bancaria 0.30% Banesco Pago Móvil detectada"
+                r.notes = implicit_fee_note
                 fee_count += 1
             else:
                 r.suggested_action = "P2P_UNMATCHED"
@@ -4560,9 +4595,31 @@ class BankStatementImporter:
                         "decision_reason": f"{badge_txt}. Búsqueda P2P previa: {order_audit['decision_reason']}",
                     }
                 else:
-                    row.suggested_action = "P2P_UNMATCHED"
-                    row.match_audit = order_audit
-                    unmatched_count += 1
+                    _, min_fees = _resolve_bcv_pago_movil_tariff(row.date_vet)
+                    matched_min_fee = (
+                        next((mf for mf in min_fees if abs(row.amount_ves - mf) <= 0.05), None)
+                        if (
+                            row.movement_type == "DEBIT"
+                            and (row.payment_method == "PAGO_MOVIL" or norm_stmt_bank == "BANESCO")
+                        )
+                        else None
+                    )
+                    if matched_min_fee is not None:
+                        row.suggested_action = "BANK_FEE"
+                        row.bank_fee_ves = row.amount_ves
+                        row.notes = (
+                            f"Comisión mínima / rechazo Pago Móvil BCV (Bs. {matched_min_fee:.2f})"
+                        )
+                        row.match_audit = {
+                            **order_audit,
+                            "stage": "BANK_FEE",
+                            "decision_reason": f"{row.notes}. {order_audit['decision_reason']}",
+                        }
+                        fee_count += 1
+                    else:
+                        row.suggested_action = "P2P_UNMATCHED"
+                        row.match_audit = order_audit
+                        unmatched_count += 1
 
         preview.duplicate_count = dup_count
         preview.p2p_matched_count = match_count

@@ -330,3 +330,122 @@ def test_resolve_period_opening_caches_intermediate_months() -> None:
     assert (int(user.id), 2026, 2, "FIFO") in pc._OPENING_CACHE
     assert (int(user.id), 2026, 1, "FIFO") in pc._OPENING_CACHE
     db.close()
+
+
+def test_banesco_implicit_030pct_transfer_and_min_14bs_same_ref_fees() -> None:
+    """En extractos Banesco, débitos contiguos misma fecha/ref por 0.30% o tarifa mínima Bs. 14,00 son BANK_FEE aunque el concepto sea TRANSFERENCIA."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    db.add(
+        Order(
+            user_id=user.id,
+            order_number="ORD-BAN-30",
+            trade_type="BUY",
+            asset="USDT",
+            fiat="VES",
+            crypto_amount=100.0,
+            fiat_amount=151_971.99,
+            unit_price=1519.72,
+            fee_crypto=0.0,
+            fee_fiat=0.0,
+            bcv_rate=930.0,
+            order_status="COMPLETED",
+            payment_method="Banesco",
+            created_at=datetime(2026, 10, 30, 16, 0, 0),
+        )
+    )
+    db.commit()
+
+    # Caso 1: 0.30% (455.91 = trunc(151971.99 * 0.003)) con concepto genérico sin "MOVIL"/"BANESCO"
+    # Caso 2: Monto pequeño (2000.00 -> 0.30% = 6.00 < 14.00) con tarifa mínima Bs. 14.00 misma fecha/ref
+    csv_bytes = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-10-30;63035661116;TRF PAGO TERCEROS OTRO BCO;151971,99;0,00;500000,00\n"
+        b"2026-10-30;63035661116;CARGO OPERACION BANCARIA;455,91;0,00;499544,09\n"
+        b"2026-10-30;62880586964;TRF PAGO TERCEROS OTRO BCO;2000,00;0,00;497544,09\n"
+        b"2026-10-30;62880586964;CARGO PAGO A TERCEROS;14,00;0,00;497530,09\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="banesco_oct_fees.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+
+    assert preview.total_rows == 4
+    assert preview.rows[0].suggested_action == "P2P_MATCH"
+    assert preview.rows[1].suggested_action == "BANK_FEE"
+    assert preview.rows[1].bank_fee_ves == 455.91
+    assert preview.rows[2].suggested_action == "P2P_UNMATCHED"
+    assert preview.rows[3].suggested_action == "BANK_FEE"
+    assert preview.rows[3].bank_fee_ves == 14.00
+    assert preview.bank_fee_count == 2
+    assert preview.unmatched_count == 1
+    db.close()
+
+
+def test_banesco_standalone_14bs_rejected_pago_movil_is_bank_fee() -> None:
+    """Tarifario BCV vigente: cargo aislado de Bs. 14,00 sin orden P2P en Pago Móvil/Banesco corresponde a comisión mínima o rechazo (5.2.01)."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    csv_bytes = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-10-30;63036158289;PAGO MOVIL RECHAZADO ENVIO;14,00;0,00;497516,09\n"
+        b"2026-10-30;63036747576;TRF PAGO TERCEROS;12000,00;0,00;485516,09\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="banesco_pm_rechazo.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+
+    assert preview.total_rows == 2
+    assert preview.rows[0].suggested_action == "BANK_FEE"
+    assert preview.rows[0].bank_fee_ves == 14.00
+    assert preview.rows[0].match_audit is not None
+    assert preview.rows[0].match_audit["stage"] == "BANK_FEE"
+    assert preview.rows[1].suggested_action == "P2P_UNMATCHED"
+    assert preview.bank_fee_count == 1
+    assert preview.unmatched_count == 1
+    db.close()
+
+
+def test_january_2026_statement_uses_2bs_historical_bcv_tariff_and_does_not_misclassify_14bs() -> None:
+    """Enero 2026 (previo a G.O. 43.427 / 7.073): mínimo/rechazo Pago Móvil era Bs. 2,00 y un débito aislado de Bs. 14,00 NO debe forzarse a BANK_FEE."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    csv_bytes = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-01-15;61001122334;TRF PAGO TERCEROS;300,00;0,00;10000,00\n"
+        b"2026-01-15;61001122334;CARGO PAGO A TERCEROS;2,00;0,00;9998,00\n"
+        b"2026-01-15;61001122335;PAGO MOVIL RECHAZADO ENVIO;2,00;0,00;9996,00\n"
+        b"2026-01-15;61009988776;PAGO MOVIL SALIENTE;14,00;0,00;9982,00\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="banesco_ene_2026.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+
+    assert preview.total_rows == 4
+    assert preview.rows[0].suggested_action == "P2P_UNMATCHED"
+    assert preview.rows[1].suggested_action == "BANK_FEE"
+    assert preview.rows[1].bank_fee_ves == 2.00
+    assert preview.rows[2].suggested_action == "BANK_FEE"
+    assert preview.rows[2].bank_fee_ves == 2.00
+    # Bs. 14,00 aislado en enero 2026 no correspondía al mínimo vigente de Bs. 2,00
+    assert preview.rows[3].suggested_action == "P2P_UNMATCHED"
+    assert preview.bank_fee_count == 2
+    assert preview.unmatched_count == 2
+    db.close()

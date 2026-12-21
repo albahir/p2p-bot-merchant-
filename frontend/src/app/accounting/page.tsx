@@ -1838,6 +1838,16 @@ export default function AccountingPage() {
 
             <button
               type="button"
+              onClick={() => void loadConvertAuditModal(false)}
+              title="Ver auditoría cronológica PEPS / FIFO de conversiones, fechas VET, tasa BCV y saldo acumulado"
+              className="px-2.5 sm:px-3 py-1.5 rounded-lg bg-surface-container border border-[#283140] hover:border-sky-400/60 text-slate-200 text-xs font-mono font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer"
+            >
+              <span className="material-symbols-outlined text-[15px] text-sky-400">manage_search</span>
+              <span>Auditar FIFO</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 const initActualBanks: Record<string, number> = {};
                 for (const b of bankBoxes) {
@@ -2231,28 +2241,38 @@ export default function AccountingPage() {
               </div>
 
               {p2pFeeUsdt > 0 && (
-                <div className="px-2 py-1 rounded-md bg-surface-container/60 border border-[#1e2430]/80 flex items-center justify-between text-[10px] font-mono text-slate-400 tabular-nums">
-                  <span>Comisiones P2P Binance</span>
-                  <span className="text-slate-300">-{p2pFeeUsdt.toFixed(4)}</span>
+                <div
+                  className="p-2.5 rounded-lg bg-surface-container border border-[#1e2430] flex items-center justify-between gap-2 font-mono tabular-nums"
+                  title="Comisiones retenidas por Binance en órdenes P2P del período (Cuenta 5.1.02 · deducible ISLR)"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[9px] text-slate-400 uppercase tracking-wider truncate">
+                      Comisiones P2P Binance (5.1.02)
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-0.5 truncate">
+                      Costo operativo deducible del mes
+                    </div>
+                  </div>
+                  <div className="text-xs sm:text-sm font-bold text-amber-300 whitespace-nowrap shrink-0">
+                    -{p2pFeeUsdt.toFixed(4)} USDT
+                  </div>
                 </div>
               )}
 
               {(periodConfig?.convert_total_pairs ?? 0) > 0 && (
-                <div className="px-2 py-1 rounded-md bg-surface-container border border-[#283140] flex items-center justify-between gap-2 text-[10px] font-mono text-slate-300 tabular-nums">
-                  <span className="truncate">
-                    Convert: {periodConfig?.convert_oldest_at || "-"} → {periodConfig?.convert_newest_at || "-"}
+                <div
+                  className="px-2.5 py-1.5 rounded-lg bg-surface-container border border-[#1e2430] flex items-center justify-between gap-2 text-[11px] font-mono text-slate-300 tabular-nums"
+                  title="Cobertura histórica de conversiones sincronizadas (usa 'Auditar FIFO' en la barra superior para el detalle completo)"
+                >
+                  <span className="truncate text-slate-400">
+                    Convert:{" "}
+                    <span className="text-slate-200">
+                      {periodConfig?.convert_oldest_at || "-"} → {periodConfig?.convert_newest_at || "-"}
+                    </span>
                   </span>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="font-semibold text-white">{periodConfig?.convert_total_pairs} op.</span>
-                    <button
-                      type="button"
-                      onClick={() => void loadConvertAuditModal(false)}
-                      className="text-sky-300 hover:underline cursor-pointer"
-                      title="Ver auditoría cronológica por fecha/hora VET, tasa BCV y saldo FIFO USDT"
-                    >
-                      Auditar FIFO
-                    </button>
-                  </div>
+                  <span className="font-semibold text-white shrink-0">
+                    {periodConfig?.convert_total_pairs} op.
+                  </span>
                 </div>
               )}
 
@@ -2277,34 +2297,70 @@ export default function AccountingPage() {
                 )}
 
               <div className="space-y-1.5 text-[10px] font-mono">
-                <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5">
-                  <select
-                    aria-label="Alcance de sincronización Binance"
-                    value={binanceSyncScope}
-                    onChange={(e) => setBinanceSyncScope(e.target.value as BinanceSyncScope)}
-                    disabled={syncingBinancePay || periodClosed}
-                    className="h-8 flex-1 min-w-[140px] px-2 rounded-lg bg-surface-container-lowest border border-[#283140] text-[10px] text-slate-200"
-                  >
-                    <option value="month">Mes actual (Pay · Spot · Convert)</option>
-                    <option value="convert_180d">Convert API: últimos 180 días</option>
-                    <option value="convert_prev_180d">
-                      Convert API: +180d previos{periodConfig?.convert_oldest_at ? ` (antes de ${periodConfig.convert_oldest_at})` : ""}
-                    </option>
-                  </select>
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                    <span className="text-[11px] font-sans font-semibold text-white shrink-0">
+                      Ventana API:
+                    </span>
+                    <div
+                      role="group"
+                      aria-label="Alcance de sincronización Binance"
+                      className="flex-1 sm:flex-initial grid grid-cols-3 sm:flex items-center gap-1 bg-surface-container p-1 rounded-lg border border-[#1e2430]"
+                    >
+                      {(
+                        [
+                          {
+                            id: "month" as BinanceSyncScope,
+                            label: "Mes",
+                            title: "Mes actual (Pay · Spot · Convert)",
+                          },
+                          {
+                            id: "convert_180d" as BinanceSyncScope,
+                            label: "180d",
+                            title: "Convert API: últimos 180 días",
+                          },
+                          {
+                            id: "convert_prev_180d" as BinanceSyncScope,
+                            label: "+180d prev.",
+                            title: `Convert API: +180d previos${
+                              periodConfig?.convert_oldest_at
+                                ? ` (antes de ${periodConfig.convert_oldest_at})`
+                                : ""
+                            }`,
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          disabled={syncingBinancePay || periodClosed}
+                          onClick={() => setBinanceSyncScope(opt.id)}
+                          title={opt.title}
+                          className={`px-2 py-1 sm:py-0.5 rounded text-[11px] font-mono text-center whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50 ${
+                            binanceSyncScope === opt.id
+                              ? "bg-primary-container text-on-primary font-bold"
+                              : "text-slate-400 hover:text-white"
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   <button
                     type="button"
                     disabled={syncingBinancePay || periodClosed}
                     onClick={() => handleSyncBinancePay()}
-                    className="h-8 px-2.5 shrink-0 rounded-lg bg-surface-container-high border border-[#283140] hover:border-slate-500 text-slate-100 font-semibold flex items-center justify-center gap-1 whitespace-nowrap cursor-pointer disabled:opacity-50 transition-colors"
+                    className="h-8 px-3 shrink-0 rounded-lg bg-primary-container text-on-primary font-sans text-xs font-bold hover:brightness-110 disabled:opacity-50 transition-[filter] flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                     title="Ejecutar sincronización seleccionada desde API oficial Binance"
                   >
                     <span
                       aria-hidden="true"
-                      className={`material-symbols-outlined text-[13px] text-sky-400 ${
+                      className={`material-symbols-outlined text-[15px] ${
                         syncingBinancePay ? "animate-spin" : ""
                       }`}
                     >
-                      sync
+                      {syncingBinancePay ? "sync" : "cloud_sync"}
                     </span>
                     <span>
                       {syncingBinancePay
