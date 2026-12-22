@@ -4879,15 +4879,33 @@ class BankStatementImporter:
                     else o_dt.astimezone(VET_TZ)
                 )
                 cand_date_vet = o_vet.strftime("%Y-%m-%d %H:%M")
-                day_diff = abs((o_vet.date() - row_day).days)
-                if day_diff > 2:
+                signed_days = (row_day - o_vet.date()).days
+                day_diff = abs(signed_days)
+                is_weekend_holiday_settlement = (
+                    (signed_days == 3 and (o_vet.date().weekday() >= 4 or row_day.weekday() in (1, 2)))
+                    or (
+                        signed_days == 4
+                        and o_vet.date().weekday() in (3, 4, 5)
+                        and row_day.weekday() in (0, 2)
+                    )
+                )
+                if day_diff > 2 and not is_weekend_holiday_settlement:
                     rejected_counts["day_out_of_range"] += 1
                     continue
                 o_utc_naive = o_dt.astimezone(UTC).replace(tzinfo=None) if o_dt.tzinfo is not None else o_dt
                 time_diff_sec = abs((o_utc_naive - row_utc_naive).total_seconds())
 
             # Puntuación multi-factorial para desambiguar montos redondos repetidos (ej. 10x 100.000 Bs)
-            date_pts = 60.0 if day_diff == 0 else (50.0 if day_diff == 1 else 38.0)
+            if day_diff == 0:
+                date_pts = 60.0
+            elif day_diff == 1:
+                date_pts = 50.0
+            elif day_diff == 2:
+                date_pts = 38.0
+            elif day_diff == 3:
+                date_pts = 28.0
+            else:
+                date_pts = 22.0
 
             # Banco reportado por Binance vs Banco del estado de cuenta
             bank_pts = 0.0
@@ -5012,6 +5030,11 @@ class BankStatementImporter:
 
         best_days = -neg_days
         confidence = min(99.0, max(75.0, round(best_score, 1))) if best_days <= 1 else 78.0
+        bridge_note = ""
+        if best_days == 3:
+            bridge_note = " · liquidación diferida +3d (fin de semana / lunes bancario)"
+        elif best_days >= 4:
+            bridge_note = " · liquidación diferida +4d (puente largo / Carnaval o Semana Santa)"
         return (
             best_order,
             confidence,
@@ -5019,7 +5042,7 @@ class BankStatementImporter:
                 "stage": "P2P_MATCH",
                 "decision_reason": (
                     f"Cruce aprobado con {best_order.order_number} "
-                    f"(puntaje {best_score:.1f}, confianza {confidence:.0f}%)"
+                    f"(puntaje {best_score:.1f}, confianza {confidence:.0f}%{bridge_note})"
                 ),
                 "candidates_checked": len(scored),
                 "pool_size": len(pool),

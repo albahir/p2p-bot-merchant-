@@ -7,6 +7,8 @@
 - **Entorno Virtual**: `.venv` configurado y verificado con Python 3.13.
 - **Base de Datos**: `p2p_bot.db` (SQLite local) activo y poblado.
 - **Punto de Entrada Central**: `src/main.py` (`P2PBotEngine`).
+- **Fix Notificación PEPS sin falsos positivos (`src/reporting/fiscal_reconciler.py`, `frontend/src/app/orders/page.tsx`)**: `needs_csv_over_180d` ya no se activa si existen compras P2P previas a `min(uncovered_dates)` (evita decir "Falta historial CSV" cuando ya está cargado), y la notificación detalla acciones claras (clasificar depósitos pendientes o registrar Saldo Inicial USDT).
+- **Fix Conciliación Lunes Bancario (+3d) y Puentes Largos (+4d Carnaval/Semana Santa) en `src/integrations/statement_importer.py`**: Permitida la liquidación diferida `+3d` (fin de semana/lunes bancario, `28.0` pts) y `+4d` (Jue/Vie/Sáb → Lun/Mié como Carnaval/Semana Santa, `22.0` pts) con nota explícita en `match_audit.decision_reason` y sin abrir `+3d/+4d` entre semana (`33 passed` + `ruff check`).
 - **Fix Importación CSV/Excel 365d y Sync API 180d (`src/core/binance_history_syncer.py`, `src/security/file_guards.py`)**: Eliminado el tope artificial de filas en `import_orders_file` (`max_rows=None` por defecto, acotado por `MAX_ORDERS_UPLOAD_BYTES = 50 MB` y con advertencia explícita si se pasa `max_rows` y se alcanza), propagación de warnings en `src/api/routes/orders.py`, y subdivisión automática en mitades + continuación en `sync_orders` cuando una ventana de 30d falla por timeout/volumen sin ser límite de 6 meses.
 - **Agentes del Sistema (`.github/agents/`)**:
   - `pm.md`: Product Manager.

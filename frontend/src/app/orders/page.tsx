@@ -498,30 +498,35 @@ export default function OrdersPage() {
           ? `entre ${fiscalSummary.uncovered_date_from} y ${fiscalSummary.uncovered_date_to} (VET)`
           : "en ventas históricas";
       details.push(
-        `Vacío PEPS: ${uncoveredAmt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} USDT en ${fiscalSummary.uncovered_orders_count ?? 0} venta(s) ${rangeStr}.`
-      );
-    }
-    if (agedLots) {
-      details.push(
-        `Cola PEPS envejecida: ${(fiscalSummary.aged_lots_pct ?? 0).toFixed(1)}% de ventas consumió lotes de hasta ${Math.round(fiscalSummary.max_consumed_lot_age_days ?? 0)} días (salidas Pay/on-chain sin descargar o corte pendiente).`
-      );
-    }
-    if (convShort > 0) {
-      details.push(
-        `Por Convert: ${convShort} salida(s) (~${(fiscalSummary.convert_shortfall_crypto ?? 0).toFixed(2)} USDC/cripto) sin lote previo.`
+        `Vacío PEPS: ${uncoveredAmt.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 4 })} USDT en ${fiscalSummary.uncovered_orders_count ?? 0} venta(s) ${rangeStr} superaron el inventario acumulado en ese momento.`
       );
     }
     if (pendingDep > 0 || pendingWdr > 0) {
       details.push(
-        `Movimientos pendientes por clasificar: ${pendingDep} depósito(s) (${(fiscalSummary.pending_deposits_crypto ?? 0).toFixed(2)}) y ${pendingWdr} retiro(s) (${(fiscalSummary.pending_withdrawals_crypto ?? 0).toFixed(2)}).`
+        `Movimientos sin clasificar en Contabilidad → Movimientos USDT: ${pendingDep} depósito(s) (${(fiscalSummary.pending_deposits_crypto ?? 0).toLocaleString("es-VE", { maximumFractionDigits: 2 })} USDT) y ${pendingWdr} retiro(s) (${(fiscalSummary.pending_withdrawals_crypto ?? 0).toLocaleString("es-VE", { maximumFractionDigits: 2 })} USDT). Mientras sigan pendientes, no suman al Kardex.`
+      );
+    }
+    if (convShort > 0) {
+      details.push(
+        `Convert sin lote previo: ${convShort} conversión(es) (~${(fiscalSummary.convert_shortfall_crypto ?? 0).toLocaleString("es-VE", { maximumFractionDigits: 2 })} USDC/cripto) ocurrieron antes de tener saldo registrado en esa moneda.`
       );
     }
     if (fiscalSummary.needs_csv_over_180d) {
       details.push(
-        "Falta historial CSV (.csv/.xlsx) de Binance Web para cubrir órdenes P2P mayores a 180 días."
+        "No hay compras P2P previas a 180 días en el historial; si operabas antes de esa fecha, sube el CSV (.csv/.xlsx) de Binance Web."
+      );
+    } else if (hasMissing) {
+      details.push(
+        `Solución: registra tu Saldo Inicial de USDT al ${fiscalSummary.uncovered_date_from || "inicio del período"} en Contabilidad o clasifica los depósitos pendientes de esas fechas.`
       );
     }
-    for (const w of invWarnings.slice(0, 3)) {
+    if (agedLots && !hasMissing) {
+      details.push(
+        `Cola PEPS envejecida: ${(fiscalSummary.aged_lots_pct ?? 0).toFixed(1)}% de ventas consumió lotes de hasta ${Math.round(fiscalSummary.max_consumed_lot_age_days ?? 0)} días (revisa salidas Pay/on-chain pendientes o fija fecha de corte).`
+      );
+    }
+    for (const w of invWarnings.slice(0, 2)) {
+      if (w.includes("inventario insuficiente en PEPS") || w.includes("CONVERT:")) continue;
       if (!details.some((d) => d === w)) details.push(w);
     }
 

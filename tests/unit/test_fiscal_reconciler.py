@@ -183,3 +183,44 @@ def test_fiscal_reconciler_persist_snapshot(db_session: Session):
     updated_snapshot = reconciler.save_snapshot(updated_result)
     assert updated_snapshot.id == snapshot.id
     assert updated_snapshot.status == "DISCREPANCY"
+
+
+def test_needs_csv_over_180d_false_when_older_buy_orders_already_present(db_session):
+    """Si ya existen compras P2P previas a 180d, no debe marcar falsamente que falta el CSV."""
+    from datetime import UTC, datetime
+
+    from src.data.models import Order
+    from src.reporting.fiscal_reconciler import FiscalReconciler
+
+    buy_jan = Order(
+        order_number="ORD-JAN-BUY-1",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=10000.0,
+        crypto_amount=100.0,
+        unit_price=100.0,
+        bcv_rate=50.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 1, 5, 12, 0, tzinfo=UTC),
+    )
+    sell_jan = Order(
+        order_number="ORD-JAN-SELL-1",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=22000.0,
+        crypto_amount=200.0,
+        unit_price=110.0,
+        bcv_rate=50.0,
+        order_status="COMPLETED",
+        created_at=datetime(2026, 1, 10, 12, 0, tzinfo=UTC),
+    )
+    db_session.add_all([buy_jan, sell_jan])
+    db_session.commit()
+
+    reconciler = FiscalReconciler(db_session=db_session)
+    res = reconciler.reconcile_period(period="2026-01", cost_method="FIFO")
+    assert res.uncovered_usdt > 0
+    assert res.needs_csv_over_180d is False
+

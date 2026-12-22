@@ -449,3 +449,162 @@ def test_january_2026_statement_uses_2bs_historical_bcv_tariff_and_does_not_misc
     assert preview.bank_fee_count == 2
     assert preview.unmatched_count == 2
     db.close()
+
+
+def test_long_weekend_lunes_bancario_saturday_order_matches_tuesday_settlement() -> None:
+    """Sábado (2026-10-10) liquidado el martes (2026-10-13) por lunes bancario (+3d) debe conciliar, sin abrir +3d entre semana."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from src.data.models import Order
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    vet = timezone(timedelta(hours=-4))
+    sat_order = Order(
+        user_id=int(user.id),
+        order_number="ORD-LUNES-BANCARIO-001",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=15791.57,
+        crypto_amount=16.5,
+        unit_price=957.06,
+        order_status="COMPLETED",
+        payment_method="Banesco",
+        created_at=datetime(2026, 10, 10, 14, 30, tzinfo=vet).astimezone(UTC),
+    )
+    midweek_order = Order(
+        user_id=int(user.id),
+        order_number="ORD-MIDWEEK-3D-002",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=19999.00,
+        crypto_amount=20.0,
+        unit_price=999.95,
+        order_status="COMPLETED",
+        payment_method="Banesco",
+        created_at=datetime(2026, 10, 12, 14, 30, tzinfo=vet).astimezone(UTC),
+    )
+    db.add_all([sat_order, midweek_order])
+    db.commit()
+
+    csv_bytes = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-10-13;62745001122;MOVIL CCE;15791,57;0,00;50000,00\n"
+        b"2026-10-15;62745009999;MOVIL CCE;19999,00;0,00;30001,00\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="banesco_oct_lunes_bancario.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+
+    assert preview.rows[0].suggested_action == "P2P_MATCH"
+    assert preview.rows[0].matched_order_number == "ORD-LUNES-BANCARIO-001"
+    # Lunes (10-12) -> Jueves (10-15) no es fin de semana/lunes bancario: sigue rechazándose
+    assert preview.rows[1].suggested_action == "P2P_UNMATCHED"
+    db.close()
+
+
+def test_long_holiday_4d_carnaval_and_semana_santa_settlement() -> None:
+    """Carnaval (Sáb→Mié +4d) y Semana Santa (Jue→Lun +4d) deben conciliar con nota explícita, sin abrir +4d entre semana."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from src.data.models import Order
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    vet = timezone(timedelta(hours=-4))
+    carnaval_order = Order(
+        user_id=int(user.id),
+        order_number="ORD-CARNAVAL-4D-001",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=12500.00,
+        crypto_amount=15.0,
+        unit_price=833.33,
+        order_status="COMPLETED",
+        payment_method="Banesco",
+        created_at=datetime(2026, 2, 14, 15, 0, tzinfo=vet).astimezone(UTC),  # Sábado
+    )
+    semana_santa_order = Order(
+        user_id=int(user.id),
+        order_number="ORD-SEMANA-SANTA-4D-002",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=25400.00,
+        crypto_amount=30.0,
+        unit_price=846.67,
+        order_status="COMPLETED",
+        payment_method="Banesco",
+        created_at=datetime(2026, 4, 2, 16, 0, tzinfo=vet).astimezone(UTC),  # Jueves Santo
+    )
+    midweek_order = Order(
+        user_id=int(user.id),
+        order_number="ORD-NO-BRIDGE-4D-003",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=18888.00,
+        crypto_amount=20.0,
+        unit_price=944.40,
+        order_status="COMPLETED",
+        payment_method="Banesco",
+        created_at=datetime(2026, 10, 13, 12, 0, tzinfo=vet).astimezone(UTC),  # Martes
+    )
+    db.add_all([carnaval_order, semana_santa_order, midweek_order])
+    db.commit()
+
+    # Carnaval +4d (Sáb 14-02 -> Mié 18-02)
+    csv_carnaval = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-02-18;62000111222;MOVIL CCE;12500,00;0,00;40000,00\n"
+    )
+    prev_carnaval = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_carnaval,
+        filename="banesco_carnaval.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+    assert prev_carnaval.rows[0].suggested_action == "P2P_MATCH"
+    assert prev_carnaval.rows[0].matched_order_number == "ORD-CARNAVAL-4D-001"
+    assert "puente largo" in (prev_carnaval.rows[0].match_audit or {}).get("decision_reason", "").lower()
+
+    # Semana Santa +4d (Jue 02-04 -> Lun 06-04) y rechazo Mar 13-10 -> Sáb 17-10 (+4d sin puente)
+    csv_ss = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-04-06;62000333444;TRANS,CTAS. A TERCEROS;0,00;25400,00;65400,00\n"
+    )
+    prev_ss = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_ss,
+        filename="banesco_semana_santa.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+    assert prev_ss.rows[0].suggested_action == "P2P_MATCH"
+    assert prev_ss.rows[0].matched_order_number == "ORD-SEMANA-SANTA-4D-002"
+
+    csv_no_bridge = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-10-17;62000555666;MOVIL CCE;18888,00;0,00;10000,00\n"
+    )
+    prev_no = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_no_bridge,
+        filename="banesco_no_bridge.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+    assert prev_no.rows[0].suggested_action == "P2P_UNMATCHED"
+    db.close()

@@ -889,9 +889,24 @@ class FiscalReconciler:
         uncovered_date_from = min(uncovered_dates).isoformat() if uncovered_dates else None
         uncovered_date_to = max(uncovered_dates).isoformat() if uncovered_dates else None
         now_vet_day = datetime.now(UTC).astimezone(timezone(timedelta(hours=-4))).date()
-        needs_csv_over_180d = bool(
-            uncovered_dates and min(uncovered_dates) < (now_vet_day - timedelta(days=180))
-        )
+        needs_csv_over_180d = False
+        if uncovered_dates and min(uncovered_dates) < (now_vet_day - timedelta(days=180)):
+            earliest_uncovered = min(uncovered_dates)
+            has_older_buy_history = False
+            for o in asset_orders:
+                if str(getattr(o, "trade_type", "") or "").upper() != "BUY":
+                    continue
+                o_dt = getattr(o, "created_at", None)
+                if o_dt is None:
+                    continue
+                try:
+                    o_vet_d = hist_svc_wd.to_venezuela_time(cast(datetime, o_dt)).date()
+                    if o_vet_d <= earliest_uncovered:
+                        has_older_buy_history = True
+                        break
+                except (RuntimeError, ValueError, TypeError):
+                    continue
+            needs_csv_over_180d = not has_older_buy_history
 
         import re as _re
 
