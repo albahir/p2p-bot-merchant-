@@ -38,7 +38,7 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PdfReadError
 from sqlalchemy.orm import Session, sessionmaker
 
-from src.data.models import BankVoucher, FiscalPeriodSnapshot, Order
+from src.data.models import BankVoucher, FiscalPeriodSnapshot, Order, User
 from src.data.repositories import BankVoucherRepository, OrderRepository, _apply_user_scope
 from src.integrations.ai_assistant import AIKeyPool
 from src.reporting.accounting_engine import AccountingEngine
@@ -4600,10 +4600,10 @@ class BankStatementImporter:
         voucher_repo = BankVoucherRepository(db, user_id=user_id)
         order_repo = OrderRepository(db, user_id=user_id)
 
-        # Acotar consultas al rango real del extracto (±4 días) sin ningún límite truncado de 500/2000 filas
+        # Acotar consultas al rango real del extracto (±5 días UTC para cubrir días VET completos en ventana ±4d)
         row_dates = [r.voucher_datetime_utc for r in preview.rows]
-        min_dt = (min(row_dates) - timedelta(days=4)).astimezone(UTC).replace(tzinfo=None)
-        max_dt = (max(row_dates) + timedelta(days=4)).astimezone(UTC).replace(tzinfo=None)
+        min_dt = (min(row_dates) - timedelta(days=5)).astimezone(UTC).replace(tzinfo=None)
+        max_dt = (max(row_dates) + timedelta(days=5)).astimezone(UTC).replace(tzinfo=None)
 
         already_matched_orders = voucher_repo.list_associated_order_numbers(user_id=user_id)
         existing_vouchers = voucher_repo.list_by_date_range(min_dt, max_dt, user_id=user_id)
@@ -4710,9 +4710,15 @@ class BankStatementImporter:
         cancelled_order_alerts_count = 0
         refund_pair_orders: set[str] = set()
         used_order_numbers: set[str] = set()
+        used_cancelled_slots: set[tuple[str, str]] = set()
         matched_row_by_order: dict[str, tuple[str, str]] = {}
         used_transfer_voucher_ids: set[int] = set()
         norm_stmt_bank = normalize_bank_name(preview.bank_name)
+        single_bank_mode = False
+        if user_id is not None:
+            user_obj = db.query(User).filter(User.id == user_id).first()
+            if user_obj is not None and len(user_obj.preferred_banks) == 1:
+                single_bank_mode = True
 
         for row in preview.rows:
             # 1. Deduplicación contra BankVoucher existentes del mismo usuario (O(1) por referencia)
@@ -4812,11 +4818,15 @@ class BankStatementImporter:
                 row.match_audit = order_audit
                 match_count += 1
             else:
-                transfer_match = self._find_interbank_transfer_match(
-                    row=row,
-                    norm_stmt_bank=norm_stmt_bank,
-                    existing_vouchers=existing_vouchers,
-                    used_transfer_voucher_ids=used_transfer_voucher_ids,
+                transfer_match = (
+                    None
+                    if single_bank_mode
+                    else self._find_interbank_transfer_match(
+                        row=row,
+                        norm_stmt_bank=norm_stmt_bank,
+                        existing_vouchers=existing_vouchers,
+                        used_transfer_voucher_ids=used_transfer_voucher_ids,
+                    )
                 )
                 if transfer_match is not None:
                     v_match, other_bank_label = transfer_match
@@ -4867,6 +4877,7 @@ class BankStatementImporter:
                             row=row,
                             non_completed_by_bucket=non_completed_by_bucket,
                             stmt_rows_by_bucket=stmt_rows_by_bucket,
+                            used_cancelled_slots=used_cancelled_slots,
                         )
                         if cancelled_match is not None:
                             diag_info, diag_msg = cancelled_match
@@ -4921,6 +4932,7 @@ class BankStatementImporter:
             "bank_fee_count": fee_count,
             "cancelled_order_alerts_count": cancelled_order_alerts_count,
             "refund_pairs_count": len(refund_pair_orders),
+            "single_bank_mode": single_bank_mode,
             "unmatched_unknown_concepts": unknown_concepts,
             "daily_binance_reconciliation": daily_binance_reconciliation,
         }
@@ -4958,6 +4970,7 @@ class BankStatementImporter:
         row: ParsedStatementRow,
         non_completed_by_bucket: dict[int, list[Order]],
         stmt_rows_by_bucket: dict[tuple[str, int], list[ParsedStatementRow]],
+        used_cancelled_slots: set[tuple[str, str]] | None = None,
     ) -> tuple[dict[str, Any], str] | None:
         """Diagnostica si un movimiento bancario sin orden COMPLETED coincide con una orden CANCELLED / UNPAID o par de devolución (+/-)."""
         if not non_completed_by_bucket or row.amount_ves <= 0.0:
@@ -4967,8 +4980,10 @@ class BankStatementImporter:
         expected_trade = "BUY" if row.movement_type == "DEBIT" else "SELL"
         opposite_movement = "CREDIT" if row.movement_type == "DEBIT" else "DEBIT"
         b_amt = round(row.amount_ves)
+        is_round_thousand = round(row.amount_ves % 1, 2) == 0.0 and (int(b_amt) % 1000 == 0)
+        max_day_diff = 1 if is_round_thousand else 2
 
-        # Verificar si en el mismo extracto existe un movimiento de sentido opuesto por igual monto (±4d) -> posible pago + devolución
+        # Verificar si en el mismo extracto existe un movimiento de sentido opuesto por igual monto (±1d redondo, ±2d decimal)
         opp_pool: list[ParsedStatementRow] = []
         for b in (b_amt - 1, b_amt, b_amt + 1):
             opp_pool.extend(stmt_rows_by_bucket.get((opposite_movement, b), ()))
@@ -4977,7 +4992,7 @@ class BankStatementImporter:
             if round(abs(float(opp.amount_ves or 0.0) - row.amount_ves), 2) > 0.99:
                 continue
             opp_day = datetime.strptime(opp.date_vet[:10], "%Y-%m-%d").date()
-            if abs((row_day - opp_day).days) <= 4:
+            if abs((row_day - opp_day).days) <= max_day_diff:
                 has_refund_pair = True
                 break
 
@@ -5000,10 +5015,13 @@ class BankStatementImporter:
                 continue
             ord_vet = o_dt.replace(tzinfo=UTC).astimezone(VET_TZ) if o_dt.tzinfo is None else o_dt.astimezone(VET_TZ)
             day_diff = abs((row_day - ord_vet.date()).days)
-            if day_diff > 4:
+            if day_diff > max_day_diff:
                 continue
             is_direct = str(ord_item.trade_type or "").upper() == expected_trade
             if not is_direct and not has_refund_pair:
+                continue
+            slot_role = "DIRECT" if is_direct else "REFUND"
+            if used_cancelled_slots is not None and (str(ord_item.order_number), slot_role) in used_cancelled_slots:
                 continue
             rank_key = (0 if is_direct else 1, amt_diff, day_diff, abs(ord_vet.hour - 12))
             if best is None or rank_key < best[0]:
@@ -5013,6 +5031,9 @@ class BankStatementImporter:
             return None
 
         _, nc_ord, amt_diff, day_diff, is_direct, ord_vet = best
+        role_label = "DIRECT" if is_direct else "REFUND"
+        if used_cancelled_slots is not None:
+            used_cancelled_slots.add((str(nc_ord.order_number), role_label))
         nc_status = str(nc_ord.order_status or "").upper()
         status_label = {
             "CANCELLED_BY_SYSTEM": "Cancelada por sistema (CANCELLED_BY_SYSTEM)",
@@ -5377,17 +5398,34 @@ class BankStatementImporter:
         scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
         best_score, _, _, neg_days, best_order, best_breakdown, _, _, best_amt_diff = scored[0]
 
+        def _score_eligible(s_val: float, bd: dict[str, float]) -> bool:
+            if s_val >= 20.0:
+                return True
+            b_pts = float(bd.get("bank_pts", 0.0) or 0.0)
+            a_pts = float(bd.get("amount_pts", 0.0) or 0.0)
+            return b_pts >= 0.0 and a_pts < 0.0 and (s_val - a_pts) >= 20.0
+
+        best_eligible = _score_eligible(best_score, best_breakdown)
+        best_bank_pts = float(best_breakdown.get("bank_pts", 0.0) or 0.0)
+        low_score_reason = (
+            "penalización por otro banco"
+            if best_bank_pts < 0
+            else "puntaje insuficiente por fecha/hora/redondeo"
+        )
+
         top_candidates: list[dict[str, Any]] = []
         for idx, (c_score, _, _, c_neg_days, c_ord, c_bd, c_date_vet, c_tdiff, c_amt_diff) in enumerate(scored[:3]):
-            selected = idx == 0 and best_score >= 20.0
+            selected = idx == 0 and best_eligible
             if selected:
                 rej_reason = (
-                    f"Seleccionada (puntaje >= 20 · Redondeo ±Bs. {c_amt_diff:.2f})"
+                    f"Seleccionada (puente redondeo ±Bs. {c_amt_diff:.2f})"
+                    if c_score < 20.0 and c_amt_diff > 0.05
+                    else f"Seleccionada (puntaje >= 20 · Redondeo ±Bs. {c_amt_diff:.2f})"
                     if c_amt_diff > 0.05
                     else "Seleccionada (mayor puntaje >= 20)"
                 )
-            elif best_score < 20.0:
-                rej_reason = "Descartada: puntaje total < 20 (penalización por otro banco/redondeo)"
+            elif not best_eligible:
+                rej_reason = f"Descartada: {low_score_reason} ({c_score:.1f})"
             else:
                 rej_reason = f"No elegida: superada por {best_order.order_number} ({best_score:.1f} vs {c_score:.1f})"
             top_candidates.append(
@@ -5413,7 +5451,7 @@ class BankStatementImporter:
                 }
             )
 
-        if best_score < 20.0:
+        if not best_eligible:
             return (
                 None,
                 0.0,
@@ -5421,7 +5459,7 @@ class BankStatementImporter:
                     "stage": "P2P_UNMATCHED",
                     "decision_reason": (
                         f"Candidatas evaluadas ({len(scored)}), pero puntaje máximo {best_score:.1f} < umbral 20.0 "
-                        f"(penalización por banco distinto)"
+                        f"({low_score_reason})"
                     ),
                     "candidates_checked": len(scored),
                     "pool_size": len(pool),

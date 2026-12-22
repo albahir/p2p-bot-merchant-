@@ -1984,6 +1984,7 @@ export default function OrdersPage() {
       </div>
 
       <StatementImportModal
+        configuredUserBanks={user?.preferred_banks}
         isOpen={Boolean(statementPreview)}
         preview={statementPreview}
         sourceFile={statementSourceFile}

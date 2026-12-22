@@ -1110,3 +1110,194 @@ def test_unmatched_statement_detects_cancelled_or_unpaid_order_and_refund_pair()
     assert enriched.audit_summary.get("cancelled_order_alerts_count") == 3
     assert (enriched.audit_summary.get("refund_pairs_count") or 0) >= 1
 
+
+def test_rounding_bridge_3d_4d_matches_completed_when_no_bank_conflict() -> None:
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    db.add_all(
+        [
+            # +3d (sábado 10 -> martes 13), sin banco reportado en Binance, redondeo +0.64 Bs
+            Order(
+                user_id=uid,
+                order_number="ORD_3D_ROUND",
+                trade_type="SELL",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=1400.0,
+                fiat_amount=1400000.00,
+                unit_price=1000.0,
+                order_status="COMPLETED",
+                payment_method=None,
+                counterparty_name="BuyerBridge3D",
+                created_at=datetime(2026, 10, 10, 15, 0, 0),
+            ),
+            # +4d (sábado 3 -> miércoles 7), sin banco reportado, redondeo +0.30 Bs
+            Order(
+                user_id=uid,
+                order_number="ORD_4D_ROUND",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=60.0,
+                fiat_amount=60000.00,
+                unit_price=1000.0,
+                order_status="COMPLETED",
+                payment_method=None,
+                counterparty_name="SellerBridge4D",
+                created_at=datetime(2026, 10, 3, 15, 0, 0),
+            ),
+            # +3d con otro banco explícito (Mercantil en extracto Banesco): NO debe cruzar
+            Order(
+                user_id=uid,
+                order_number="ORD_OTHER_BANK",
+                trade_type="SELL",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=500.0,
+                fiat_amount=500000.00,
+                unit_price=1000.0,
+                order_status="COMPLETED",
+                payment_method="Mercantil",
+                counterparty_name="OtherBankUser",
+                created_at=datetime(2026, 10, 10, 15, 0, 0),
+            ),
+        ]
+    )
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "13/10/2026;62864482546;TRANS,CTAS. A TERCEROS BANESCO;0,00;1400000,64;2000000,00\n"
+        "07/10/2026;62805873853;TRANS,CTAS. A TERCEROS BANESCO;60000,30;0,00;1939999,70\n"
+        "13/10/2026;62864999999;TRANS,CTAS. A TERCEROS BANESCO;0,00;500000,25;2440000,00\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_bridge_round.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    r_3d, r_4d, r_other = enriched.rows
+    assert r_3d.suggested_action == "P2P_MATCH"
+    assert r_3d.matched_order_number == "ORD_3D_ROUND"
+    assert r_4d.suggested_action == "P2P_MATCH"
+    assert r_4d.matched_order_number == "ORD_4D_ROUND"
+    assert r_other.suggested_action == "P2P_UNMATCHED"
+    assert r_other.matched_order_number is None
+
+
+def test_cancelled_match_does_not_multiply_on_round_amounts_and_respects_1_to_1() -> None:
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    db.add_all(
+        [
+            Order(
+                user_id=uid,
+                order_number="ORD_CANC_100K",
+                trade_type="SELL",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=100.0,
+                fiat_amount=100000.00,
+                unit_price=1000.0,
+                order_status="CANCELLED",
+                payment_method="Banesco",
+                counterparty_name="Grego100K",
+                created_at=datetime(2026, 10, 9, 15, 0, 0),
+            ),
+            Order(
+                user_id=uid,
+                order_number="ORD_CANC_10K",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=10.0,
+                fiat_amount=10000.00,
+                unit_price=1000.0,
+                order_status="CANCELLED",
+                payment_method="Banesco",
+                counterparty_name="Lee10K",
+                created_at=datetime(2026, 10, 15, 15, 0, 0),
+            ),
+        ]
+    )
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "05/10/2026;10000001;TRANS,CTAS;0,00;100000,00;500000,00\n"
+        "13/10/2026;10000002;TRANS,CTAS. A TERCEROS BANESCO;100000,00;0,00;400000,00\n"
+        "15/10/2026;10000003;Banesco Pago Movil;10000,00;0,00;390000,00\n"
+        "15/10/2026;10000004;Banesco Pago Movil;10000,00;0,00;380000,00\n"
+        "15/10/2026;10000005;Banesco Pago Movil;10000,00;0,00;370000,00\n"
+        "15/10/2026;10000006;TRANS,CTAS. A TERCEROS BANESCO;0,00;10000,00;380000,00\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_1to1_canc.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    r_100_in, r_100_out, r_10_a, r_10_b, r_10_c, r_10_in = enriched.rows
+    # Monto redondo +/-4 días fuera de ventana estricta: no debe falsamente ligarse a ORD_CANC_100K
+    assert (r_100_in.match_audit or {}).get("cancelled_order_match") is None
+    assert (r_100_out.match_audit or {}).get("cancelled_order_match") is None
+
+    # Solo 1 DEBIT y 1 CREDIT deben enlazarse a ORD_CANC_10K (nunca multiplicar a las 3 filas iguales)
+    debit_10k_links = [
+        r for r in (r_10_a, r_10_b, r_10_c) if (r.match_audit or {}).get("cancelled_order_match") is not None
+    ]
+    assert len(debit_10k_links) == 1
+    assert (r_10_in.match_audit or {}).get("cancelled_order_match") is not None
+
+
+def test_single_bank_profile_never_auto_assumes_internal_transfer() -> None:
+    from src.data.models import BankVoucher
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    user.preferred_banks_json = '["Banesco"]'
+    db.add(
+        BankVoucher(
+            user_id=uid,
+            bank_name="Banco de Venezuela",
+            reference_number="999000111",
+            amount_ves=50000.00,
+            bank_fee_ves=0.0,
+            total_debited_ves=50000.00,
+            payment_method="TRANSFERENCIA",
+            movement_type="CREDIT",
+            verification_status="UNMATCHED",
+            voucher_date=datetime(2026, 10, 5, 16, 0, 0),
+        )
+    )
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "05/10/2026;62775000111;TRANS,CTAS. A TERCEROS BANESCO;50000,00;0,00;450000,00\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_single_bank.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    assert enriched.rows[0].suggested_action == "P2P_UNMATCHED"
+    assert enriched.audit_summary.get("single_bank_mode") is True
+
+

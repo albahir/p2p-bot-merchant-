@@ -131,7 +131,7 @@ export function StatementImportModal({
     createDefaultStatementFilters()
   );
   const [showFilters, setShowFilters] = useState<boolean>(false);
-  const [bulkAction, setBulkAction] = useState<StatementAction>("INTERNAL_TRANSFER");
+  const [bulkAction, setBulkAction] = useState<StatementAction>("IGNORE");
   const [selectedRowIds, setSelectedRowIds] = useState<number[]>([]);
   const [splitTargetOrder, setSplitTargetOrder] = useState<string>("");
   const [page, setPage] = useState<number>(1);
