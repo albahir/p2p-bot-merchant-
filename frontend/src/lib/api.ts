@@ -2552,6 +2552,37 @@ export interface StatementAuditSummary {
     total_ves: number;
     sample_raw?: string;
   }>;
+  daily_binance_reconciliation?: Array<{
+    date_vet: string;
+    first_time_vet: string;
+    last_time_vet: string;
+    total_orders: number;
+    buy_count: number;
+    buy_ves: number;
+    sell_count: number;
+    sell_ves: number;
+    matched_now_count: number;
+    matched_now_buy_ves: number;
+    matched_now_sell_ves: number;
+    matched_prev_count: number;
+    matched_prev_buy_ves: number;
+    matched_prev_sell_ves: number;
+    pending_count: number;
+    pending_buy_ves: number;
+    pending_sell_ves: number;
+    coverage_pct: number;
+    orders: Array<{
+      order_number: string;
+      time_vet: string;
+      trade_type: "BUY" | "SELL" | string;
+      fiat_amount: number;
+      payment_method: string;
+      counterparty_name: string;
+      status: "MATCHED_NOW" | "MATCHED_PREV" | "PENDING";
+      bank_date_vet?: string | null;
+      bank_ref?: string | null;
+    }>;
+  }>;
 }
 
 export interface StatementPreviewRow {

@@ -112,31 +112,22 @@ def _dedupe_mercantil_rows(
         return rows
 
     filtered_rows: list[ParsedStatementRow] = []
-    annex_started = False
     for r in rows:
         c_up = (r.concept or "").upper()
-        if not annex_started and (
-            "SALDO AL FINAL DEL PERIODO" in c_up
-            or "OPERACIONES CON SU LLAVE MERCANTIL" in c_up
-            or "MERCANTIL EN LINEA" in c_up
-            or "PUNTOS DE VENTA" in c_up
-        ):
-            annex_started = True
-        if annex_started:
+        if c_up.startswith("SALDO AL FINAL DEL PERIODO"):
             if discard_collector is not None:
                 discard_collector.append(
                     {
                         "source_line": r.row_index + 1,
                         "page": (r.source_page_idx + 1) if r.source_page_idx is not None else None,
                         "reason": "ANEXO_MERCANTIL",
-                        "detail": "Sección anexa / resumen repetido de Mercantil descartado",
+                        "detail": "Línea de resumen 'SALDO AL FINAL DEL PERIODO' descartada",
                         "raw_text": f"{r.date_vet} | {r.reference_number} | {r.concept} | {r.amount_ves:.2f}",
                     }
                 )
             continue
         filtered_rows.append(r)
-    if filtered_rows:
-        rows = filtered_rows
+    rows = filtered_rows
 
     deduped_map: dict[tuple[str, str, float], ParsedStatementRow] = {}
     ordered_keys: list[tuple[str, str, float]] = []
@@ -743,6 +734,8 @@ def _is_personal_or_non_p2p_expense(concept: str) -> bool:
         "PUNTO DE VENTA",
         "CANAL SMS",
         "USO DEL CANAL",
+        "DE CANAL ELECTRONICO",
+        "CANAL ELECTRONICO",
         "SERVICIO SMS",
         "MENSAJERIA SMS",
         "PAGO DE SERVICIO",
@@ -778,11 +771,19 @@ _KNOWN_STANDARD_P2P_CONCEPT_PREFIXES = (
     "TRANS CTAS A TERCEROS",
     "TRANS,CTAS. A TERCEROS",
     "TRANS CTAS A TERCER",
+    "TRANS CTAS",
     "TRF PAGO TERCEROS",
     "TRF CR INM",
     "CR INM",
     "TRANSFERENCIA",
     "TRF ",
+    "OPERACION DE CREDITO INMEDIATO",
+    "PAGO A TERCEROS VIA INTERNET",
+    "RECEPCION DE PAGO MOVIL",
+    "OP PAGOMOVILBDV",
+    "OPERACION PAGOMOVIL",
+    "TRASPASO OTRAS CTAS BDV",
+    "ABONO RECIBIDO OTR BCOS",
 )
 
 
@@ -815,6 +816,126 @@ def _collect_unknown_unmatched_concepts(rows: list[ParsedStatementRow]) -> list[
         entry["count"] += 1
         entry["total_ves"] = round(float(entry["total_ves"]) + float(r.amount_ves or 0.0), 2)
     return sorted(grouped.values(), key=lambda x: (-int(x["count"]), -float(x["total_ves"])))[:25]
+
+
+def _build_daily_binance_reconciliation(
+    *,
+    all_window_orders: list[Order],
+    stmt_min_day: str,
+    stmt_max_day: str,
+    already_matched_orders: set[str],
+    matched_row_by_order: dict[str, tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Agrupa las órdenes COMPLETED de Binance por día VET y hora HH:MM:SS y las compara con lo conciliado/pendiente."""
+    if not stmt_min_day or not stmt_max_day or not all_window_orders:
+        return []
+
+    by_day: dict[str, dict[str, Any]] = {}
+    sortable_orders: list[tuple[str, str, str, Order]] = []
+
+    for o in all_window_orders:
+        fiat_code = str(getattr(o, "fiat", "VES") or "VES").strip().upper()
+        if fiat_code != "VES":
+            continue
+        raw_dt = cast(datetime | None, getattr(o, "completed_at", None) or getattr(o, "created_at", None))
+        if raw_dt is None:
+            continue
+        vet_dt = raw_dt.replace(tzinfo=UTC).astimezone(VET_TZ) if raw_dt.tzinfo is None else raw_dt.astimezone(VET_TZ)
+        d_str = vet_dt.strftime("%Y-%m-%d")
+        if d_str < stmt_min_day or d_str > stmt_max_day:
+            continue
+        t_str = vet_dt.strftime("%H:%M:%S")
+        sortable_orders.append((d_str, t_str, str(getattr(o, "order_number", "") or ""), o))
+
+    sortable_orders.sort(key=lambda item: (item[0], item[1], item[2]))
+
+    for d_str, t_str, o_num, o in sortable_orders:
+        bucket = by_day.get(d_str)
+        if bucket is None:
+            bucket = {
+                "date_vet": d_str,
+                "first_time_vet": t_str,
+                "last_time_vet": t_str,
+                "total_orders": 0,
+                "buy_count": 0,
+                "buy_ves": 0.0,
+                "sell_count": 0,
+                "sell_ves": 0.0,
+                "matched_now_count": 0,
+                "matched_now_buy_ves": 0.0,
+                "matched_now_sell_ves": 0.0,
+                "matched_prev_count": 0,
+                "matched_prev_buy_ves": 0.0,
+                "matched_prev_sell_ves": 0.0,
+                "pending_count": 0,
+                "pending_buy_ves": 0.0,
+                "pending_sell_ves": 0.0,
+                "coverage_pct": 0.0,
+                "orders": [],
+            }
+            by_day[d_str] = bucket
+
+        bucket["first_time_vet"] = min(bucket["first_time_vet"], t_str)
+        bucket["last_time_vet"] = max(bucket["last_time_vet"], t_str)
+
+        t_type = str(getattr(o, "trade_type", "") or "").upper()
+        amt_ves = round(float(getattr(o, "fiat_amount", 0.0) or 0.0), 2)
+        bucket["total_orders"] += 1
+        if t_type == "BUY":
+            bucket["buy_count"] += 1
+            bucket["buy_ves"] = round(bucket["buy_ves"] + amt_ves, 2)
+        else:
+            bucket["sell_count"] += 1
+            bucket["sell_ves"] = round(bucket["sell_ves"] + amt_ves, 2)
+
+        match_info = matched_row_by_order.get(o_num)
+        if match_info is not None:
+            ord_status = "MATCHED_NOW"
+            bank_date_vet, bank_ref = match_info
+            bucket["matched_now_count"] += 1
+            if t_type == "BUY":
+                bucket["matched_now_buy_ves"] = round(bucket["matched_now_buy_ves"] + amt_ves, 2)
+            else:
+                bucket["matched_now_sell_ves"] = round(bucket["matched_now_sell_ves"] + amt_ves, 2)
+        elif o_num in already_matched_orders:
+            ord_status = "MATCHED_PREV"
+            bank_date_vet, bank_ref = None, None
+            bucket["matched_prev_count"] += 1
+            if t_type == "BUY":
+                bucket["matched_prev_buy_ves"] = round(bucket["matched_prev_buy_ves"] + amt_ves, 2)
+            else:
+                bucket["matched_prev_sell_ves"] = round(bucket["matched_prev_sell_ves"] + amt_ves, 2)
+        else:
+            ord_status = "PENDING"
+            bank_date_vet, bank_ref = None, None
+            bucket["pending_count"] += 1
+            if t_type == "BUY":
+                bucket["pending_buy_ves"] = round(bucket["pending_buy_ves"] + amt_ves, 2)
+            else:
+                bucket["pending_sell_ves"] = round(bucket["pending_sell_ves"] + amt_ves, 2)
+
+        bucket["orders"].append(
+            {
+                "order_number": o_num,
+                "time_vet": t_str,
+                "trade_type": t_type,
+                "fiat_amount": amt_ves,
+                "payment_method": str(getattr(o, "payment_method", "") or ""),
+                "counterparty_name": str(getattr(o, "counterparty_name", "") or ""),
+                "status": ord_status,
+                "bank_date_vet": bank_date_vet,
+                "bank_ref": bank_ref,
+            }
+        )
+
+    result_days: list[dict[str, Any]] = []
+    for d_key in sorted(by_day.keys()):
+        b = by_day[d_key]
+        tot = max(1, int(b["total_orders"]))
+        covered = int(b["matched_now_count"]) + int(b["matched_prev_count"])
+        b["coverage_pct"] = round((covered / tot) * 100.0, 1)
+        result_days.append(b)
+    return result_days
 
 
 def _enrich_row_metadata(row: ParsedStatementRow, full_desc: str) -> None:
@@ -4361,10 +4482,20 @@ class BankStatementImporter:
             if r.movement_type == "CREDIT" and (
                 upper_concept in ("INTERESES", "ABONO DE INTERESES", "ABONO INTERESES")
                 or "ABONO DE INTERESES" in upper_concept
+                or "ABONO INTERESES" in upper_concept
+                or "INTERESES LIQUIDACI" in upper_concept
                 or "INTERESES DEVENGADOS" in upper_concept
             ):
                 r.suggested_action = "IGNORE"
                 r.notes = "Intereses bancarios abonados (no P2P)"
+                ignore_count += 1
+                continue
+
+            if r.movement_type == "CREDIT" and (
+                "ABONO EN LINEA PATRIA" in upper_concept or "SISTEMA PATRIA" in upper_concept
+            ):
+                r.suggested_action = "IGNORE"
+                r.notes = "Abono Sistema Patria (no P2P)"
                 ignore_count += 1
                 continue
 
@@ -4462,9 +4593,10 @@ class BankStatementImporter:
 
         already_matched_orders = voucher_repo.list_associated_order_numbers(user_id=user_id)
         existing_vouchers = voucher_repo.list_by_date_range(min_dt, max_dt, user_id=user_id)
+        all_window_orders = order_repo.list_completed(start_date=min_dt, end_date=max_dt, user_id=user_id)
         completed_orders = [
             o
-            for o in order_repo.list_completed(start_date=min_dt, end_date=max_dt, user_id=user_id)
+            for o in all_window_orders
             if str(o.order_number) not in already_matched_orders
         ]
 
@@ -4539,6 +4671,7 @@ class BankStatementImporter:
         fee_count = 0
         unmatched_count = 0
         used_order_numbers: set[str] = set()
+        matched_row_by_order: dict[str, tuple[str, str]] = {}
         used_transfer_voucher_ids: set[int] = set()
         norm_stmt_bank = normalize_bank_name(preview.bank_name)
 
@@ -4607,7 +4740,9 @@ class BankStatementImporter:
                 orders_by_bucket=orders_by_bucket,
             )
             if matched_order is not None:
-                used_order_numbers.add(str(matched_order.order_number))
+                m_ord_num = str(matched_order.order_number)
+                used_order_numbers.add(m_ord_num)
+                matched_row_by_order[m_ord_num] = (row.date_vet, row.reference_number)
                 row.suggested_action = "P2P_MATCH"
                 row.matched_order_number = str(matched_order.order_number)
                 row.matched_order_type = str(matched_order.trade_type)
@@ -4691,6 +4826,18 @@ class BankStatementImporter:
         preview.bank_fee_count = fee_count
         preview.unmatched_count = unmatched_count
         unknown_concepts = _collect_unknown_unmatched_concepts(preview.rows)
+        stmt_valid_days = [r.date_vet for r in preview.rows if r.date_vet and len(r.date_vet) == 10]
+        daily_binance_reconciliation = (
+            _build_daily_binance_reconciliation(
+                all_window_orders=all_window_orders,
+                stmt_min_day=min(stmt_valid_days),
+                stmt_max_day=max(stmt_valid_days),
+                already_matched_orders=already_matched_orders,
+                matched_row_by_order=matched_row_by_order,
+            )
+            if stmt_valid_days
+            else []
+        )
         preview.audit_summary = {
             **dict(preview.audit_summary or {}),
             "bank_name": preview.bank_name,
@@ -4707,6 +4854,7 @@ class BankStatementImporter:
             "duplicate_count": dup_count,
             "bank_fee_count": fee_count,
             "unmatched_unknown_concepts": unknown_concepts,
+            "daily_binance_reconciliation": daily_binance_reconciliation,
         }
         avail: list[dict[str, Any]] = []
         # Garantizar que todas las órdenes emparejadas estén incluidas primero + hasta 5,000 órdenes del período

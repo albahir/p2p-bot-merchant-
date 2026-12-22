@@ -620,10 +620,12 @@ def test_non_p2p_tc_visa_ignored_and_unknown_unmatched_concepts_discovered() -> 
         b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
         b"2026-10-05;03853468522;PAGO AUTOMATICO TC VISA;100,36;0,00;50000,00\n"
         b"2026-10-27;45452038534;PAGO TDC C/C EN CUENTA45452038;500,00;0,00;49500,00\n"
-        b"2026-10-30;00029102026;Comision Servicio SMS;54,00;0,00;49446,00\n"
-        b"2026-10-30;63005313308;COM, REV. PAGO MOVIL CCE;14,00;0,00;49432,00\n"
-        b"2026-10-05;62760000001;COBRO SEGURO VEHICULO POLIZA 99;450,00;0,00;48982,00\n"
-        b"2026-10-05;62760000002;Banesco Pago Movil;12000,00;0,00;36982,00\n"
+        b"2026-10-27;63000000001;DE CANAL ELECTRONICO;684,00;0,00;48816,00\n"
+        b"2026-10-30;00029102026;Comision Servicio SMS;54,00;0,00;48762,00\n"
+        b"2026-10-30;63005313308;COM, REV. PAGO MOVIL CCE;14,00;0,00;48748,00\n"
+        b"2026-10-05;62760000001;COBRO SEGURO VEHICULO POLIZA 99;450,00;0,00;48298,00\n"
+        b"2026-10-05;62760000002;Banesco Pago Movil;12000,00;0,00;36298,00\n"
+        b"2026-10-05;62760000003;TRANS,CTAS;500,00;0,00;35798,00\n"
     )
     preview = BankStatementImporter().preview_from_bytes(
         file_bytes=csv_bytes,
@@ -635,13 +637,186 @@ def test_non_p2p_tc_visa_ignored_and_unknown_unmatched_concepts_discovered() -> 
 
     assert preview.rows[0].suggested_action == "IGNORE"
     assert preview.rows[1].suggested_action == "IGNORE"
-    assert preview.rows[2].suggested_action == "BANK_FEE"
+    assert preview.rows[2].suggested_action == "IGNORE"
     assert preview.rows[3].suggested_action == "BANK_FEE"
-    assert preview.rows[4].suggested_action == "P2P_UNMATCHED"
+    assert preview.rows[4].suggested_action == "BANK_FEE"
     assert preview.rows[5].suggested_action == "P2P_UNMATCHED"
+    assert preview.rows[6].suggested_action == "P2P_UNMATCHED"
+    assert preview.rows[7].suggested_action == "P2P_UNMATCHED"
     unknown = preview.audit_summary.get("unmatched_unknown_concepts", [])
     assert len(unknown) == 1
     assert "COBRO SEGURO VEHICULO" in unknown[0]["concept"]
     assert unknown[0]["count"] == 1
     assert unknown[0]["total_ves"] == 450.00
+    db.close()
+
+
+def test_daily_binance_reconciliation_with_vet_hours_and_order_drilldown() -> None:
+    """Cuadre diario debe agrupar órdenes Binance por día VET, registrar primera/última hora HH:MM:SS y su estado horario."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    from src.data.models import BankVoucher, Order
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    vet = timezone(timedelta(hours=-4))
+
+    o1 = Order(
+        user_id=int(user.id),
+        order_number="ORD-DAY10-0815",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=10000.00,
+        crypto_amount=10.0,
+        unit_price=1000.0,
+        order_status="COMPLETED",
+        payment_method="Banesco",
+        counterparty_name="Ana",
+        created_at=datetime(2026, 10, 10, 8, 15, 30, tzinfo=vet).astimezone(UTC),
+    )
+    o2 = Order(
+        user_id=int(user.id),
+        order_number="ORD-DAY10-1445",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=25000.00,
+        crypto_amount=25.0,
+        unit_price=1000.0,
+        order_status="COMPLETED",
+        payment_method="Mercantil",
+        counterparty_name="Luis",
+        created_at=datetime(2026, 10, 10, 14, 45, 10, tzinfo=vet).astimezone(UTC),
+    )
+    o3 = Order(
+        user_id=int(user.id),
+        order_number="ORD-DAY10-1920",
+        trade_type="BUY",
+        asset="USDT",
+        fiat="VES",
+        fiat_amount=5000.00,
+        crypto_amount=5.0,
+        unit_price=1000.0,
+        order_status="COMPLETED",
+        payment_method="Banesco",
+        counterparty_name="Pedro",
+        created_at=datetime(2026, 10, 10, 19, 20, 5, tzinfo=vet).astimezone(UTC),
+    )
+    prev_v = BankVoucher(
+        user_id=int(user.id),
+        bank_name="Mercantil",
+        reference_number="99887766",
+        amount_ves=25000.00,
+        movement_type="CREDIT",
+        associated_order_number="ORD-DAY10-1445",
+        verification_status="MATCHED",
+        voucher_date=datetime(2026, 10, 10, 15, 0, tzinfo=vet).astimezone(UTC),
+    )
+    db.add_all([o1, o2, o3, prev_v])
+    db.commit()
+
+    csv_bytes = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-10-10;62700011122;MOVIL CCE;10000,00;0,00;40000,00\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="banesco_daily_hours.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+
+    daily = preview.audit_summary.get("daily_binance_reconciliation", [])
+    assert len(daily) == 1
+    d = daily[0]
+    assert d["date_vet"] == "2026-10-10"
+    assert d["first_time_vet"] == "08:15:30"
+    assert d["last_time_vet"] == "19:20:05"
+    assert d["buy_count"] == 2
+    assert d["buy_ves"] == 15000.00
+    assert d["sell_count"] == 1
+    assert d["sell_ves"] == 25000.00
+    assert d["matched_now_count"] == 1
+    assert d["matched_now_buy_ves"] == 10000.00
+    assert d["matched_prev_count"] == 1
+    assert d["matched_prev_sell_ves"] == 25000.00
+    assert d["pending_count"] == 1
+    assert d["pending_buy_ves"] == 5000.00
+    assert [o["time_vet"] for o in d["orders"]] == ["08:15:30", "14:45:10", "19:20:05"]
+    assert [o["status"] for o in d["orders"]] == ["MATCHED_NOW", "MATCHED_PREV", "PENDING"]
+    assert d["orders"][0]["bank_ref"] == "62700011122"
+    db.close()
+
+
+def test_mercantil_does_not_truncate_real_transactions_after_section_phrase() -> None:
+    """Si una fila intermedia de Mercantil menciona PUNTOS DE VENTA o MERCANTIL EN LINEA, NO debe descartar miles de filas reales posteriores."""
+    from datetime import UTC, datetime
+
+    from src.integrations.statement_importer import ParsedStatementRow, _dedupe_mercantil_rows
+
+    def _mk_row(idx: int, ref: str, concept: str, amt: float) -> ParsedStatementRow:
+        return ParsedStatementRow(
+            row_index=idx,
+            date_vet="2026-11-05",
+            voucher_datetime_utc=datetime(2026, 11, 5, 16, 0, tzinfo=UTC),
+            reference_number=ref,
+            concept=concept,
+            movement_type="DEBIT",
+            amount_ves=amt,
+            source_page_idx=idx,
+        )
+
+    rows = [
+        _mk_row(0, "73900001", "PAGO A TERCEROS VIA INTERNET", 1000.0),
+        _mk_row(1, "73900002", "CONSUMO PUNTOS DE VENTA COMERCIO", 250.0),
+        _mk_row(2, "73909075", "TRANSFERENCIA DESDE LA CUENTA ***0088 A LA CU ENTA DE YOSMAIRI", 5000.0),
+        _mk_row(3, "73954730", "TRANSFERENCIA DESDE LA CUENTA ***0088 A LA CU ENTA DE RICARDO", 8500.0),
+        # Duplicado real de anexo con misma ref+tipo+monto debe seguir deduplicándose
+        _mk_row(4, "73909075", "TRANSFERENCIA", 5000.0),
+    ]
+    discards: list[dict] = []
+    deduped = _dedupe_mercantil_rows(rows, "MERCANTIL", discard_collector=discards)
+
+    assert len(deduped) == 4
+    assert [r.reference_number for r in deduped] == ["73900001", "73900002", "73909075", "73954730"]
+    assert any(d["reason"] == "DUPLICADO_MERCANTIL" for d in discards)
+    assert not any(d["reason"] == "ANEXO_MERCANTIL" for d in discards)
+
+
+def test_bdv_and_mercantil_non_p2p_concepts_and_standard_prefixes() -> None:
+    """USO DE CANAL ELECTRONICO, ABONO INTERESES LIQUIDACI y ABONO EN LINEA PATRIA se excluyen, y giros Mercantil/BDV no ensucian 3b."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    csv_bytes = (
+        b"BANCO DE VENEZUELA\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-11-05;100001;USO DE CANAL ELECTRONICO;684,00;0,00;10000,00\n"
+        b"2026-11-05;100002;ABONO INTERESES LIQUIDACI;0,00;501,61;10501,61\n"
+        b"2026-11-05;100003;ABONO EN LINEA PATRIA;0,00;36600,00;47101,61\n"
+        b"2026-11-05;100004;OP PAGOMOVILBDV OTROS BAN;0,00;1200,00;48301,61\n"
+        b"2026-11-05;100005;OPERACION PAGOMOVIL BDV;950,00;0,00;47351,61\n"
+        b"2026-11-05;100006;TRASPASO OTRAS CTAS BDV E;0,00;4000,00;51351,61\n"
+        b"2026-11-05;100007;ABONO RECIBIDO OTR BCOS;0,00;6013,44;57365,05\n"
+        b"2026-11-05;100008;OPERACION DE CREDITO INMEDIATO TRANSF RECI CCE;0,00;9000,00;66365,05\n"
+        b"2026-11-05;100009;PAGO A TERCEROS VIA INTERNET EL 05 11 26;2500,00;0,00;63865,05\n"
+        b"2026-11-05;100010;RECEPCION DE PAGO MOVIL EL 03 11 2026;0,00;500,00;64365,05\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="bdv_mercantil_concepts.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banco de Venezuela",
+    )
+
+    assert preview.rows[0].suggested_action == "IGNORE"
+    assert preview.rows[1].suggested_action == "IGNORE"
+    assert preview.rows[2].suggested_action == "IGNORE"
+    for idx in range(3, 10):
+        assert preview.rows[idx].suggested_action == "P2P_UNMATCHED"
+    assert preview.audit_summary.get("unmatched_unknown_concepts") == []
     db.close()

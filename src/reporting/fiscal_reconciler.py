@@ -342,32 +342,48 @@ class FiscalReconciler:
                 and str(getattr(o, "trade_type", "") or "").upper() != trade_type_filter.strip().upper()
             )
 
-        asset_orders = [o for o in history_orders if _order_matches_slice(o)]
-        scoped_order_numbers = {str(o.order_number) for o in asset_orders}
-
-        p2p_buys = [o for o in asset_orders if o.trade_type == "BUY"]
-        p2p_sells = [o for o in asset_orders if o.trade_type == "SELL"]
-
-        inflows_p2p_buys = sum(float(o.crypto_amount) for o in p2p_buys)
-        outflows_p2p_sells = sum(float(o.crypto_amount) for o in p2p_sells)
-        volume_operated = sum(float(o.crypto_amount) for o in asset_orders)
+        asset_orders: list[Order] = []
+        scoped_order_numbers: set[str] = set()
+        p2p_buys: list[Order] = []
+        p2p_sells: list[Order] = []
+        inflows_p2p_buys = 0.0
+        outflows_p2p_sells = 0.0
+        volume_operated = 0.0
         volume_operated_ves = 0.0
         ves_volume_crypto = 0.0
-        for o in asset_orders:
-            o_bcv = float(getattr(o, "bcv_rate", 0.0) or 0.0) or float(initial_bcv_rate or 0.0)
+        p2p_crypto_fees = 0.0
+        counterparty_set: set[str] = set()
+        fallback_bcv_rate = float(initial_bcv_rate or 0.0)
+
+        for o in history_orders:
+            if not _order_matches_slice(o):
+                continue
+            asset_orders.append(o)
+            scoped_order_numbers.add(str(o.order_number))
+            c_amt = float(o.crypto_amount or 0.0)
+            volume_operated += c_amt
+            p2p_crypto_fees += float(o.fee_crypto or 0.0)
+            if o.trade_type == "BUY":
+                p2p_buys.append(o)
+                inflows_p2p_buys += c_amt
+            else:
+                p2p_sells.append(o)
+                outflows_p2p_sells += c_amt
+
+            o_bcv = float(getattr(o, "bcv_rate", 0.0) or 0.0) or fallback_bcv_rate
             _, o_fiat_ves, _, is_ves_rep = resolve_order_fiat_ves(o, o_bcv)
             if is_ves_rep:
                 volume_operated_ves += o_fiat_ves
-                ves_volume_crypto += float(o.crypto_amount or 0.0)
+                ves_volume_crypto += c_amt
+
+            cp_raw = getattr(o, "counterparty_name", None)
+            if cp_raw:
+                cp_clean = str(cp_raw).strip()
+                if cp_clean:
+                    counterparty_set.add(cp_clean)
+
         avg_unit_price = round(volume_operated_ves / ves_volume_crypto, 2) if ves_volume_crypto > 0 else 0.0
-        p2p_crypto_fees = sum(float(o.fee_crypto or 0.0) for o in asset_orders)
-        unique_counterparties = len(
-            {
-                str(o.counterparty_name).strip()
-                for o in asset_orders
-                if getattr(o, "counterparty_name", None) and str(o.counterparty_name).strip()
-            }
-        )
+        unique_counterparties = len(counterparty_set)
 
         tax_id = None
         spe_qualified: bool | None = None
@@ -492,16 +508,18 @@ class FiscalReconciler:
         ]
         matched_by_order: dict[int, BankVoucher] = {}
         if scoped_order_numbers:
-            order_num_list = sorted(scoped_order_numbers)
-            for idx in range(0, len(order_num_list), 500):
-                chunk = order_num_list[idx : idx + 500]
-                ov_q = self.db.query(BankVoucher).filter(
-                    BankVoucher.verification_status == "MATCHED",
-                    BankVoucher.associated_order_number.in_(chunk),
-                )
-                for v in _apply_user_scope(self.db, ov_q, BankVoucher, self.user_id).all():
-                    if v.id is not None:
-                        matched_by_order[int(v.id)] = v
+            # Una sola consulta SQL en lugar de N chunks IN(...) de 500 filas (clave con 76,000+ órdenes)
+            ov_q = self.db.query(BankVoucher).filter(
+                BankVoucher.verification_status == "MATCHED",
+                cast(Any, BankVoucher.associated_order_number).is_not(None),
+            )
+            for v in _apply_user_scope(self.db, ov_q, BankVoucher, self.user_id).all():
+                if (
+                    v.id is not None
+                    and v.associated_order_number
+                    and str(v.associated_order_number) in scoped_order_numbers
+                ):
+                    matched_by_order[int(v.id)] = v
 
         if has_order_level_filter:
             scoped_matched_vouchers = list(matched_by_order.values())

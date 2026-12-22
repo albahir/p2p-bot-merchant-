@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Fragment, useEffect, useMemo, useState } from "react";
 import {
   StatementAction,
   StatementAvailableOrder,
@@ -140,6 +140,8 @@ export function StatementImportModal({
   const [auditPage, setAuditPage] = useState<number>(1);
   const [expandedAuditRows, setExpandedAuditRows] = useState<Set<number>>(() => new Set());
   const [auditInspectRowIndex, setAuditInspectRowIndex] = useState<number | null>(null);
+  const [expandedDailyDate, setExpandedDailyDate] = useState<string | null>(null);
+  const [dailyPendingOnly, setDailyPendingOnly] = useState<boolean>(false);
   const PAGE_SIZE = 50;
 
   useEffect(() => {
@@ -163,6 +165,8 @@ export function StatementImportModal({
     setAuditStageFilter("ALL");
     setAuditPage(1);
     setExpandedAuditRows(new Set());
+    setExpandedDailyDate(null);
+    setDailyPendingOnly(false);
     setAuditInspectRowIndex(null);
   }, [preview]);
 
@@ -328,6 +332,64 @@ export function StatementImportModal({
         preserveIgnored: !isViewingExcluded,
       })
     );
+  }
+
+  function handleExportDailyBinanceCsv() {
+    const daily = preview?.audit_summary?.daily_binance_reconciliation ?? [];
+    if (daily.length === 0) return;
+    const esc = (v: unknown) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+    const fmtNum = (n: number) => Number(n || 0).toFixed(2).replace(".", ",");
+    const header = [
+      "Fecha VET",
+      "Primera Hora VET",
+      "Ultima Hora VET",
+      "Total Ordenes",
+      "Compras BUY",
+      "Salidas BUY Bs",
+      "Ventas SELL",
+      "Entradas SELL Bs",
+      "Conciliadas PDF",
+      "Conciliadas PDF Bs",
+      "Conciliadas Previas",
+      "Conciliadas Previas Bs",
+      "Pendientes",
+      "Pendientes Bs",
+      "Cobertura %",
+    ];
+    const lines = [header.map(esc).join(";")];
+    for (const d of daily) {
+      const mNowVes = d.matched_now_buy_ves + d.matched_now_sell_ves;
+      const mPrevVes = d.matched_prev_buy_ves + d.matched_prev_sell_ves;
+      const pendVes = d.pending_buy_ves + d.pending_sell_ves;
+      lines.push(
+        [
+          d.date_vet,
+          d.first_time_vet,
+          d.last_time_vet,
+          d.total_orders,
+          d.buy_count,
+          fmtNum(d.buy_ves),
+          d.sell_count,
+          fmtNum(d.sell_ves),
+          d.matched_now_count,
+          fmtNum(mNowVes),
+          d.matched_prev_count,
+          fmtNum(mPrevVes),
+          d.pending_count,
+          fmtNum(pendVes),
+          fmtNum(d.coverage_pct),
+        ]
+          .map(esc)
+          .join(";")
+      );
+    }
+    const blob = new Blob(["\uFEFF" + lines.join("\n")], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `cuadre_diario_binance_${(preview?.bank_name || "banco").toLowerCase().replace(/\s+/g, "_")}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   }
 
   function handleIgnoreUnknownConcept(conceptPattern: string, movementType: "DEBIT" | "CREDIT") {
@@ -1542,6 +1604,199 @@ export function StatementImportModal({
                   })}
                 </div>
               </div>
+
+              {/* 5. Cuadre Diario por Hora Binance vs Conciliación Bancaria */}
+              {(preview.audit_summary?.daily_binance_reconciliation?.length ?? 0) > 0 && (() => {
+                const allDays = preview.audit_summary!.daily_binance_reconciliation!;
+                const shownDays = dailyPendingOnly ? allDays.filter((d) => d.pending_count > 0) : allDays;
+                const totOrders = allDays.reduce((s, d) => s + d.total_orders, 0);
+                const totBuyVes = allDays.reduce((s, d) => s + d.buy_ves, 0);
+                const totSellVes = allDays.reduce((s, d) => s + d.sell_ves, 0);
+                const totMatched = allDays.reduce((s, d) => s + d.matched_now_count + d.matched_prev_count, 0);
+                const totPending = allDays.reduce((s, d) => s + d.pending_count, 0);
+                const totPendingVes = allDays.reduce((s, d) => s + d.pending_buy_ves + d.pending_sell_ves, 0);
+                return (
+                  <div className="p-4 rounded-xl bg-surface-container border border-[#1e2430] space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h4 className="text-xs sm:text-sm font-mono uppercase tracking-wider text-white font-bold">
+                          5. Cuadre Diario por Hora Binance vs Conciliación ({allDays.length} días)
+                        </h4>
+                        <p className="text-[10px] font-mono text-slate-400">
+                          Total Binance: <span className="text-white">{totOrders} órd.</span> · Entradas SELL:{" "}
+                          <span className="text-tertiary">
+                            Bs. {totSellVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </span>{" "}
+                          · Salidas BUY:{" "}
+                          <span className="text-red-300">
+                            Bs. {totBuyVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                          </span>{" "}
+                          · Cubiertas: <span className="text-tertiary">{totMatched}/{totOrders}</span> · Pendientes:{" "}
+                          <span className="text-amber-300">
+                            {totPending} (Bs. {totPendingVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })})
+                          </span>
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 text-[10px] font-mono">
+                        <button
+                          type="button"
+                          onClick={() => setDailyPendingOnly((v) => !v)}
+                          className={`px-2.5 py-1 rounded border cursor-pointer ${
+                            dailyPendingOnly
+                              ? "bg-amber-500/20 border-amber-500/40 text-amber-200"
+                              : "bg-surface-container-lowest border-[#1e2430] text-slate-300 hover:text-white"
+                          }`}
+                        >
+                          {dailyPendingOnly ? "Mostrando con pendientes" : "Solo con pendientes"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleExportDailyBinanceCsv}
+                          className="px-2.5 py-1 rounded bg-surface-container-lowest border border-[#1e2430] text-slate-200 hover:border-primary-container/40 cursor-pointer"
+                        >
+                          CSV Cuadre Diario
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="max-h-96 overflow-auto rounded border border-[#1e2430] bg-surface-container-lowest">
+                      <table className="w-full text-left border-collapse text-[11px] font-mono">
+                        <thead className="sticky top-0 z-10 bg-surface-container border-b border-[#1e2430] text-slate-400 uppercase text-[10px]">
+                          <tr>
+                            <th className="py-2 px-2">Fecha VET</th>
+                            <th className="py-2 px-2">Horario Binance (VET)</th>
+                            <th className="py-2 px-2 text-right">Compras BUY (Salidas)</th>
+                            <th className="py-2 px-2 text-right">Ventas SELL (Entradas)</th>
+                            <th className="py-2 px-2 text-right">Conciliadas (PDF + Prev.)</th>
+                            <th className="py-2 px-2 text-right">Pendientes</th>
+                            <th className="py-2 px-2 text-right">Cob.</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {shownDays.map((d) => {
+                            const isOpen = expandedDailyDate === d.date_vet;
+                            const mCount = d.matched_now_count + d.matched_prev_count;
+                            const mVes = d.matched_now_buy_ves + d.matched_now_sell_ves + d.matched_prev_buy_ves + d.matched_prev_sell_ves;
+                            const pVes = d.pending_buy_ves + d.pending_sell_ves;
+                            return (
+                              <Fragment key={d.date_vet}>
+                                <tr
+                                  onClick={() => setExpandedDailyDate(isOpen ? null : d.date_vet)}
+                                  className="border-b border-[#1e2430]/60 hover:bg-white/[0.03] cursor-pointer"
+                                >
+                                  <td className="py-2 px-2 font-semibold text-white whitespace-nowrap">
+                                    {isOpen ? "▾ " : "▸ "}
+                                    {d.date_vet}
+                                  </td>
+                                  <td className="py-2 px-2 text-slate-300 whitespace-nowrap tabular-nums">
+                                    {d.first_time_vet} → {d.last_time_vet}{" "}
+                                    <span className="text-slate-500">({d.total_orders})</span>
+                                  </td>
+                                  <td className="py-2 px-2 text-right text-red-300 whitespace-nowrap tabular-nums">
+                                    {d.buy_count} · Bs.{" "}
+                                    {d.buy_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  </td>
+                                  <td className="py-2 px-2 text-right text-tertiary whitespace-nowrap tabular-nums">
+                                    {d.sell_count} · Bs.{" "}
+                                    {d.sell_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  </td>
+                                  <td className="py-2 px-2 text-right text-slate-200 whitespace-nowrap tabular-nums">
+                                    {mCount} · Bs.{" "}
+                                    {mVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  </td>
+                                  <td
+                                    className={`py-2 px-2 text-right whitespace-nowrap tabular-nums ${
+                                      d.pending_count > 0 ? "text-amber-300 font-semibold" : "text-slate-500"
+                                    }`}
+                                  >
+                                    {d.pending_count} · Bs.{" "}
+                                    {pVes.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                  </td>
+                                  <td className="py-2 px-2 text-right whitespace-nowrap tabular-nums">
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                        d.coverage_pct >= 99.9
+                                          ? "bg-tertiary/15 text-tertiary"
+                                          : d.coverage_pct >= 70
+                                          ? "bg-amber-500/15 text-amber-300"
+                                          : "bg-red-500/15 text-red-300"
+                                      }`}
+                                    >
+                                      {d.coverage_pct.toFixed(1)}%
+                                    </span>
+                                  </td>
+                                </tr>
+                                {isOpen && d.orders.length > 0 && (
+                                  <tr className="bg-black/30 border-b border-[#1e2430]">
+                                    <td colSpan={7} className="p-2.5">
+                                      <div className="max-h-64 overflow-auto rounded border border-[#1e2430]">
+                                        <table className="w-full text-left border-collapse text-[10px] font-mono">
+                                          <thead>
+                                            <tr className="bg-surface-container text-slate-400 border-b border-[#1e2430]">
+                                              <th className="py-1 px-2">Hora VET</th>
+                                              <th className="py-1 px-2">Orden Binance</th>
+                                              <th className="py-1 px-2">Tipo</th>
+                                              <th className="py-1 px-2 text-right">Monto Bs.</th>
+                                              <th className="py-1 px-2">Banco Binance</th>
+                                              <th className="py-1 px-2">Contraparte</th>
+                                              <th className="py-1 px-2">Estado Conciliación</th>
+                                            </tr>
+                                          </thead>
+                                          <tbody>
+                                            {d.orders.map((ord) => (
+                                              <tr key={ord.order_number} className="border-b border-[#1e2430]/40">
+                                                <td className="py-1 px-2 text-slate-300 tabular-nums whitespace-nowrap">
+                                                  {ord.time_vet}
+                                                </td>
+                                                <td className="py-1 px-2 text-white whitespace-nowrap">{ord.order_number}</td>
+                                                <td className="py-1 px-2 whitespace-nowrap">
+                                                  <span
+                                                    className={`px-1.5 py-0.5 rounded font-bold ${
+                                                      ord.trade_type === "BUY"
+                                                        ? "bg-emerald-500 text-black"
+                                                        : "bg-red-600 text-white"
+                                                    }`}
+                                                  >
+                                                    {ord.trade_type === "BUY" ? "COMPRA" : "VENTA"}
+                                                  </span>
+                                                </td>
+                                                <td className="py-1 px-2 text-right text-slate-200 tabular-nums whitespace-nowrap">
+                                                  Bs. {ord.fiat_amount.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                                </td>
+                                                <td className="py-1 px-2 text-slate-300 whitespace-nowrap">
+                                                  {ord.payment_method || "S/B"}
+                                                </td>
+                                                <td className="py-1 px-2 text-slate-300 whitespace-nowrap">
+                                                  {ord.counterparty_name || "-"}
+                                                </td>
+                                                <td className="py-1 px-2 whitespace-nowrap">
+                                                  {ord.status === "MATCHED_NOW" ? (
+                                                    <span className="text-tertiary">
+                                                      ✓ PDF ({ord.bank_date_vet} · Ref {ord.bank_ref})
+                                                    </span>
+                                                  ) : ord.status === "MATCHED_PREV" ? (
+                                                    <span className="text-sky-300">✓ Conciliada previa</span>
+                                                  ) : (
+                                                    <span className="text-amber-300">Pendiente</span>
+                                                  )}
+                                                </td>
+                                              </tr>
+                                            ))}
+                                          </tbody>
+                                        </table>
+                                      </div>
+                                    </td>
+                                  </tr>
+                                )}
+                              </Fragment>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
           ) : rows.length === 0 ? (
             <div className="py-12 text-center text-xs text-slate-400">
