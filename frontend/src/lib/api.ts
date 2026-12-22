@@ -940,14 +940,21 @@ export async function syncOrders(
   throw new Error("La sincronización de órdenes excedió el tiempo de espera.");
 }
 
-export async function uploadOrdersFile(file: File): Promise<any> {
+export async function uploadOrdersFile(
+  file: File,
+  options?: { onlyCompleted?: boolean }
+): Promise<any> {
   const formData = new FormData();
   formData.append("file", file);
   const token = getToken();
   const headers: Record<string, string> = {};
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
-  const startRes = await fetch(`${getApiBaseUrl()}/api/orders/upload/jobs`, {
+  const qs =
+    options?.onlyCompleted !== undefined
+      ? `?only_completed=${options.onlyCompleted ? "true" : "false"}`
+      : "";
+  const startRes = await fetch(`${getApiBaseUrl()}/api/orders/upload/jobs${qs}`, {
     method: "POST",
     headers,
     body: formData,
@@ -2487,6 +2494,8 @@ export interface StatementMatchScoreBreakdown {
   time_pts: number;
   counterparty_pts: number;
   ref_pts: number;
+  amount_pts?: number;
+  amt_diff_ves?: number;
   total_score: number;
 }
 
@@ -2504,9 +2513,24 @@ export interface StatementMatchCandidateAudit {
   time_pts: number;
   counterparty_pts: number;
   ref_pts: number;
+  amount_pts?: number;
+  amt_diff_ves?: number;
   total_score: number;
   selected: boolean;
   rejection_note: string;
+}
+
+export interface StatementCancelledOrderMatch {
+  order_number: string;
+  trade_type: string;
+  order_status: string;
+  fiat_amount: number;
+  counterparty_name: string;
+  date_vet: string;
+  day_diff: number;
+  amt_diff_ves: number;
+  refund_pair_detected: boolean;
+  role: string;
 }
 
 export interface StatementRowMatchAudit {
@@ -2518,6 +2542,7 @@ export interface StatementRowMatchAudit {
   score_breakdown?: StatementMatchScoreBreakdown | null;
   top_candidates?: StatementMatchCandidateAudit[];
   third_party_alert?: boolean;
+  cancelled_order_match?: StatementCancelledOrderMatch | null;
 }
 
 export interface StatementDiscardedRow {
@@ -2545,6 +2570,8 @@ export interface StatementAuditSummary {
   unmatched_count?: number;
   duplicate_count?: number;
   bank_fee_count?: number;
+  cancelled_order_alerts_count?: number;
+  refund_pairs_count?: number;
   unmatched_unknown_concepts?: Array<{
     concept: string;
     movement_type: "DEBIT" | "CREDIT";

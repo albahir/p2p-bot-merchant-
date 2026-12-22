@@ -325,6 +325,63 @@ def test_binance_schema_tolerates_unknown_status_null_advno_and_pay_method():
     assert item.payMethodName == "Pago Móvil"
 
 
+def test_binance_schema_and_api_sync_preserve_unpaid_and_cancelled_without_counting_volume(db_session):
+    """La API oficial C2C debe preservar UNPAID y CANCELLED_BY_SYSTEM sin contaminar volúmenes COMPLETED."""
+    now_dt = datetime.now(UTC)
+    now_ms = int(now_dt.timestamp() * 1000)
+
+    raw_unpaid = {
+        "orderNumber": "20261002000111",
+        "advNo": "",
+        "tradeType": "BUY",
+        "asset": "USDT",
+        "fiat": "VES",
+        "amount": "15.0",
+        "totalPrice": "15000.0",
+        "unitPrice": "1000.0",
+        "orderStatus": "UNPAID",
+        "createTime": now_ms - 1800 * 1000,
+    }
+    parsed_unpaid = BinanceOrderMatchItem.model_validate(raw_unpaid)
+    assert parsed_unpaid.orderStatus.value == "UNPAID"
+
+    class ApiMixedClient:
+        def get_order_history(self, trade_type, start_timestamp, end_timestamp, page=1, rows=100):
+            if trade_type == "SELL" and page == 1:
+                return SimpleNamespace(
+                    data=[
+                        _make_item("API-COMP-1", "SELL", "COMPLETED", "100.0", "100000.0", "1000.0", now_ms - 3600 * 1000, "Banesco"),
+                        _make_item("API-SYSC-2", "SELL", "CANCELLED_BY_SYSTEM", "2745.0", "2745000.0", "1000.0", now_ms - 2400 * 1000, "Banesco"),
+                    ]
+                )
+            if trade_type == "BUY" and page == 1:
+                return SimpleNamespace(data=[parsed_unpaid])
+            return SimpleNamespace(data=[])
+
+    res = BinanceHistorySyncer().sync_orders(
+        client=ApiMixedClient(),
+        db=db_session,
+        days=7,
+        trade_type="ALL",
+        user_id=1,
+        only_completed=False,
+        include_exports=False,
+    )
+
+    assert res.success is True
+    assert res.orders_inserted == 3
+    assert res.buy_orders == 0
+    assert res.sell_orders == 1
+    assert res.total_volume_usdt == pytest.approx(100.0, abs=0.01)
+    assert res.total_volume_fiat == pytest.approx(100000.0, abs=0.01)
+    saved = {o.order_number: o.order_status for o in db_session.query(Order).filter(Order.user_id == 1).all()}
+    assert saved == {
+        "API-COMP-1": "COMPLETED",
+        "API-SYSC-2": "CANCELLED_BY_SYSTEM",
+        "20261002000111": "UNPAID",
+    }
+
+
 def test_import_orders_file_respects_order_status_and_excludes_cancelled(db_session):
     """import_orders_file debe leer la columna Estado/Status y JAMÁS marcar filas canceladas como COMPLETED."""
     df = pd.DataFrame([

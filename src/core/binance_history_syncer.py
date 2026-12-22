@@ -86,6 +86,8 @@ class BinanceHistorySyncer:
             return "CANCELLED_BY_SYSTEM"
         if "CANCEL" in txt or "EXPIR" in txt or "FAIL" in txt or "RECHAZ" in txt or "ANULAD" in txt:
             return "CANCELLED"
+        if "UNPAID" in txt or "SIN PAGAR" in txt or "NO PAGAD" in txt or "IMPAG" in txt:
+            return "UNPAID"
         if txt in ("PENDING", "TRADING", "BUYER_PAYED", "DISTRIBUTING", "IN_APPEAL"):
             return txt
         if "PEND" in txt or "CURSO" in txt or "APEL" in txt or "PAGAD" in txt:
@@ -95,7 +97,7 @@ class BinanceHistorySyncer:
     @staticmethod
     def _is_cancelled_status(status_str: str) -> bool:
         up = (status_str or "").upper()
-        return "CANCEL" in up or "EXPIR" in up
+        return "CANCEL" in up or "EXPIR" in up or up == "UNPAID"
 
     @staticmethod
     def _parse_optional_numeric_cell(val: Any) -> float | None:

@@ -820,3 +820,293 @@ def test_bdv_and_mercantil_non_p2p_concepts_and_standard_prefixes() -> None:
         assert preview.rows[idx].suggested_action == "P2P_UNMATCHED"
     assert preview.audit_summary.get("unmatched_unknown_concepts") == []
     db.close()
+
+
+def test_mercantil_pdf_keeps_post_midmonth_rows_and_skips_end_annex_sections() -> None:
+    """En PDFs Mercantil reales: conservar movimientos reales tras mención intermedia de MERCANTIL EN LINEA y omitir los anexos finales tras SALDO AL FINAL DEL PERIODO."""
+    from src.integrations.statement_importer import BankStatementImporter
+    from tests.unit.test_statement_importer import _build_positioned_pdf
+
+    pages: list[list[tuple[float, float, str]]] = [
+        # Pág 1: MOVIMIENTOS DE CUENTA (01/11 .. 05/11, incluye mención en descripción)
+        [
+            (30, 760, "BANCO MERCANTIL - ESTADO DE CUENTA CORRIENTE"),
+            (30, 740, "01-11-26 al 30-11-26"),
+            (30, 710, "FECHA"),
+            (80, 710, "NUMERO"),
+            (150, 710, "DESCRIPCION"),
+            (370, 710, "CARGOS"),
+            (450, 710, "ABONOS"),
+            (520, 710, "SALDO"),
+            (30, 690, "01/11"),
+            (80, 690, "10000001"),
+            (150, 690, "TRANSFERENCIA A TERCEROS"),
+            (370, 690, "1.000,00"),
+            (30, 672, "05/11"),
+            (80, 672, "10000002"),
+            (150, 672, "OPERACION EN MERCANTIL EN LINEA"),
+            (370, 672, "2.500,00"),
+            (30, 654, "05/11"),
+            (80, 654, "73909075"),
+            (150, 654, "TRANSFERENCIA DESDE LA CUENTA ***0088"),
+            (370, 654, "5.000,00"),
+        ],
+        # Pág 2: Cierre 30/11 + SALDO AL FINAL DEL PERIODO + inicio de anexo OPERACIONES CON SU LLAVE MERCANTIL
+        [
+            (30, 740, "MOVIMIENTOS DE CUENTA"),
+            (30, 710, "FECHA"),
+            (80, 710, "NUMERO"),
+            (150, 710, "DESCRIPCION"),
+            (370, 710, "CARGOS"),
+            (450, 710, "ABONOS"),
+            (520, 710, "SALDO"),
+            (30, 690, "29/11"),
+            (80, 690, "98969517"),
+            (150, 690, "TRANSFERENCIA DESDE LA CUENTA ***0088"),
+            (370, 690, "15.000,00"),
+            (30, 672, "30/11"),
+            (80, 672, "77700000"),
+            (150, 672, "TARIFA MANTENIMIENTO DE CUENTA"),
+            (370, 672, "684,00"),
+            (520, 672, "506.349,45"),
+            (30, 654, "30/11"),
+            (150, 654, "SALDO AL FINAL DEL PERIODO"),
+            (520, 654, "506.349,45"),
+        ],
+        # Pág 3: Anexo final repetido OPERACIONES CON SU LLAVE MERCANTIL (no debe sumarse ni contaminar)
+        [
+            (30, 740, "OPERACIONES CON SU LLAVE MERCANTIL"),
+            (30, 722, "MERCANTIL EN LINEA"),
+            (30, 700, "FECHA TR."),
+            (90, 700, "FECHA"),
+            (150, 700, "OPERACION"),
+            (460, 700, "MONTO"),
+            (30, 680, "02/11"),
+            (90, 680, "02/11"),
+            (150, 680, "TRANSFERENCIA DESDE LA CUENTA ***0088"),
+            (460, 680, "34.100,00"),
+        ],
+    ]
+
+    pdf_bytes = _build_positioned_pdf(pages)
+    prev = BankStatementImporter().parse_bytes(
+        file_bytes=pdf_bytes,
+        filename="mercantil_nov_real.pdf",
+        bank_name="Mercantil",
+    )
+
+    refs = [r.reference_number for r in prev.rows]
+    assert refs == ["10000001", "10000002", "73909075", "98969517", "77700000"]
+    assert prev.rows[-1].suggested_action == "BANK_FEE"
+
+
+def test_reconciler_rounding_mode_handles_float_005_and_decimal_rounding_without_false_positives() -> None:
+    """Valida precisión exacta de 0.05 Bs (sin bug IEEE-754), redondeo controlado (<1 Bs) y rechazo de falsos 1 Bs."""
+    import pytest
+
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    db.add_all(
+        [
+            # 1) Bug clásico IEEE-754: 67097.88 - 67097.83 == 0.05000000000291038
+            Order(
+                user_id=uid,
+                order_number="ORD_IEEE_005",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=65.0,
+                fiat_amount=67097.88,
+                unit_price=1032.27,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                counterparty_name="UsuarioUno",
+                created_at=datetime(2026, 10, 6, 14, 0, 0),
+            ),
+            # 2) Redondeo real con decimales: 634551.41 vs 634552.00 (+0.59 Bs)
+            Order(
+                user_id=uid,
+                order_number="ORD_ROUND_59",
+                trade_type="SELL",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=650.0,
+                fiat_amount=634551.41,
+                unit_price=976.23,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                counterparty_name="ClienteDos",
+                created_at=datetime(2026, 10, 1, 15, 0, 0),
+            ),
+            # 3) Debe preferirse coincidencia exacta aunque exista una redondeada del mismo día
+            Order(
+                user_id=uid,
+                order_number="ORD_EXACT_WIN",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=140.0,
+                fiat_amount=143508.22,
+                unit_price=1025.05,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                counterparty_name="ExactoGanador",
+                created_at=datetime(2026, 10, 2, 16, 0, 0),
+            ),
+            Order(
+                user_id=uid,
+                order_number="ORD_ROUND_LOSE",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=140.0,
+                fiat_amount=143508.32,
+                unit_price=1025.06,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                counterparty_name="RedondeoPerdedor",
+                created_at=datetime(2026, 10, 2, 16, 5, 0),
+            ),
+            # 4) Entero vs entero con 1.00 Bs de diferencia (NO debe cruzar)
+            Order(
+                user_id=uid,
+                order_number="ORD_INT_1BS",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=10.0,
+                fiat_amount=10001.00,
+                unit_price=1000.1,
+                order_status="COMPLETED",
+                payment_method="Banesco",
+                counterparty_name="FalsoPositivo",
+                created_at=datetime(2026, 10, 3, 14, 0, 0),
+            ),
+        ]
+    )
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "06/10/2026;62700000001;TRANS,CTAS. A TERCEROS BANESCO;67097,83;0,00;100000,00\n"
+        "01/10/2026;62700000002;TRANS,CTAS. A TERCEROS BANESCO;0,00;634552,00;734552,00\n"
+        "02/10/2026;62700000003;TRANS,CTAS. A TERCEROS BANESCO;143508,22;0,00;591043,78\n"
+        "03/10/2026;62700000004;Banesco Pago Movil;10000,00;0,00;581043,78\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_round.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    r_ieee, r_round, r_exact, r_int = enriched.rows
+    assert r_ieee.suggested_action == "P2P_MATCH"
+    assert r_ieee.matched_order_number == "ORD_IEEE_005"
+    assert r_ieee.match_audit is not None
+    assert r_ieee.match_audit["score_breakdown"]["amount_pts"] == 0.0
+
+    assert r_round.suggested_action == "P2P_MATCH"
+    assert r_round.matched_order_number == "ORD_ROUND_59"
+    assert r_round.match_audit is not None
+    assert r_round.match_audit["score_breakdown"]["amount_pts"] < 0
+    assert r_round.match_audit["score_breakdown"]["amt_diff_ves"] == pytest.approx(0.59, abs=0.01)
+    assert "Redondeo" in (r_round.notes or "")
+    assert "Redondeo" in (r_round.match_audit["decision_reason"] or "")
+
+    assert r_exact.suggested_action == "P2P_MATCH"
+    assert r_exact.matched_order_number == "ORD_EXACT_WIN"
+
+    assert r_int.suggested_action == "P2P_UNMATCHED"
+    assert r_int.matched_order_number is None
+
+
+def test_unmatched_statement_detects_cancelled_or_unpaid_order_and_refund_pair():
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    db.add_all(
+        [
+            Order(
+                user_id=uid,
+                order_number="22939064169249185792",
+                trade_type="SELL",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=2800.0,
+                fiat_amount=2745000.00,
+                unit_price=980.35,
+                order_status="CANCELLED_BY_SYSTEM",
+                payment_method="Banesco",
+                counterparty_name="User-281a3",
+                created_at=datetime(2026, 10, 1, 19, 52, 0),
+            ),
+            Order(
+                user_id=uid,
+                order_number="22939999999999999999",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=15.0,
+                fiat_amount=15000.00,
+                unit_price=1000.0,
+                order_status="UNPAID",
+                payment_method="Banesco",
+                counterparty_name="UnpaidUser",
+                created_at=datetime(2026, 10, 2, 14, 0, 0),
+            ),
+        ]
+    )
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "01/10/2026;62744082932;TRANS,CTAS. A TERCEROS BANESCO;0,00;2745000,00;3745000,00\n"
+        "01/10/2026;62744197745;TRANS,CTAS. A TERCEROS BANESCO;2745000,00;0,00;1000000,00\n"
+        "02/10/2026;62750000001;TRANS,CTAS. A TERCEROS BANESCO;15000,00;0,00;985000,00\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_refund.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    r_in, r_out, r_unpaid = enriched.rows
+    assert r_in.suggested_action == "P2P_UNMATCHED"
+    assert r_out.suggested_action == "P2P_UNMATCHED"
+    assert r_unpaid.suggested_action == "P2P_UNMATCHED"
+
+    assert r_in.match_audit is not None
+    c_in = r_in.match_audit.get("cancelled_order_match")
+    assert c_in is not None
+    assert c_in["order_number"] == "22939064169249185792"
+    assert c_in["order_status"] == "CANCELLED_BY_SYSTEM"
+    assert c_in["refund_pair_detected"] is True
+    assert "devoluc" in (r_in.notes or "").lower()
+
+    assert r_out.match_audit is not None
+    c_out = r_out.match_audit.get("cancelled_order_match")
+    assert c_out is not None
+    assert c_out["order_number"] == "22939064169249185792"
+    assert c_out["refund_pair_detected"] is True
+    assert "devoluc" in (r_out.notes or "").lower()
+
+    assert r_unpaid.match_audit is not None
+    c_unp = r_unpaid.match_audit.get("cancelled_order_match")
+    assert c_unp is not None
+    assert c_unp["order_number"] == "22939999999999999999"
+    assert c_unp["order_status"] == "UNPAID"
+    assert c_unp["refund_pair_detected"] is False
+    assert "unpaid" in (r_unpaid.notes or "").lower() or "sin pagar" in (r_unpaid.notes or "").lower()
+
+    assert enriched.audit_summary.get("cancelled_order_alerts_count") == 3
+    assert (enriched.audit_summary.get("refund_pairs_count") or 0) >= 1
+

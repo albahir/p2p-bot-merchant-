@@ -3144,8 +3144,11 @@ class BankStatementImporter:
         eff_year = default_year
         eff_month: int | None = None
         year_explicit = default_year != datetime.now(VET_TZ).year
+        mercantil_annex_started = False
 
         for p_idx, (raw_words, raw_page_w) in enumerate(pages_words):
+            if mercantil_annex_started:
+                break
             if not raw_words:
                 continue
             if y_tol is None:
@@ -3183,6 +3186,17 @@ class BankStatementImporter:
                     continue
 
                 hdr = _detect_pdf_word_header(wlines)
+                if len(rows) >= 5:
+                    heading_slice = wlines[: hdr[0] + 1] if hdr is not None else wlines[:6]
+                    for hln in heading_slice:
+                        hln_up = normalize_text(hln.text)
+                        if hln_up in ("OPERACIONES CON SU LLAVE MERCANTIL", "PUNTOS DE VENTA") or hln_up.startswith(
+                            ("FECHA TR.", "TRANSACCION FECHA HORA")
+                        ):
+                            mercantil_annex_started = True
+                            break
+                    if mercantil_annex_started:
+                        break
                 if hdr is not None:
                     hdr_start, hdr_end, anchors = hdr
                     # Solo recortar panel izquierdo si estamos en página single-panel con tabla desplazada a la derecha (Banesco pág. 1)
@@ -3573,7 +3587,7 @@ class BankStatementImporter:
                 )
                 page_w = float(page.width or 612.0)
                 # Conservar únicamente las 5 coordenadas necesarias y purgar caché interna de pdfplumber/pdfminer
-                compact_words = [
+                compact_words: list[dict[str, Any]] = [
                     {
                         "text": str(w.get("text", "")),
                         "x0": float(w.get("x0", 0.0)),
@@ -4613,6 +4627,29 @@ class BankStatementImporter:
             amt_bucket = round(float(ord_item.fiat_amount or 0.0))
             orders_by_bucket.setdefault((t_type, amt_bucket), []).append(ord_item)
 
+        # Órdenes CANCELLED / CANCELLED_BY_SYSTEM / UNPAID en la ventana (solo diagnóstico de pagos/devoluciones, nunca PEPS ni P2P_MATCH)
+        non_completed_query = db.query(Order).filter(
+            Order.order_status.in_(("CANCELLED", "CANCELLED_BY_SYSTEM", "UNPAID")),
+            Order.created_at >= min_dt,  # type: ignore[arg-type]
+            Order.created_at <= max_dt,  # type: ignore[arg-type]
+        )
+        if user_id is not None:
+            non_completed_query = non_completed_query.filter(Order.user_id == user_id)
+        non_completed_orders = non_completed_query.all()
+        non_completed_by_bucket: dict[int, list[Order]] = {}
+        for nc_ord in non_completed_orders:
+            nc_amt_bucket = round(float(nc_ord.fiat_amount or 0.0))
+            if nc_amt_bucket > 0:
+                non_completed_by_bucket.setdefault(nc_amt_bucket, []).append(nc_ord)
+
+        stmt_rows_by_bucket: dict[tuple[str, int], list[ParsedStatementRow]] = {}
+        for s_row in preview.rows:
+            if s_row.suggested_action in ("BANK_FEE", "IGNORE"):
+                continue
+            s_amt_bucket = round(float(s_row.amount_ves or 0.0))
+            if s_amt_bucket > 0:
+                stmt_rows_by_bucket.setdefault((s_row.movement_type, s_amt_bucket), []).append(s_row)
+
         # Desambiguación acotada (máx 25 consultas getUserOrderDetail) si hay múltiples órdenes de igual monto sin banco
         ambiguous_nums: list[str] = []
         seen_ambiguous: set[str] = set()
@@ -4670,6 +4707,8 @@ class BankStatementImporter:
         match_count = 0
         fee_count = 0
         unmatched_count = 0
+        cancelled_order_alerts_count = 0
+        refund_pair_orders: set[str] = set()
         used_order_numbers: set[str] = set()
         matched_row_by_order: dict[str, tuple[str, str]] = {}
         used_transfer_voucher_ids: set[int] = set()
@@ -4747,7 +4786,10 @@ class BankStatementImporter:
                 row.matched_order_number = str(matched_order.order_number)
                 row.matched_order_type = str(matched_order.trade_type)
                 row.matched_order_crypto = float(matched_order.crypto_amount or 0.0)
-                row.matched_order_fiat = float(matched_order.fiat_amount or 0.0)
+                matched_fiat = float(matched_order.fiat_amount or 0.0)
+                amt_diff_ves = round(abs(matched_fiat - row.amount_ves), 2)
+                signed_diff_ves = round(matched_fiat - row.amount_ves, 2)
+                row.matched_order_fiat = matched_fiat
                 row.match_confidence = confidence
                 tp_alert, tp_detail = is_third_party_counterparty_mismatch(
                     row.counterparty_name,
@@ -4756,11 +4798,14 @@ class BankStatementImporter:
                 )
                 row.third_party_alert = tp_alert
                 row.third_party_detail = tp_detail
-                row.notes = (
-                    f"Emparejada con orden {matched_order.order_number} · ⚠ {tp_detail}"
-                    if tp_alert and tp_detail
-                    else f"Emparejada con orden {matched_order.order_number}"
-                )
+                note_parts = [f"Emparejada con orden {matched_order.order_number}"]
+                if amt_diff_ves > 0.05:
+                    note_parts.append(
+                        f"Redondeo Bs. {signed_diff_ves:+.2f} (orden Bs. {matched_fiat:,.2f})"
+                    )
+                if tp_alert and tp_detail:
+                    note_parts.append(f"⚠ {tp_detail}")
+                row.notes = " · ".join(note_parts)
                 if tp_alert and tp_detail:
                     order_audit["third_party_alert"] = True
                     order_audit["decision_reason"] = f"{order_audit['decision_reason']} · ⚠ {tp_detail}"
@@ -4818,6 +4863,19 @@ class BankStatementImporter:
                         fee_count += 1
                     else:
                         row.suggested_action = "P2P_UNMATCHED"
+                        cancelled_match = self._find_cancelled_or_unpaid_match(
+                            row=row,
+                            non_completed_by_bucket=non_completed_by_bucket,
+                            stmt_rows_by_bucket=stmt_rows_by_bucket,
+                        )
+                        if cancelled_match is not None:
+                            diag_info, diag_msg = cancelled_match
+                            order_audit["cancelled_order_match"] = diag_info
+                            order_audit["decision_reason"] = f"{diag_msg}. {order_audit['decision_reason']}"
+                            row.notes = diag_msg
+                            cancelled_order_alerts_count += 1
+                            if diag_info.get("refund_pair_detected"):
+                                refund_pair_orders.add(str(diag_info["order_number"]))
                         row.match_audit = order_audit
                         unmatched_count += 1
 
@@ -4825,6 +4883,13 @@ class BankStatementImporter:
         preview.p2p_matched_count = match_count
         preview.bank_fee_count = fee_count
         preview.unmatched_count = unmatched_count
+        rounding_matches_count = sum(
+            1
+            for r in preview.rows
+            if r.suggested_action == "P2P_MATCH"
+            and r.matched_order_fiat is not None
+            and round(abs(float(r.matched_order_fiat) - float(r.amount_ves)), 2) > 0.05
+        )
         unknown_concepts = _collect_unknown_unmatched_concepts(preview.rows)
         stmt_valid_days = [r.date_vet for r in preview.rows if r.date_vet and len(r.date_vet) == 10]
         daily_binance_reconciliation = (
@@ -4850,9 +4915,12 @@ class BankStatementImporter:
             "rows_extracted": preview.total_rows,
             "rows_discarded_total": sum(preview.discard_summary.values()),
             "p2p_matched_count": match_count,
+            "rounding_matches_count": rounding_matches_count,
             "unmatched_count": unmatched_count,
             "duplicate_count": dup_count,
             "bank_fee_count": fee_count,
+            "cancelled_order_alerts_count": cancelled_order_alerts_count,
+            "refund_pairs_count": len(refund_pair_orders),
             "unmatched_unknown_concepts": unknown_concepts,
             "daily_binance_reconciliation": daily_binance_reconciliation,
         }
@@ -4884,6 +4952,106 @@ class BankStatementImporter:
             )
         preview.available_orders = avail
         return preview
+
+    def _find_cancelled_or_unpaid_match(
+        self,
+        row: ParsedStatementRow,
+        non_completed_by_bucket: dict[int, list[Order]],
+        stmt_rows_by_bucket: dict[tuple[str, int], list[ParsedStatementRow]],
+    ) -> tuple[dict[str, Any], str] | None:
+        """Diagnostica si un movimiento bancario sin orden COMPLETED coincide con una orden CANCELLED / UNPAID o par de devolución (+/-)."""
+        if not non_completed_by_bucket or row.amount_ves <= 0.0:
+            return None
+
+        row_day = datetime.strptime(row.date_vet[:10], "%Y-%m-%d").date()
+        expected_trade = "BUY" if row.movement_type == "DEBIT" else "SELL"
+        opposite_movement = "CREDIT" if row.movement_type == "DEBIT" else "DEBIT"
+        b_amt = round(row.amount_ves)
+
+        # Verificar si en el mismo extracto existe un movimiento de sentido opuesto por igual monto (±4d) -> posible pago + devolución
+        opp_pool: list[ParsedStatementRow] = []
+        for b in (b_amt - 1, b_amt, b_amt + 1):
+            opp_pool.extend(stmt_rows_by_bucket.get((opposite_movement, b), ()))
+        has_refund_pair = False
+        for opp in opp_pool:
+            if round(abs(float(opp.amount_ves or 0.0) - row.amount_ves), 2) > 0.99:
+                continue
+            opp_day = datetime.strptime(opp.date_vet[:10], "%Y-%m-%d").date()
+            if abs((row_day - opp_day).days) <= 4:
+                has_refund_pair = True
+                break
+
+        cand_pool: list[Order] = []
+        for b in (b_amt - 1, b_amt, b_amt + 1):
+            cand_pool.extend(non_completed_by_bucket.get(b, ()))
+        if not cand_pool:
+            return None
+
+        best: tuple[tuple[int, float, int, int], Order, float, int, bool, datetime] | None = None
+        for ord_item in cand_pool:
+            ord_fiat = float(ord_item.fiat_amount or 0.0)
+            amt_diff = round(abs(ord_fiat - row.amount_ves), 2)
+            if amt_diff > 0.99:
+                continue
+            if amt_diff > 0.05 and abs(ord_fiat - round(ord_fiat)) <= 0.005 and abs(row.amount_ves - round(row.amount_ves)) <= 0.005:
+                continue
+            o_dt = cast(datetime | None, ord_item.created_at)
+            if o_dt is None:
+                continue
+            ord_vet = o_dt.replace(tzinfo=UTC).astimezone(VET_TZ) if o_dt.tzinfo is None else o_dt.astimezone(VET_TZ)
+            day_diff = abs((row_day - ord_vet.date()).days)
+            if day_diff > 4:
+                continue
+            is_direct = str(ord_item.trade_type or "").upper() == expected_trade
+            if not is_direct and not has_refund_pair:
+                continue
+            rank_key = (0 if is_direct else 1, amt_diff, day_diff, abs(ord_vet.hour - 12))
+            if best is None or rank_key < best[0]:
+                best = (rank_key, ord_item, amt_diff, day_diff, is_direct, ord_vet)
+
+        if best is None:
+            return None
+
+        _, nc_ord, amt_diff, day_diff, is_direct, ord_vet = best
+        nc_status = str(nc_ord.order_status or "").upper()
+        status_label = {
+            "CANCELLED_BY_SYSTEM": "Cancelada por sistema (CANCELLED_BY_SYSTEM)",
+            "CANCELLED": "Cancelada (CANCELLED)",
+            "UNPAID": "Sin pagar (UNPAID)",
+        }.get(nc_status, nc_status)
+        cparty = str(nc_ord.counterparty_name or "").strip() or "P2P"
+        ord_fiat = round(float(nc_ord.fiat_amount or 0.0), 2)
+
+        if has_refund_pair:
+            if is_direct:
+                diag_msg = (
+                    f"Posible pago de orden {status_label} #{nc_ord.order_number} ({cparty}, Bs. {ord_fiat:,.2f}) "
+                    "con devolución (+/-) detectada en el extracto — excluida de P2P/PEPS"
+                )
+            else:
+                diag_msg = (
+                    f"Posible devolución (+/-) de orden {status_label} #{nc_ord.order_number} ({cparty}, Bs. {ord_fiat:,.2f}) "
+                    "— revisar para excluir como no P2P"
+                )
+        else:
+            diag_msg = (
+                f"Coincide con orden {status_label} #{nc_ord.order_number} ({cparty}, Bs. {ord_fiat:,.2f}) "
+                "— excluida de P2P/PEPS"
+            )
+
+        diag_info: dict[str, Any] = {
+            "order_number": str(nc_ord.order_number),
+            "trade_type": str(nc_ord.trade_type),
+            "order_status": nc_status,
+            "fiat_amount": ord_fiat,
+            "counterparty_name": cparty,
+            "date_vet": ord_vet.strftime("%Y-%m-%d %H:%M"),
+            "day_diff": day_diff,
+            "amt_diff_ves": amt_diff,
+            "refund_pair_detected": has_refund_pair,
+            "role": "DIRECT" if is_direct else "REFUND",
+        }
+        return diag_info, diag_msg
 
     def _find_interbank_transfer_match(
         self,
@@ -5062,8 +5230,8 @@ class BankStatementImporter:
             "amount_mismatch": 0,
             "day_out_of_range": 0,
         }
-        # Tupla ordenable: (score descendente, -time_diff_sec, -day_diff, order, breakdown, cand_date_vet, time_diff_sec)
-        scored: list[tuple[float, float, int, Order, dict[str, float], str, float]] = []
+        # Tupla ordenable: (score descendente, -amt_diff, -time_diff_sec, -day_diff, order, breakdown, cand_date_vet, time_diff_sec, amt_diff)
+        scored: list[tuple[float, float, float, int, Order, dict[str, float], str, float, float]] = []
         row_day = datetime.strptime(row.date_vet, "%Y-%m-%d").date()
         row_utc_naive = (
             row.voucher_datetime_utc.astimezone(UTC).replace(tzinfo=None)
@@ -5079,9 +5247,19 @@ class BankStatementImporter:
             if str(ord_item.trade_type or "").upper() != expected_trade:
                 rejected_counts["trade_type_mismatch"] += 1
                 continue
-            if abs(float(ord_item.fiat_amount or 0.0) - row.amount_ves) > 0.05:
+            ord_fiat = float(ord_item.fiat_amount or 0.0)
+            amt_diff = round(abs(ord_fiat - row.amount_ves), 2)
+            if amt_diff > 1.00:
                 rejected_counts["amount_mismatch"] += 1
                 continue
+            is_rounding_match = amt_diff > 0.05
+            if is_rounding_match:
+                has_fraction = (round(ord_fiat % 1, 2) != 0) or (round(row.amount_ves % 1, 2) != 0)
+                rel_diff = amt_diff / max(abs(row.amount_ves), 1.0)
+                if not (amt_diff <= 0.25 or (amt_diff < 1.00 and has_fraction and rel_diff <= 0.001)):
+                    rejected_counts["amount_mismatch"] += 1
+                    continue
+            amount_pts = -18.0 if is_rounding_match else 0.0
 
             o_dt = cast(datetime | None, ord_item.created_at)
             day_diff = 0
@@ -5161,16 +5339,20 @@ class BankStatementImporter:
             if row_ref_clean != "S/R" and len(row_ref_clean) >= 5 and row_ref_clean in ord_num:
                 ref_pts = 40.0
 
-            score = date_pts + bank_pts + time_pts + counterparty_pts + ref_pts
+            score = date_pts + bank_pts + time_pts + counterparty_pts + ref_pts + amount_pts
             breakdown = {
                 "date_pts": date_pts,
                 "bank_pts": bank_pts,
                 "time_pts": time_pts,
                 "counterparty_pts": counterparty_pts,
                 "ref_pts": ref_pts,
+                "amount_pts": round(amount_pts, 1),
+                "amt_diff_ves": amt_diff,
                 "total_score": round(score, 1),
             }
-            scored.append((score, -time_diff_sec, -day_diff, ord_item, breakdown, cand_date_vet, time_diff_sec))
+            scored.append(
+                (score, -amt_diff, -time_diff_sec, -day_diff, ord_item, breakdown, cand_date_vet, time_diff_sec, amt_diff)
+            )
 
         if not scored:
             rej_parts = [f"{k}={v}" for k, v in rejected_counts.items() if v > 0]
@@ -5192,16 +5374,20 @@ class BankStatementImporter:
                 },
             )
 
-        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-        best_score, _, neg_days, best_order, best_breakdown, _, _ = scored[0]
+        scored.sort(key=lambda item: (item[0], item[1], item[2], item[3]), reverse=True)
+        best_score, _, _, neg_days, best_order, best_breakdown, _, _, best_amt_diff = scored[0]
 
         top_candidates: list[dict[str, Any]] = []
-        for idx, (c_score, _, c_neg_days, c_ord, c_bd, c_date_vet, c_tdiff) in enumerate(scored[:3]):
+        for idx, (c_score, _, _, c_neg_days, c_ord, c_bd, c_date_vet, c_tdiff, c_amt_diff) in enumerate(scored[:3]):
             selected = idx == 0 and best_score >= 20.0
             if selected:
-                rej_reason = "Seleccionada (mayor puntaje >= 20)"
+                rej_reason = (
+                    f"Seleccionada (puntaje >= 20 · Redondeo ±Bs. {c_amt_diff:.2f})"
+                    if c_amt_diff > 0.05
+                    else "Seleccionada (mayor puntaje >= 20)"
+                )
             elif best_score < 20.0:
-                rej_reason = "Descartada: puntaje total < 20 (penalización por otro banco)"
+                rej_reason = "Descartada: puntaje total < 20 (penalización por otro banco/redondeo)"
             else:
                 rej_reason = f"No elegida: superada por {best_order.order_number} ({best_score:.1f} vs {c_score:.1f})"
             top_candidates.append(
@@ -5219,6 +5405,8 @@ class BankStatementImporter:
                     "time_pts": c_bd["time_pts"],
                     "counterparty_pts": c_bd["counterparty_pts"],
                     "ref_pts": c_bd["ref_pts"],
+                    "amount_pts": c_bd["amount_pts"],
+                    "amt_diff_ves": round(float(c_amt_diff), 2),
                     "total_score": c_bd["total_score"],
                     "selected": selected,
                     "rejection_note": rej_reason,
@@ -5245,11 +5433,18 @@ class BankStatementImporter:
 
         best_days = -neg_days
         confidence = min(99.0, max(75.0, round(best_score, 1))) if best_days <= 1 else 78.0
+        if best_amt_diff > 0.05:
+            confidence = min(confidence, 85.0)
         bridge_note = ""
         if best_days == 3:
             bridge_note = " · liquidación diferida +3d (fin de semana / lunes bancario)"
         elif best_days >= 4:
             bridge_note = " · liquidación diferida +4d (puente largo / Carnaval o Semana Santa)"
+        rounding_note = (
+            f" · Redondeo ±Bs. {best_amt_diff:.2f} (orden Bs. {float(best_order.fiat_amount or 0.0):,.2f})"
+            if best_amt_diff > 0.05
+            else ""
+        )
         return (
             best_order,
             confidence,
@@ -5257,7 +5452,7 @@ class BankStatementImporter:
                 "stage": "P2P_MATCH",
                 "decision_reason": (
                     f"Cruce aprobado con {best_order.order_number} "
-                    f"(puntaje {best_score:.1f}, confianza {confidence:.0f}%{bridge_note})"
+                    f"(puntaje {best_score:.1f}, confianza {confidence:.0f}%{bridge_note}{rounding_note})"
                 ),
                 "candidates_checked": len(scored),
                 "pool_size": len(pool),

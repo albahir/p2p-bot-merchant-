@@ -20,6 +20,7 @@ class OrderStatusEnum(str, Enum):
     IN_APPEAL = "IN_APPEAL"
     CANCELLED = "CANCELLED"
     CANCELLED_BY_SYSTEM = "CANCELLED_BY_SYSTEM"
+    UNPAID = "UNPAID"
 
 
 class TradeTypeEnum(str, Enum):
@@ -72,8 +73,12 @@ class BinanceOrderMatchItem(BaseModel):
             return raw
         if "COMPLET" in raw or "SUCCESS" in raw or "FINISH" in raw:
             return OrderStatusEnum.COMPLETED.value
+        if "CANCELLED_BY_SYSTEM" in raw or ("CANCEL" in raw and ("SYSTEM" in raw or "SISTEM" in raw)):
+            return OrderStatusEnum.CANCELLED_BY_SYSTEM.value
         if "CANCEL" in raw or "EXPIR" in raw or "FAIL" in raw or "CLOSED" in raw:
             return OrderStatusEnum.CANCELLED.value
+        if "UNPAID" in raw or "SIN PAGAR" in raw or "NO PAGAD" in raw or "IMPAG" in raw:
+            return OrderStatusEnum.UNPAID.value
         return OrderStatusEnum.PENDING.value
 
     @field_validator("advertisementRole", mode="before")

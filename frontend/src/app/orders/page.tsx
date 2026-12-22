@@ -37,7 +37,7 @@ import { getIslrProjection, type IslrProjection } from "@/lib/api";
 
 type CostMethod = "FIFO" | "AVERAGE";
 type TradeFilter = "ALL" | "BUY" | "SELL";
-type StatusFilter = "COMPLETED" | "ALL" | "CANCELLED";
+type StatusFilter = "COMPLETED" | "ALL" | "CANCELLED" | "UNPAID";
 type DatePreset = "ALL" | "TODAY" | "7D" | "30D" | "90D" | "180D" | "MONTH";
 
 const SYNC_WINDOWS = [
@@ -149,6 +149,7 @@ export default function OrdersPage() {
   const [assetFilter, setAssetFilter] = useState<string>("ALL");
   const [costMethod, setCostMethod] = useState<CostMethod>("FIFO");
   const [syncDays, setSyncDays] = useState<number>(30);
+  const [includeNonCompletedCsv, setIncludeNonCompletedCsv] = useState<boolean>(true);
 
   const [fiscalSummary, setFiscalSummary] = useState<FiscalSummary | null>(initialSummary);
   const [islrProjection, setIslrProjection] = useState<IslrProjection | null>(null);
@@ -631,7 +632,7 @@ export default function OrdersPage() {
         undefined,
         undefined,
         null,
-        true
+        !includeNonCompletedCsv
       );
       const matchedPreset: DatePreset | null =
         syncDays === 7
@@ -706,7 +707,9 @@ export default function OrdersPage() {
     setFeedback(null);
     setIsUploading(true);
     try {
-      const res = await uploadOrdersFile(file);
+      const res = await uploadOrdersFile(file, {
+        onlyCompleted: !includeNonCompletedCsv,
+      });
       setFeedback({
         type: "success",
         text:
@@ -1327,9 +1330,20 @@ export default function OrdersPage() {
             )}
           </div>
 
-          <p className="text-[11px] text-slate-400">
-            Máx. 180 días por API (omite canceladas). Para 365d+ usa Importar CSV/Excel.
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span>
+              Máx. 180 días por API. Para 365d+ usa Importar CSV/Excel.
+            </span>
+            <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={includeNonCompletedCsv}
+                onChange={(e) => setIncludeNonCompletedCsv(e.target.checked)}
+                className="accent-primary rounded cursor-pointer"
+              />
+              <span>Incluir canceladas y sin pagar (UNPAID) al sincronizar API o importar CSV/Excel (auditoría de devoluciones)</span>
+            </label>
+          </div>
         </section>
 
         {/* Controles: Búsqueda + Filtro COMPRA/VENTA + Filtro Estado + Método Costo + Filtros Avanzados */}
@@ -1368,12 +1382,13 @@ export default function OrdersPage() {
               </div>
 
               {/* Filtro Estado de Orden (por defecto solo COMPLETADAS para mantener limpia la conciliación) */}
-              <div className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] grid grid-cols-3 sm:flex items-center text-xs font-mono w-full sm:w-auto">
+              <div className="p-0.5 rounded-lg bg-surface-container border border-[#1e2430] grid grid-cols-2 sm:flex items-center text-xs font-mono w-full sm:w-auto">
                 {(
                   [
                     { id: "COMPLETED", label: "COMPLETADAS" },
                     { id: "ALL", label: "TODOS" },
                     { id: "CANCELLED", label: "CANCELADAS" },
+                    { id: "UNPAID", label: "SIN PAGAR" },
                   ] as const
                 ).map((st) => (
                   <button
@@ -1387,6 +1402,8 @@ export default function OrdersPage() {
                       statusFilter === st.id
                         ? st.id === "CANCELLED"
                           ? "bg-error/25 text-red-200 font-bold"
+                          : st.id === "UNPAID"
+                          ? "bg-amber-500/20 text-amber-200 font-bold"
                           : "bg-tertiary/20 text-tertiary font-bold"
                         : "text-slate-400 hover:text-white"
                     }`}
@@ -1659,7 +1676,7 @@ export default function OrdersPage() {
           <div className="px-3.5 py-2 rounded-lg bg-surface-container border border-[#1e2430] text-[11px] text-slate-400 flex items-center gap-2">
             <span className="material-symbols-outlined text-[15px] text-secondary shrink-0">info</span>
             <span>
-              Las órdenes <strong className="text-slate-200">canceladas</strong> son solo informativas: quedan excluidas automáticamente de tu ganancia neta, volumen fiscal, Libro Diario y conciliación bancaria.
+              Las órdenes <strong className="text-slate-200">canceladas y sin pagar (UNPAID)</strong> son solo informativas y para auditar posibles devoluciones bancarias: quedan excluidas automáticamente de tu ganancia neta, volumen fiscal y Libro Diario.
             </span>
           </div>
         )}
@@ -1681,11 +1698,16 @@ export default function OrdersPage() {
                 const isCancelled =
                   o.order_status === "CANCELLED" ||
                   o.order_status === "CANCELLED_BY_SYSTEM";
+                const isUnpaid = o.order_status === "UNPAID";
                 const statusTxt =
                   o.order_status === "COMPLETED"
                     ? "COMPLETADA"
-                    : isCancelled
+                    : o.order_status === "CANCELLED_BY_SYSTEM"
+                    ? "CANCELADA (SISTEMA)"
+                    : o.order_status === "CANCELLED"
                     ? "CANCELADA"
+                    : isUnpaid
+                    ? "SIN PAGAR"
                     : o.order_status === "PENDING"
                     ? "PENDIENTE"
                     : o.order_status;
@@ -1722,6 +1744,8 @@ export default function OrdersPage() {
                           className={`px-2 py-0.5 rounded text-[11px] font-mono ${
                             isCancelled
                               ? "bg-error/15 text-red-300 border border-error/30"
+                              : isUnpaid
+                              ? "bg-amber-500/15 text-amber-300 border border-amber-400/35"
                               : "bg-surface-container-high text-slate-200"
                           }`}
                         >
@@ -1769,7 +1793,9 @@ export default function OrdersPage() {
                         <div className="text-slate-200 font-medium">
                           {o.fee_crypto > 0
                             ? `${o.fee_crypto.toFixed(3)} ${o.asset}`
-                            : `Bs. ${o.fee_fiat.toFixed(2)}`}
+                            : o.fee_fiat > 0
+                            ? `Bs. ${o.fee_fiat.toFixed(2)}`
+                            : `0.000 ${o.asset} (0%)`}
                         </div>
                         <div
                           className={`text-[11px] mt-0.5 ${
@@ -1884,7 +1910,9 @@ export default function OrdersPage() {
                           <div className="text-[13px]">
                             {o.fee_crypto > 0
                               ? `${o.fee_crypto.toFixed(3)} ${o.asset}`
-                              : `Bs. ${o.fee_fiat.toFixed(2)}`}
+                              : o.fee_fiat > 0
+                              ? `Bs. ${o.fee_fiat.toFixed(2)}`
+                              : `0.000 ${o.asset} (0%)`}
                           </div>
                           <div
                             className={`text-xs mt-0.5 ${
@@ -1902,14 +1930,19 @@ export default function OrdersPage() {
                               o.order_status === "CANCELLED" ||
                               o.order_status === "CANCELLED_BY_SYSTEM"
                                 ? "bg-error/15 text-red-300 border border-error/30"
+                                : o.order_status === "UNPAID"
+                                ? "bg-amber-500/15 text-amber-300 border border-amber-400/35"
                                 : "bg-surface-container-high text-slate-200"
                             }`}
                           >
                             {o.order_status === "COMPLETED"
                               ? "COMPLETADA"
-                              : o.order_status === "CANCELLED" ||
-                                o.order_status === "CANCELLED_BY_SYSTEM"
+                              : o.order_status === "CANCELLED_BY_SYSTEM"
+                              ? "CANCELADA (SISTEMA)"
+                              : o.order_status === "CANCELLED"
                               ? "CANCELADA"
+                              : o.order_status === "UNPAID"
+                              ? "SIN PAGAR"
                               : o.order_status === "PENDING"
                               ? "PENDIENTE"
                               : o.order_status}

@@ -216,3 +216,82 @@ def test_import_orders_file_warns_when_hitting_max_rows():
     assert res.orders_inserted == 5
     assert any("límite" in w.lower() for w in res.warnings)
 
+
+def test_normalize_order_status_unpaid_and_sin_pagar_variants():
+    assert BinanceHistorySyncer._normalize_order_status("Unpaid") == "UNPAID"
+    assert BinanceHistorySyncer._normalize_order_status("UNPAID") == "UNPAID"
+    assert BinanceHistorySyncer._normalize_order_status("Sin pagar") == "UNPAID"
+    assert BinanceHistorySyncer._normalize_order_status("No pagado") == "UNPAID"
+    assert BinanceHistorySyncer._normalize_order_status("Cancelled") == "CANCELLED"
+    assert BinanceHistorySyncer._normalize_order_status("System cancelled") == "CANCELLED_BY_SYSTEM"
+    assert BinanceHistorySyncer._normalize_order_status("Pagado") == "PENDING"
+
+
+def test_import_orders_file_only_completed_false_imports_unpaid_and_cancelled_without_fiscal_volume():
+    from src.data.models import Order
+
+    db = setup_in_memory_db()
+    syncer = BinanceHistorySyncer()
+
+    csv_text = (
+        "Order Number,Order Type,Asset Type,Fiat Type,Total Price,Price,Quantity,Empty,Maker Fee,Taker Fee,Counterparty,Status,Created Time\n"
+        "ORD-COMP-1,Sell,USDT,VES,100000,1000.0,100.0,,0.175,,ClientOk,Completed,2026-10-01 10:00:00\n"
+        "ORD-CANC-1,Sell,USDT,VES,50000,1000.0,50.0,,0,,ClientCanc,Cancelled,2026-10-01 11:00:00\n"
+        "ORD-SYSC-1,Sell,USDT,VES,2745000,1000.0,2745.0,,0,,User-281a3,System cancelled,2026-10-01 15:52:00\n"
+        "ORD-UNPD-1,Buy,USDT,VES,15000,1000.0,15.0,,0,,ClientUnpaid,Unpaid,2026-10-02 12:00:00\n"
+    )
+
+    res = syncer.import_orders_file(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="orders_oct.csv",
+        db=db,
+        user_id=7,
+        only_completed=False,
+    )
+
+    assert res.success is True
+    assert res.orders_inserted == 4
+    assert res.buy_orders == 0
+    assert res.sell_orders == 1
+    assert res.total_volume_usdt == 100.0
+    assert res.total_volume_fiat == 100000.0
+
+    rows = {o.order_number: o.order_status for o in db.query(Order).filter(Order.user_id == 7).all()}
+    assert rows == {
+        "ORD-COMP-1": "COMPLETED",
+        "ORD-CANC-1": "CANCELLED",
+        "ORD-SYSC-1": "CANCELLED_BY_SYSTEM",
+        "ORD-UNPD-1": "UNPAID",
+    }
+
+    repo = OrderRepository(db, user_id=7)
+    assert len(repo.list_completed()) == 1
+    assert repo.list_paginated(order_status="UNPAID")[0] == 1
+    assert repo.list_paginated(order_status="CANCELLED")[0] == 2
+
+
+def test_import_orders_file_only_completed_true_skips_unpaid_and_cancelled():
+    db = setup_in_memory_db()
+    syncer = BinanceHistorySyncer()
+
+    csv_text = (
+        "Order Number,Order Type,Asset Type,Fiat Type,Total Price,Price,Quantity,Empty,Maker Fee,Taker Fee,Counterparty,Status,Created Time\n"
+        "ORD-COMP-1,Sell,USDT,VES,100000,1000.0,100.0,,0.175,,ClientOk,Completed,2026-10-01 10:00:00\n"
+        "ORD-CANC-1,Sell,USDT,VES,50000,1000.0,50.0,,0,,ClientCanc,Cancelled,2026-10-01 11:00:00\n"
+        "ORD-SYSC-1,Sell,USDT,VES,2745000,1000.0,2745.0,,0,,User-281a3,System cancelled,2026-10-01 15:52:00\n"
+        "ORD-UNPD-1,Buy,USDT,VES,15000,1000.0,15.0,,0,,ClientUnpaid,Unpaid,2026-10-02 12:00:00\n"
+    )
+
+    res = syncer.import_orders_file(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="orders_oct.csv",
+        db=db,
+        user_id=7,
+        only_completed=True,
+    )
+
+    assert res.success is True
+    assert res.orders_inserted == 1
+    assert res.cancelled_skipped == 3
+
+

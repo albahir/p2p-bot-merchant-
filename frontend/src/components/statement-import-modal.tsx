@@ -136,7 +136,9 @@ export function StatementImportModal({
   const [splitTargetOrder, setSplitTargetOrder] = useState<string>("");
   const [page, setPage] = useState<number>(1);
   const [viewMode, setViewMode] = useState<"MOVES" | "AUDIT">("MOVES");
-  const [auditStageFilter, setAuditStageFilter] = useState<"ALL" | StatementAction>("ALL");
+  const [auditStageFilter, setAuditStageFilter] = useState<
+    "ALL" | StatementAction | "ROUNDED" | "CANCELLED_REFUND"
+  >("ALL");
   const [auditPage, setAuditPage] = useState<number>(1);
   const [expandedAuditRows, setExpandedAuditRows] = useState<Set<number>>(() => new Set());
   const [auditInspectRowIndex, setAuditInspectRowIndex] = useState<number | null>(null);
@@ -219,8 +221,38 @@ export function StatementImportModal({
     return sumFromSummary > 0 ? sumFromSummary : discardedRows.length;
   }, [discardSummary, discardedRows.length]);
 
+  const roundedMatchCount = useMemo(
+    () =>
+      rows.filter(
+        (r) =>
+          r.selectedAction === "P2P_MATCH" &&
+          r.matched_order_fiat !== null &&
+          r.matched_order_fiat !== undefined &&
+          Math.round(Math.abs(r.matched_order_fiat - r.amount_ves) * 100) > 5
+      ).length,
+    [rows]
+  );
+
+  const cancelledOrderAlertCount = useMemo(
+    () => rows.filter((r) => Boolean(r.match_audit?.cancelled_order_match)).length,
+    [rows]
+  );
+
   const auditFilteredRows = useMemo(() => {
     if (auditStageFilter === "ALL") return rows;
+    if (auditStageFilter === "CANCELLED_REFUND") {
+      return rows.filter((r) => Boolean(r.match_audit?.cancelled_order_match));
+    }
+    if (auditStageFilter === "ROUNDED") {
+      return rows.filter(
+        (r) =>
+          (r.match_audit?.stage || r.suggested_action) === "P2P_MATCH" &&
+          ((r.match_audit?.score_breakdown?.amt_diff_ves ?? 0) > 0.05 ||
+            (r.matched_order_fiat !== null &&
+              r.matched_order_fiat !== undefined &&
+              Math.round(Math.abs(r.matched_order_fiat - r.amount_ves) * 100) > 5))
+      );
+    }
     return rows.filter(
       (r) => (r.match_audit?.stage || r.suggested_action) === auditStageFilter
     );
@@ -461,7 +493,31 @@ export function StatementImportModal({
           <span className="block text-[10px] font-mono text-slate-500 break-words">
             {r.notes || (isMobile ? "Sin orden vinculada" : "-")}
           </span>
-          {auditButton}
+          {r.match_audit?.cancelled_order_match && (
+          <div className="flex flex-wrap items-center gap-1">
+            <span
+              title={r.match_audit.decision_reason || r.notes || ""}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-orange-500/15 border border-orange-400/40 text-[9px] font-mono text-orange-200"
+            >
+              {r.match_audit.cancelled_order_match.refund_pair_detected ? "⚠ Devol." : "⚠"}{" "}
+              {r.match_audit.cancelled_order_match.order_status === "UNPAID"
+                ? "SIN PAGAR"
+                : "CANCELADA"}{" "}
+              #{r.match_audit.cancelled_order_match.order_number.slice(-6)}
+            </span>
+            {r.selectedAction === "P2P_UNMATCHED" && (
+              <button
+                type="button"
+                disabled={committing}
+                onClick={() => updateRowAction(r.row_index, "IGNORE")}
+                className="text-[9px] font-mono text-orange-200 underline hover:text-white cursor-pointer"
+              >
+                Excluir
+              </button>
+            )}
+          </div>
+        )}
+        {auditButton}
         </div>
       );
     }
@@ -472,6 +528,11 @@ export function StatementImportModal({
       nearbyDateMatches: [],
     };
     const expectedTrade = r.movement_type === "DEBIT" ? "BUY" : "SELL";
+    const roundingDiffVes =
+      r.matched_order_fiat !== null && r.matched_order_fiat !== undefined
+        ? Math.round((r.matched_order_fiat - r.amount_ves) * 100) / 100
+        : r.match_audit?.score_breakdown?.amt_diff_ves ?? 0;
+    const hasRoundingDiff = Math.abs(roundingDiffVes) > 0.05;
     return (
       <div className="space-y-1">
         <select
@@ -507,6 +568,18 @@ export function StatementImportModal({
             </optgroup>
           )}
         </select>
+        {hasRoundingDiff && (
+          <span
+            title={`Cruce por redondeo bancario: orden Bs. ${(r.matched_order_fiat ?? r.amount_ves).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} vs banco Bs. ${r.amount_ves.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-[9px] font-mono text-sky-200 tabular-nums"
+          >
+            Redondeo {roundingDiffVes >= 0 ? "+" : ""}Bs.{" "}
+            {roundingDiffVes.toLocaleString("es-VE", {
+              minimumFractionDigits: 2,
+              maximumFractionDigits: 2,
+            })}
+          </span>
+        )}
         {r.third_party_alert && (
           <span
             title={
@@ -584,6 +657,8 @@ export function StatementImportModal({
       "Pts Hora",
       "Pts Titular",
       "Pts Ref",
+      "Pts Monto",
+      "Dif. Redondeo (Bs.)",
       "Puntaje Total",
       "Candidatas Evaluadas",
       "Top Candidatas",
@@ -616,6 +691,8 @@ export function StatementImportModal({
           sb ? formatEsVeNumber(sb.time_pts, 1) : "",
           sb ? formatEsVeNumber(sb.counterparty_pts, 1) : "",
           sb ? formatEsVeNumber(sb.ref_pts, 1) : "",
+          sb && sb.amount_pts !== undefined ? formatEsVeNumber(sb.amount_pts, 1) : "",
+          sb && sb.amt_diff_ves !== undefined ? formatEsVeNumber(sb.amt_diff_ves, 2) : "",
           sb ? formatEsVeNumber(sb.total_score, 1) : "",
           ma?.candidates_checked ?? 0,
           topSummary,
@@ -924,7 +1001,9 @@ export function StatementImportModal({
                   }`}
                 >
                   <span className="material-symbols-outlined text-[13px]">fact_check</span>
-                  Auditoría de Cruce ({totalDiscardedCount} desc. · {unmatchedCount} sin cruce)
+                  Auditoría de Cruce ({totalDiscardedCount} desc. · {unmatchedCount} sin cruce
+                  {roundedMatchCount > 0 ? ` · ${roundedMatchCount} red.` : ""}
+                  {cancelledOrderAlertCount > 0 ? ` · ${cancelledOrderAlertCount} canc./dev.` : ""})
                 </button>
                 <button
                   type="button"
@@ -1410,12 +1489,23 @@ export function StatementImportModal({
                       [
                         { id: "ALL", label: "Todas" },
                         { id: "P2P_MATCH", label: "P2P Match" },
+                        ...(roundedMatchCount > 0
+                          ? [{ id: "ROUNDED" as const, label: `Redondeos (${roundedMatchCount})` }]
+                          : []),
+                        ...(cancelledOrderAlertCount > 0
+                          ? [
+                              {
+                                id: "CANCELLED_REFUND" as const,
+                                label: `Canceladas/Devol. (${cancelledOrderAlertCount})`,
+                              },
+                            ]
+                          : []),
                         { id: "P2P_UNMATCHED", label: "Sin cruce" },
                         { id: "DUPLICATE_EXISTING", label: "Duplicadas" },
                         { id: "BANK_FEE", label: "Comisiones" },
                         { id: "INTERNAL_TRANSFER", label: "Traspasos" },
                         { id: "IGNORE", label: "Ignoradas" },
-                      ] as Array<{ id: "ALL" | StatementAction; label: string }>
+                      ] as Array<{ id: "ALL" | StatementAction | "ROUNDED" | "CANCELLED_REFUND"; label: string }>
                     ).map((opt) => (
                       <button
                         key={opt.id}
@@ -1503,6 +1593,14 @@ export function StatementImportModal({
                             >
                               {stage}
                             </span>
+                            {ma?.cancelled_order_match && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-orange-500/15 border border-orange-400/40 text-orange-200">
+                                {ma.cancelled_order_match.refund_pair_detected
+                                  ? "Par devolución +/-"
+                                  : `Orden ${ma.cancelled_order_match.order_status}`}{" "}
+                                · #{ma.cancelled_order_match.order_number.slice(-8)}
+                              </span>
+                            )}
                           </div>
                           {cands.length > 0 && (
                             <button
@@ -1548,6 +1646,11 @@ export function StatementImportModal({
                               <span className="px-1.5 py-0.5 rounded bg-surface-container border border-[#1e2430] text-slate-300">
                                 Ref +{sb.ref_pts}
                               </span>
+                              {(sb.amount_pts !== undefined && sb.amount_pts !== 0) || (sb.amt_diff_ves ?? 0) > 0.05 ? (
+                                <span className="px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/40 text-sky-200">
+                                  Redondeo ±Bs. {(sb.amt_diff_ves ?? 0).toFixed(2)} ({sb.amount_pts ?? 0})
+                                </span>
+                              ) : null}
                               <span className="px-1.5 py-0.5 rounded bg-primary-container/15 border border-primary-container/40 text-primary font-bold">
                                 Total {sb.total_score}
                               </span>
@@ -1562,9 +1665,10 @@ export function StatementImportModal({
                                 <tr className="text-slate-500 border-b border-[#1e2430]">
                                   <th className="py-1 pr-2">Orden</th>
                                   <th className="py-1 px-2">Fecha VET</th>
+                                  <th className="py-1 px-2 text-right">Monto Orden</th>
                                   <th className="py-1 px-2">Banco Binance</th>
                                   <th className="py-1 px-2">Contraparte</th>
-                                  <th className="py-1 px-2 text-right">Pts (F / B / H / T / R)</th>
+                                  <th className="py-1 px-2 text-right">Pts (F / B / H / T / R / M)</th>
                                   <th className="py-1 px-2 text-right">Total</th>
                                   <th className="py-1 pl-2">Resultado</th>
                                 </tr>
@@ -1582,12 +1686,20 @@ export function StatementImportModal({
                                       {c.order_number}
                                     </td>
                                     <td className="py-1 px-2 whitespace-nowrap tabular-nums">{c.date_vet}</td>
+                                    <td className="py-1 px-2 text-right whitespace-nowrap tabular-nums">
+                                      Bs. {c.fiat_amount.toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                                      {(c.amt_diff_ves ?? 0) > 0.05 && (
+                                        <span className="ml-1 text-[9px] text-sky-300">
+                                          (±{Number(c.amt_diff_ves).toFixed(2)})
+                                        </span>
+                                      )}
+                                    </td>
                                     <td className="py-1 px-2 whitespace-nowrap">
                                       {c.payment_method || <span className="text-slate-500">Sin especificar</span>}
                                     </td>
                                     <td className="py-1 px-2 whitespace-nowrap">{c.counterparty_name || "-"}</td>
                                     <td className="py-1 px-2 text-right whitespace-nowrap tabular-nums">
-                                      {c.date_pts}/{c.bank_pts}/{c.time_pts}/{c.counterparty_pts}/{c.ref_pts}
+                                      {c.date_pts}/{c.bank_pts}/{c.time_pts}/{c.counterparty_pts}/{c.ref_pts}/{c.amount_pts ?? 0}
                                     </td>
                                     <td className="py-1 px-2 text-right font-bold whitespace-nowrap tabular-nums">
                                       {c.total_score}

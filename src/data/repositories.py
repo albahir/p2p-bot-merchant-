@@ -122,6 +122,10 @@ class OrderRepository:
             norm_status = order_status.strip().upper()
             if norm_status == "CANCELLED":
                 query = query.filter(Order.order_status.in_(["CANCELLED", "CANCELLED_BY_SYSTEM"]))
+            elif norm_status == "NON_COMPLETED":
+                query = query.filter(
+                    Order.order_status.in_(["CANCELLED", "CANCELLED_BY_SYSTEM", "UNPAID"])
+                )
             else:
                 query = query.filter(Order.order_status == norm_status)
         if payment_method and payment_method.strip():
