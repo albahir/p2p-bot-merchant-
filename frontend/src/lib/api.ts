@@ -2533,6 +2533,12 @@ export interface StatementCancelledOrderMatch {
   role: string;
 }
 
+export interface StatementOwnTransferSuspect {
+  matched_tax_id: string;
+  account_hints: string[];
+  question: string;
+}
+
 export interface StatementRowMatchAudit {
   stage: StatementAction | string;
   decision_reason: string;
@@ -2543,6 +2549,7 @@ export interface StatementRowMatchAudit {
   top_candidates?: StatementMatchCandidateAudit[];
   third_party_alert?: boolean;
   cancelled_order_match?: StatementCancelledOrderMatch | null;
+  own_transfer_suspect?: StatementOwnTransferSuspect | null;
 }
 
 export interface StatementDiscardedRow {
@@ -2571,7 +2578,9 @@ export interface StatementAuditSummary {
   duplicate_count?: number;
   bank_fee_count?: number;
   cancelled_order_alerts_count?: number;
+  own_transfer_suspects_count?: number;
   refund_pairs_count?: number;
+  single_bank_mode?: boolean;
   unmatched_unknown_concepts?: Array<{
     concept: string;
     movement_type: "DEBIT" | "CREDIT";

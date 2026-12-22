@@ -355,6 +355,11 @@ class BankReceiptOCR:
         completed_orders = [o for o in order_repo.list_completed(user_id=user_id) if str(o.order_number) not in already_matched]
         reconciled_count = 0
 
+        from src.integrations.statement_importer import (
+            VET_TZ,
+            is_controlled_rounding_match,
+            is_weekend_holiday_settlement_days,
+        )
         from src.reporting.accounting_engine import AccountingEngine
         from src.reporting.normalizers import normalize_bank_name
 
@@ -363,14 +368,19 @@ class BankReceiptOCR:
         def _to_naive_utc(dt_val: datetime) -> datetime:
             return dt_val.astimezone(UTC).replace(tzinfo=None) if dt_val.tzinfo is not None else dt_val
 
+        def _to_vet_date(dt_val: datetime) -> Any:
+            aware = dt_val.replace(tzinfo=UTC) if dt_val.tzinfo is None else dt_val
+            return aware.astimezone(VET_TZ).date()
+
         for v in unmatched_vouchers:
             v_raw_dt = cast(datetime | None, v.voucher_date)
             v_date = _to_naive_utc(v_raw_dt or datetime.now(UTC))
+            v_vet_day = _to_vet_date(v_raw_dt or datetime.now(UTC))
             v_mov = str(getattr(v, "movement_type", "") or "").upper()
             v_bank = normalize_bank_name(cast(str | None, v.bank_name))
 
             best_order: Order | None = None
-            best_rank: tuple[int, float] | None = None
+            best_rank: tuple[int, int, int, float] | None = None
             for o in completed_orders:
                 if str(o.order_number) in already_matched:
                     continue
@@ -380,25 +390,48 @@ class BankReceiptOCR:
                     continue
                 if v_mov == "CREDIT" and o_type != "SELL":
                     continue
-                # Comprobar monto idéntico en VES
-                if abs(float(o.fiat_amount) - float(v.amount_ves)) >= 0.05:
+                # Comprobar monto exacto (<=0.05 Bs) o por redondeo bancario controlado (<1 Bs)
+                amt_ok, _, is_rounding_match = is_controlled_rounding_match(
+                    float(o.fiat_amount or 0.0),
+                    float(v.amount_ves or 0.0),
+                )
+                if not amt_ok:
                     continue
-                # Comprobar ventana de tiempo si la orden tiene fecha
+                # Comprobar ventana de tiempo (incluyendo puentes +3d/+4d cuando tolerance_hours >= 48)
                 diff = 0.0
+                day_diff = 0
                 o_raw_dt = cast(datetime | None, o.created_at)
                 if o_raw_dt is not None:
                     o_date = _to_naive_utc(o_raw_dt)
                     diff = abs((v_date - o_date).total_seconds())
-                    if diff > (tolerance_hours * 3600):
+                    o_vet_day = _to_vet_date(o_raw_dt)
+                    signed_days = (v_vet_day - o_vet_day).days
+                    if signed_days < 0 and not (signed_days == -1 and diff <= 1800.0):
+                        continue
+                    day_diff = abs(signed_days)
+                    in_hour_window = diff <= (tolerance_hours * 3600)
+                    in_bridge_window = (
+                        tolerance_hours >= 48
+                        and signed_days >= 0
+                        and (
+                            day_diff <= 2
+                            or is_weekend_holiday_settlement_days(signed_days, o_vet_day, v_vet_day)
+                        )
+                    )
+                    if not (in_hour_window or in_bridge_window):
                         continue
 
                 o_bank = normalize_bank_name(cast(str | None, o.payment_method)) if o.payment_method else ""
                 if o_bank and o_bank != "BANCO DESCONOCIDO" and v_bank != "BANCO DESCONOCIDO":
-                    bank_rank = 0 if (v_bank == o_bank or v_bank in o_bank or o_bank in v_bank) else 2
+                    if v_bank == o_bank or v_bank in o_bank or o_bank in v_bank:
+                        bank_rank = 0
+                    else:
+                        # Otro banco explícitamente distinto -> rechazar
+                        continue
                 else:
                     bank_rank = 1
 
-                rank = (bank_rank, diff)
+                rank = (bank_rank, 1 if is_rounding_match else 0, day_diff, diff)
                 if best_rank is None or rank < best_rank:
                     best_rank = rank
                     best_order = o

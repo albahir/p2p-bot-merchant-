@@ -23,7 +23,7 @@ import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Any, Literal, cast
@@ -507,6 +507,84 @@ class StatementCommitResult:
     ignored_rows: int
     journal_entries_created: int
     periods_affected: list[str]
+
+
+def is_controlled_rounding_match(ord_fiat: float, stmt_fiat: float) -> tuple[bool, float, bool]:
+    """Evalúa compatibilidad exacta (<=0.05 Bs) o por redondeo bancario (<1 Bs evitando falsos enteros)."""
+    amt_diff = round(abs(float(ord_fiat) - float(stmt_fiat)), 2)
+    if amt_diff <= 0.05:
+        return True, amt_diff, False
+    if amt_diff > 1.00:
+        return False, amt_diff, False
+    has_fraction = (round(float(ord_fiat) % 1, 2) != 0) or (round(float(stmt_fiat) % 1, 2) != 0)
+    rel_diff = amt_diff / max(abs(float(stmt_fiat)), 1.0)
+    ok = amt_diff <= 0.25 or (amt_diff < 1.00 and has_fraction and rel_diff <= 0.001)
+    return ok, amt_diff, ok
+
+
+def is_weekend_holiday_settlement_days(signed_days: int, ord_date: date, stmt_date: date) -> bool:
+    """Detecta liquidación bancaria diferida +3d/+4d tras fin de semana o lunes bancario."""
+    return (
+        signed_days == 3 and (ord_date.weekday() >= 4 or stmt_date.weekday() in (1, 2))
+    ) or (
+        signed_days == 4 and ord_date.weekday() in (3, 4, 5) and stmt_date.weekday() in (0, 2)
+    )
+
+
+def _normalize_venezuelan_tax_id(raw_tax_id: str | None) -> tuple[str, str] | None:
+    if not raw_tax_id:
+        return None
+    compact = re.sub(r"[^A-Z0-9]", "", str(raw_tax_id).strip().upper())
+    m = re.match(r"^([VEJGP])0*(\d{5,10})$", compact)
+    if not m:
+        return None
+    return m.group(1), m.group(2)
+
+
+def _detect_own_transfer_suspect(
+    concept: str,
+    user_tax_id: str | None,
+) -> dict[str, Any] | None:
+    """Detecta si el concepto bancario menciona la cédula/RIF del comerciante y pide confirmación manual."""
+    norm_user = _normalize_venezuelan_tax_id(user_tax_id)
+    if norm_user is None or not concept:
+        return None
+    u_letter, u_digits = norm_user
+    upper_concept = normalize_text(concept)
+
+    matched = False
+    for m in re.finditer(r"\b([VEJGP])[\s\-./]*0*(\d{5,10})\b", upper_concept):
+        if m.group(1) == u_letter and m.group(2) == u_digits:
+            matched = True
+            break
+    if not matched and u_letter in ("V", "E"):
+        # Si en RIF/cédula del usuario tiene 9+ dígitos con verificador final (ej. V195101934), revisar prefijo 8 dígitos también
+        base_digits = u_digits[:8] if len(u_digits) == 9 else u_digits
+        for m in re.finditer(r"\b([VE])[\s\-./]*0*(\d{6,9})\b", upper_concept):
+            if m.group(1) == u_letter and m.group(2) == base_digits:
+                matched = True
+                break
+    if not matched:
+        return None
+
+    hints: list[str] = []
+    seen_hints: set[str] = set()
+    for am in re.finditer(r"(?:\*{2,}|CTA\.?|CUENTA\s*(?:N[RO°\.]*)?)\s*(\d{4,6})", upper_concept):
+        tail = am.group(1)[-4:]
+        if tail not in seen_hints:
+            seen_hints.add(tail)
+            hints.append(tail)
+
+    hint_txt = f" (cuenta terminada en ***{', ***'.join(hints)})" if hints else ""
+    question = (
+        f"Coincide con tu cédula/RIF ({u_letter}-{u_digits}){hint_txt}. "
+        "¿Es un traspaso propio entre cuentas o aporte de capital? Verifica el número de cuenta antes de confirmar."
+    )
+    return {
+        "matched_tax_id": f"{u_letter}-{u_digits}",
+        "account_hints": hints,
+        "question": question,
+    }
 
 
 def _sanitize_cell_text(raw: Any, max_len: int = 255) -> str:
@@ -4622,10 +4700,34 @@ class BankStatementImporter:
                 existing_by_ref.setdefault(v_ref, []).append(v)
 
         orders_by_bucket: dict[tuple[str, int], list[Order]] = {}
+        order_day_time_bounds: dict[tuple[date, str], tuple[int, int]] = {}
         for ord_item in completed_orders:
             t_type = str(ord_item.trade_type or "").upper()
             amt_bucket = round(float(ord_item.fiat_amount or 0.0))
             orders_by_bucket.setdefault((t_type, amt_bucket), []).append(ord_item)
+            o_dt_b = cast(datetime | None, ord_item.created_at)
+            if o_dt_b is not None:
+                o_vet_b = o_dt_b.replace(tzinfo=UTC).astimezone(VET_TZ) if o_dt_b.tzinfo is None else o_dt_b.astimezone(VET_TZ)
+                sec_b = o_vet_b.hour * 3600 + o_vet_b.minute * 60 + o_vet_b.second
+                b_key = (o_vet_b.date(), t_type)
+                prev_bounds = order_day_time_bounds.get(b_key)
+                if prev_bounds is None:
+                    order_day_time_bounds[b_key] = (sec_b, sec_b)
+                else:
+                    order_day_time_bounds[b_key] = (min(prev_bounds[0], sec_b), max(prev_bounds[1], sec_b))
+
+        # Posición cronológica relativa dentro del día VET (0.0 inicio → 1.0 cierre) para desempate cuando el extracto no trae hora
+        rows_by_day_idx: dict[str, list[int]] = {}
+        ordered_for_pos = preview.rows if preview.detected_order != "DESC" else list(reversed(preview.rows))
+        for pos_r in ordered_for_pos:
+            if pos_r.suggested_action in ("BANK_FEE", "IGNORE"):
+                continue
+            rows_by_day_idx.setdefault(pos_r.date_vet, []).append(pos_r.row_index)
+        chron_day_pos_by_row: dict[int, float] = {}
+        for day_idxs in rows_by_day_idx.values():
+            cnt_d = len(day_idxs)
+            for idx_in_d, r_idx in enumerate(day_idxs):
+                chron_day_pos_by_row[r_idx] = (idx_in_d / (cnt_d - 1)) if cnt_d > 1 else 0.5
 
         # Órdenes CANCELLED / CANCELLED_BY_SYSTEM / UNPAID en la ventana (solo diagnóstico de pagos/devoluciones, nunca PEPS ni P2P_MATCH)
         non_completed_query = db.query(Order).filter(
@@ -4708,6 +4810,7 @@ class BankStatementImporter:
         fee_count = 0
         unmatched_count = 0
         cancelled_order_alerts_count = 0
+        own_transfer_suspects_count = 0
         refund_pair_orders: set[str] = set()
         used_order_numbers: set[str] = set()
         used_cancelled_slots: set[tuple[str, str]] = set()
@@ -4715,10 +4818,15 @@ class BankStatementImporter:
         used_transfer_voucher_ids: set[int] = set()
         norm_stmt_bank = normalize_bank_name(preview.bank_name)
         single_bank_mode = False
+        user_tax_id: str | None = None
         if user_id is not None:
             user_obj = db.query(User).filter(User.id == user_id).first()
-            if user_obj is not None and len(user_obj.preferred_banks) == 1:
-                single_bank_mode = True
+            if user_obj is not None:
+                if len(user_obj.preferred_banks) == 1:
+                    single_bank_mode = True
+                raw_tid = cast(str | None, getattr(user_obj, "tax_id", None))
+                if raw_tid and str(raw_tid).strip():
+                    user_tax_id = str(raw_tid).strip()
 
         for row in preview.rows:
             # 1. Deduplicación contra BankVoucher existentes del mismo usuario (O(1) por referencia)
@@ -4776,13 +4884,15 @@ class BankStatementImporter:
                 }
                 continue
 
-            # 3. Cruce multi-factorial por monto + sentido + banco + hora exacta VET + contraparte
+            # 3. Cruce multi-factorial por monto + sentido + banco + hora exacta VET + posición secuencial + contraparte
             matched_order, confidence, order_audit = self._find_best_order_match_with_audit(
                 row=row,
                 orders=completed_orders,
                 used_order_numbers=used_order_numbers,
                 bank_name=preview.bank_name,
                 orders_by_bucket=orders_by_bucket,
+                row_day_pos=chron_day_pos_by_row.get(row.row_index),
+                order_day_time_bounds=order_day_time_bounds,
             )
             if matched_order is not None:
                 m_ord_num = str(matched_order.order_number)
@@ -4887,6 +4997,13 @@ class BankStatementImporter:
                             cancelled_order_alerts_count += 1
                             if diag_info.get("refund_pair_detected"):
                                 refund_pair_orders.add(str(diag_info["order_number"]))
+                        own_suspect = _detect_own_transfer_suspect(row.concept, user_tax_id)
+                        if own_suspect is not None:
+                            order_audit["own_transfer_suspect"] = own_suspect
+                            q_msg = str(own_suspect["question"])
+                            order_audit["decision_reason"] = f"⚠ {q_msg} · {order_audit['decision_reason']}"
+                            row.notes = f"⚠ {q_msg}" if not row.notes else f"{row.notes} · ⚠ {q_msg}"
+                            own_transfer_suspects_count += 1
                         row.match_audit = order_audit
                         unmatched_count += 1
 
@@ -4931,6 +5048,7 @@ class BankStatementImporter:
             "duplicate_count": dup_count,
             "bank_fee_count": fee_count,
             "cancelled_order_alerts_count": cancelled_order_alerts_count,
+            "own_transfer_suspects_count": own_transfer_suspects_count,
             "refund_pairs_count": len(refund_pair_orders),
             "single_bank_mode": single_bank_mode,
             "unmatched_unknown_concepts": unknown_concepts,
@@ -5226,6 +5344,8 @@ class BankStatementImporter:
         used_order_numbers: set[str],
         bank_name: str = "BANCO DESCONOCIDO",
         orders_by_bucket: dict[tuple[str, int], list[Order]] | None = None,
+        row_day_pos: float | None = None,
+        order_day_time_bounds: dict[tuple[date, str], tuple[int, int]] | None = None,
     ) -> tuple[Order | None, float, dict[str, Any]]:
         expected_trade = "BUY" if row.movement_type == "DEBIT" else "SELL"
         norm_stmt_bank = normalize_bank_name(bank_name)
@@ -5269,23 +5389,19 @@ class BankStatementImporter:
                 rejected_counts["trade_type_mismatch"] += 1
                 continue
             ord_fiat = float(ord_item.fiat_amount or 0.0)
-            amt_diff = round(abs(ord_fiat - row.amount_ves), 2)
-            if amt_diff > 1.00:
+            amt_ok, amt_diff, is_rounding_match = is_controlled_rounding_match(ord_fiat, row.amount_ves)
+            if not amt_ok:
                 rejected_counts["amount_mismatch"] += 1
                 continue
-            is_rounding_match = amt_diff > 0.05
-            if is_rounding_match:
-                has_fraction = (round(ord_fiat % 1, 2) != 0) or (round(row.amount_ves % 1, 2) != 0)
-                rel_diff = amt_diff / max(abs(row.amount_ves), 1.0)
-                if not (amt_diff <= 0.25 or (amt_diff < 1.00 and has_fraction and rel_diff <= 0.001)):
-                    rejected_counts["amount_mismatch"] += 1
-                    continue
             amount_pts = -18.0 if is_rounding_match else 0.0
 
             o_dt = cast(datetime | None, ord_item.created_at)
             day_diff = 0
             time_diff_sec = 0.0
+            seq_tie_metric = 0.0
             cand_date_vet = "-"
+            signed_days = 0
+            o_vet: datetime | None = None
             if o_dt is not None:
                 o_vet = (
                     o_dt.replace(tzinfo=UTC).astimezone(VET_TZ)
@@ -5294,20 +5410,22 @@ class BankStatementImporter:
                 )
                 cand_date_vet = o_vet.strftime("%Y-%m-%d %H:%M")
                 signed_days = (row_day - o_vet.date()).days
+                o_utc_naive = o_dt.astimezone(UTC).replace(tzinfo=None) if o_dt.tzinfo is not None else o_dt
+                time_diff_sec = abs((o_utc_naive - row_utc_naive).total_seconds())
+                # Nunca cruzar un pago bancario con una orden creada en días posteriores (salvo desfase <=30 min en medianoche con hora exacta)
+                if signed_days < 0 and not (row.tx_time_vet and signed_days == -1 and time_diff_sec <= 1800.0):
+                    rejected_counts["day_out_of_range"] += 1
+                    continue
                 day_diff = abs(signed_days)
-                is_weekend_holiday_settlement = (
-                    (signed_days == 3 and (o_vet.date().weekday() >= 4 or row_day.weekday() in (1, 2)))
-                    or (
-                        signed_days == 4
-                        and o_vet.date().weekday() in (3, 4, 5)
-                        and row_day.weekday() in (0, 2)
-                    )
+                is_weekend_holiday_settlement = is_weekend_holiday_settlement_days(
+                    signed_days,
+                    o_vet.date(),
+                    row_day,
                 )
                 if day_diff > 2 and not is_weekend_holiday_settlement:
                     rejected_counts["day_out_of_range"] += 1
                     continue
-                o_utc_naive = o_dt.astimezone(UTC).replace(tzinfo=None) if o_dt.tzinfo is not None else o_dt
-                time_diff_sec = abs((o_utc_naive - row_utc_naive).total_seconds())
+                seq_tie_metric = -time_diff_sec
 
             # Puntuación multi-factorial para desambiguar montos redondos repetidos (ej. 10x 100.000 Bs)
             if day_diff == 0:
@@ -5333,7 +5451,7 @@ class BankStatementImporter:
                         # La orden explícitamente pertenece a OTRO banco venezolano distinto -> penalizar fuerte
                         bank_pts = -45.0
 
-            # Proximidad horaria exacta (Mercantil u otros con HH:MM:SS)
+            # Proximidad horaria exacta (Mercantil u otros con HH:MM:SS) o posición cronológica relativa si el PDF no trae hora
             time_pts = 0.0
             if row.tx_time_vet and o_dt is not None:
                 if time_diff_sec <= 1800.0:
@@ -5343,6 +5461,16 @@ class BankStatementImporter:
                 elif time_diff_sec > 28800.0 and not getattr(ord_item, "payment_method", None):
                     # En PagoMóvil (sin banco explícito en Binance), diferencia > 8h con hora exacta penaliza
                     time_pts = -18.0
+            elif not row.tx_time_vet and o_vet is not None and signed_days == 0 and row_day_pos is not None:
+                ord_sec = o_vet.hour * 3600 + o_vet.minute * 60 + o_vet.second
+                bounds = order_day_time_bounds.get((o_vet.date(), expected_trade)) if order_day_time_bounds else None
+                if bounds is not None and (bounds[1] - bounds[0]) >= 60:
+                    ord_pos = (ord_sec - bounds[0]) / float(bounds[1] - bounds[0])
+                else:
+                    ord_pos = ord_sec / 86400.0
+                pos_diff = abs(row_day_pos - ord_pos)
+                time_pts = round(max(0.0, 6.0 * (1.0 - pos_diff)), 1)
+                seq_tie_metric = -pos_diff
 
             # Nombre de contraparte o cédula
             counterparty_pts = 0.0
@@ -5372,7 +5500,7 @@ class BankStatementImporter:
                 "total_score": round(score, 1),
             }
             scored.append(
-                (score, -amt_diff, -time_diff_sec, -day_diff, ord_item, breakdown, cand_date_vet, time_diff_sec, amt_diff)
+                (score, -amt_diff, seq_tie_metric, -day_diff, ord_item, breakdown, cand_date_vet, time_diff_sec, amt_diff)
             )
 
         if not scored:

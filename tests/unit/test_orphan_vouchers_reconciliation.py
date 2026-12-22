@@ -80,3 +80,72 @@ def test_api_reconcile_orphans_endpoint():
     assert "reconciled_count" in res
     assert res["status"] == "SUCCESS"
 
+
+def test_reconcile_orphan_vouchers_supports_weekend_bridge_and_controlled_rounding():
+    """Auto-conciliar (reconcile_orphan_vouchers) debe aplicar puentes +3d/+4d, redondeo < 1 Bs y bloquear otro banco."""
+    db = setup_in_memory_db()
+    ocr = BankReceiptOCR()
+
+    # Compra sábado 2026-10-10 15:00 UTC, liquidada martes post-feriado 2026-10-13 con redondeo +0.64 Bs
+    ord_bridge = Order(
+        order_number="ORD-ORPHAN-3D-ROUND",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        unit_price=1000.0,
+        crypto_amount=1400.0,
+        fiat_amount=1400000.00,
+        order_status="COMPLETED",
+        payment_method=None,
+        counterparty_name="ClientBridge",
+        created_at=datetime(2026, 10, 10, 15, 0, 0, tzinfo=UTC),
+    )
+    # Orden de Mercantil que NO debe cruzar con voucher Banesco
+    ord_other_bank = Order(
+        order_number="ORD-ORPHAN-MERCANTIL",
+        trade_type="SELL",
+        asset="USDT",
+        fiat="VES",
+        unit_price=1000.0,
+        crypto_amount=50.0,
+        fiat_amount=50000.00,
+        order_status="COMPLETED",
+        payment_method="Mercantil",
+        counterparty_name="ClientMercantil",
+        created_at=datetime(2026, 10, 13, 14, 0, 0, tzinfo=UTC),
+    )
+    v_bridge = BankVoucher(
+        bank_name="Banesco",
+        reference_number="REF-3D-ROUND",
+        amount_ves=1400000.64,
+        bank_fee_ves=0.0,
+        total_debited_ves=1400000.64,
+        payment_method="TRANSFERENCIA",
+        movement_type="CREDIT",
+        verification_status="UNMATCHED",
+        voucher_date=datetime(2026, 10, 13, 16, 0, 0, tzinfo=UTC),
+    )
+    v_other = BankVoucher(
+        bank_name="Banesco",
+        reference_number="REF-BANK-DIFF",
+        amount_ves=50000.00,
+        bank_fee_ves=0.0,
+        total_debited_ves=50000.00,
+        payment_method="TRANSFERENCIA",
+        movement_type="CREDIT",
+        verification_status="UNMATCHED",
+        voucher_date=datetime(2026, 10, 13, 16, 0, 0, tzinfo=UTC),
+    )
+    db.add_all([ord_bridge, ord_other_bank, v_bridge, v_other])
+    db.commit()
+
+    count = ocr.reconcile_orphan_vouchers(db=db, tolerance_hours=48)
+    assert count == 1
+    db.refresh(v_bridge)
+    db.refresh(v_other)
+    assert v_bridge.verification_status == "MATCHED"
+    assert v_bridge.associated_order_number == "ORD-ORPHAN-3D-ROUND"
+    assert v_other.verification_status == "UNMATCHED"
+    assert v_other.associated_order_number is None
+
+

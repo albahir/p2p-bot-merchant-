@@ -39,9 +39,36 @@ function parseVetDateDays(dateStr: string): number | null {
   return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
 }
 
+interface IndexedAvailableOrders {
+  byNumber: Map<string, StatementAvailableOrder>;
+  byTradeDay: Map<string, Array<{ ord: StatementAvailableOrder; dayInt: number }>>;
+}
+
+function buildAvailableOrdersIndex(
+  availableOrders: StatementAvailableOrder[] | undefined
+): IndexedAvailableOrders {
+  const byNumber = new Map<string, StatementAvailableOrder>();
+  const byTradeDay = new Map<string, Array<{ ord: StatementAvailableOrder; dayInt: number }>>();
+  if (!availableOrders) return { byNumber, byTradeDay };
+
+  for (const ord of availableOrders) {
+    byNumber.set(ord.order_number, ord);
+    const dayInt = parseVetDateDays(ord.date_vet);
+    if (dayInt === null) continue;
+    const key = `${String(ord.trade_type || "").toUpperCase()}:${dayInt}`;
+    let list = byTradeDay.get(key);
+    if (!list) {
+      list = [];
+      byTradeDay.set(key, list);
+    }
+    list.push({ ord, dayInt });
+  }
+  return { byNumber, byTradeDay };
+}
+
 function getCandidateOrdersForRow(
   r: EditableRow,
-  availableOrders: StatementAvailableOrder[]
+  index: IndexedAvailableOrders
 ): {
   exactMatches: StatementAvailableOrder[];
   nearbyDateMatches: StatementAvailableOrder[];
@@ -54,7 +81,7 @@ function getCandidateOrdersForRow(
 
   const currentOrdNum = (r.selectedOrder || r.matched_order_number || "").trim();
   if (currentOrdNum) {
-    const found = availableOrders.find((o) => o.order_number === currentOrdNum);
+    const found = index.byNumber.get(currentOrdNum);
     const pinned: StatementAvailableOrder = found || {
       order_number: currentOrdNum,
       trade_type: r.matched_order_type || expectedTrade,
@@ -67,22 +94,24 @@ function getCandidateOrdersForRow(
   }
 
   const amtTol = Math.max(1.0, r.amount_ves * 0.005);
-
-  for (const ord of availableOrders) {
-    if (seen.has(ord.order_number)) continue;
-    if (String(ord.trade_type || "").toUpperCase() !== expectedTrade) continue;
-
-    const amtDiff = Math.abs(ord.fiat_amount - r.amount_ves);
-    const ordDays = parseVetDateDays(ord.date_vet);
-    const dayDiff =
-      rowDays !== null && ordDays !== null ? Math.abs(rowDays - ordDays) : 0;
-
-    if (amtDiff <= amtTol && dayDiff <= 4) {
-      seen.add(ord.order_number);
-      exactMatches.push({ ord, amtDiff, dayDiff });
-    } else if (dayDiff <= 2) {
-      seen.add(ord.order_number);
-      nearbyDateMatches.push({ ord, amtDiff, dayDiff });
+  if (rowDays !== null) {
+    for (let offset = -4; offset <= 4; offset += 1) {
+      const targetDay = rowDays + offset;
+      const bucket = index.byTradeDay.get(`${expectedTrade}:${targetDay}`);
+      if (!bucket) continue;
+      const dayDiff = Math.abs(offset);
+      for (const item of bucket) {
+        const { ord } = item;
+        if (seen.has(ord.order_number)) continue;
+        const amtDiff = Math.abs(ord.fiat_amount - r.amount_ves);
+        if (amtDiff <= amtTol) {
+          seen.add(ord.order_number);
+          exactMatches.push({ ord, amtDiff, dayDiff });
+        } else if (dayDiff <= 2 && nearbyDateMatches.length < 40) {
+          seen.add(ord.order_number);
+          nearbyDateMatches.push({ ord, amtDiff, dayDiff });
+        }
+      }
     }
   }
 
@@ -137,7 +166,7 @@ export function StatementImportModal({
   const [page, setPage] = useState<number>(1);
   const [viewMode, setViewMode] = useState<"MOVES" | "AUDIT">("MOVES");
   const [auditStageFilter, setAuditStageFilter] = useState<
-    "ALL" | StatementAction | "ROUNDED" | "CANCELLED_REFUND"
+    "ALL" | StatementAction | "ROUNDED" | "CANCELLED_REFUND" | "OWN_TRANSFER_SUSPECT"
   >("ALL");
   const [auditPage, setAuditPage] = useState<number>(1);
   const [expandedAuditRows, setExpandedAuditRows] = useState<Set<number>>(() => new Set());
@@ -190,10 +219,72 @@ export function StatementImportModal({
     () => summarizeStatementRows(filteredRows),
     [filteredRows]
   );
-  const thirdPartyAlertCount = useMemo(
-    () => rows.filter((r) => Boolean(r.third_party_alert)).length,
-    [rows]
-  );
+  const rowStats = useMemo(() => {
+    let activeCount = 0;
+    let matchedCount = 0;
+    let unmatchedCount = 0;
+    let feesCount = 0;
+    let transfersCount = 0;
+    let mismatchCount = 0;
+    let thirdPartyAlertCount = 0;
+    let roundedMatchCount = 0;
+    let cancelledOrderAlertCount = 0;
+    let ownTransferSuspectCount = 0;
+
+    for (const r of rows) {
+      if (r.selectedAction !== "IGNORE" && r.selectedAction !== "DUPLICATE_EXISTING") {
+        activeCount += 1;
+      }
+      if (r.selectedAction === "P2P_MATCH") {
+        matchedCount += 1;
+        if (
+          r.matched_order_fiat !== null &&
+          r.matched_order_fiat !== undefined &&
+          Math.round(Math.abs(r.matched_order_fiat - r.amount_ves) * 100) > 5
+        ) {
+          roundedMatchCount += 1;
+        }
+      } else if (r.selectedAction === "P2P_UNMATCHED") {
+        unmatchedCount += 1;
+      } else if (r.selectedAction === "BANK_FEE") {
+        feesCount += 1;
+      } else if (r.selectedAction === "INTERNAL_TRANSFER") {
+        transfersCount += 1;
+      }
+      if (r.balance_ok === false) mismatchCount += 1;
+      if (r.third_party_alert) thirdPartyAlertCount += 1;
+      if (r.match_audit?.cancelled_order_match) cancelledOrderAlertCount += 1;
+      if (r.match_audit?.own_transfer_suspect) ownTransferSuspectCount += 1;
+    }
+
+    return {
+      activeCount,
+      matchedCount,
+      unmatchedCount,
+      feesCount,
+      transfersCount,
+      mismatchCount,
+      thirdPartyAlertCount,
+      roundedMatchCount,
+      cancelledOrderAlertCount,
+      ownTransferSuspectCount,
+      ignoredOrDupCount: rows.length - activeCount,
+    };
+  }, [rows]);
+
+  const {
+    activeCount,
+    matchedCount,
+    unmatchedCount,
+    feesCount,
+    transfersCount,
+    mismatchCount,
+    thirdPartyAlertCount,
+    roundedMatchCount,
+    cancelledOrderAlertCount,
+    ownTransferSuspectCount,
+    ignoredOrDupCount,
+  } = rowStats;
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -221,27 +312,13 @@ export function StatementImportModal({
     return sumFromSummary > 0 ? sumFromSummary : discardedRows.length;
   }, [discardSummary, discardedRows.length]);
 
-  const roundedMatchCount = useMemo(
-    () =>
-      rows.filter(
-        (r) =>
-          r.selectedAction === "P2P_MATCH" &&
-          r.matched_order_fiat !== null &&
-          r.matched_order_fiat !== undefined &&
-          Math.round(Math.abs(r.matched_order_fiat - r.amount_ves) * 100) > 5
-      ).length,
-    [rows]
-  );
-
-  const cancelledOrderAlertCount = useMemo(
-    () => rows.filter((r) => Boolean(r.match_audit?.cancelled_order_match)).length,
-    [rows]
-  );
-
   const auditFilteredRows = useMemo(() => {
     if (auditStageFilter === "ALL") return rows;
     if (auditStageFilter === "CANCELLED_REFUND") {
       return rows.filter((r) => Boolean(r.match_audit?.cancelled_order_match));
+    }
+    if (auditStageFilter === "OWN_TRANSFER_SUSPECT") {
+      return rows.filter((r) => Boolean(r.match_audit?.own_transfer_suspect));
     }
     if (auditStageFilter === "ROUNDED") {
       return rows.filter(
@@ -265,16 +342,20 @@ export function StatementImportModal({
     return auditFilteredRows.slice(start, start + PAGE_SIZE);
   }, [auditFilteredRows, safeAuditPage]);
   const availableOrders = preview?.available_orders;
+  const availableOrdersIndex = useMemo(
+    () => buildAvailableOrdersIndex(availableOrders),
+    [availableOrders]
+  );
   const candidateOrdersByRow = useMemo(() => {
     const map = new Map<number, ReturnType<typeof getCandidateOrdersForRow>>();
     if (!availableOrders) return map;
     for (const row of visibleRows) {
       if (row.selectedAction === "P2P_MATCH") {
-        map.set(row.row_index, getCandidateOrdersForRow(row, availableOrders));
+        map.set(row.row_index, getCandidateOrdersForRow(row, availableOrdersIndex));
       }
     }
     return map;
-  }, [visibleRows, availableOrders]);
+  }, [visibleRows, availableOrders, availableOrdersIndex]);
 
   const bankNotInUserProfile = useMemo(() => {
     if (!configuredUserBanks || configuredUserBanks.length === 0) return false;
@@ -286,32 +367,49 @@ export function StatementImportModal({
     });
   }, [bankName, configuredUserBanks]);
 
-  if (!isOpen || !preview) return null;
+  const selectedRowsForSplit = useMemo(() => {
+    if (selectedRowIds.length === 0) return [];
+    const idSet = new Set(selectedRowIds);
+    return rows.filter((r) => idSet.has(r.row_index));
+  }, [rows, selectedRowIds]);
 
-  const activeRows = rows.filter(
-    (r) => r.selectedAction !== "IGNORE" && r.selectedAction !== "DUPLICATE_EXISTING"
+  const selectedSplitSumVes = useMemo(
+    () =>
+      Math.round(
+        selectedRowsForSplit.reduce((acc, r) => acc + Number(r.amount_ves || 0), 0) * 100
+      ) / 100,
+    [selectedRowsForSplit]
   );
-  const matchedCount = rows.filter((r) => r.selectedAction === "P2P_MATCH").length;
-  const unmatchedCount = rows.filter((r) => r.selectedAction === "P2P_UNMATCHED").length;
-  const feesCount = rows.filter((r) => r.selectedAction === "BANK_FEE").length;
-  const transfersCount = rows.filter((r) => r.selectedAction === "INTERNAL_TRANSFER").length;
-  const mismatchCount = rows.filter((r) => r.balance_ok === false).length;
-  const ignoredOrDupCount = rows.length - activeRows.length;
 
-  const selectedRowsForSplit = rows.filter((r) => selectedRowIds.includes(r.row_index));
-  const selectedSplitSumVes = Math.round(
-    selectedRowsForSplit.reduce((acc, r) => acc + Number(r.amount_ves || 0), 0) * 100
-  ) / 100;
-  const selectedSplitDirection =
-    selectedRowsForSplit.length > 0 &&
-    selectedRowsForSplit.every((r) => r.movement_type === selectedRowsForSplit[0].movement_type)
-      ? selectedRowsForSplit[0].movement_type
-      : null;
-  const splitCandidateOrders = (availableOrders || []).filter((o) => {
-    if (!selectedSplitDirection) return false;
+  const selectedSplitDirection = useMemo(
+    () =>
+      selectedRowsForSplit.length > 0 &&
+      selectedRowsForSplit.every((r) => r.movement_type === selectedRowsForSplit[0].movement_type)
+        ? selectedRowsForSplit[0].movement_type
+        : null,
+    [selectedRowsForSplit]
+  );
+
+  const splitCandidateOrders = useMemo(() => {
+    if (!selectedSplitDirection || !availableOrders) return [];
     const exp = selectedSplitDirection === "DEBIT" ? "BUY" : "SELL";
-    return String(o.trade_type || "").toUpperCase() === exp;
-  });
+    return availableOrders.filter(
+      (o) => String(o.trade_type || "").toUpperCase() === exp
+    );
+  }, [availableOrders, selectedSplitDirection]);
+
+  const isViewingExcluded = filters.tab === "DUPLICATES" || filters.action === "IGNORE";
+  const bulkTargetRows = useMemo(
+    () =>
+      filteredRows.filter(
+        (r) =>
+          r.selectedAction !== "DUPLICATE_EXISTING" &&
+          (isViewingExcluded || r.selectedAction !== "IGNORE")
+      ),
+    [filteredRows, isViewingExcluded]
+  );
+
+  if (!isOpen || !preview) return null;
 
   function toggleRowSelection(rowIdx: number) {
     setSelectedRowIds((prev) =>
@@ -338,12 +436,6 @@ export function StatementImportModal({
     setSelectedRowIds([]);
     setSplitTargetOrder("");
   }
-  const isViewingExcluded = filters.tab === "DUPLICATES" || filters.action === "IGNORE";
-  const bulkTargetRows = filteredRows.filter(
-    (r) =>
-      r.selectedAction !== "DUPLICATE_EXISTING" &&
-      (isViewingExcluded || r.selectedAction !== "IGNORE")
-  );
 
   function updateFilters(patch: Partial<StatementFiltersState>) {
     setFilters((prev) => ({ ...prev, ...patch }));
@@ -514,6 +606,37 @@ export function StatementImportModal({
               >
                 Excluir
               </button>
+            )}
+          </div>
+        )}
+        {r.match_audit?.own_transfer_suspect && (
+          <div className="flex flex-wrap items-center gap-1.5 p-1.5 rounded bg-sky-500/10 border border-sky-400/35 text-[9px] font-mono text-sky-200">
+            <span>
+              ? Cédula propia ({r.match_audit.own_transfer_suspect.matched_tax_id}
+              {r.match_audit.own_transfer_suspect.account_hints?.length
+                ? ` · Cta ***${r.match_audit.own_transfer_suspect.account_hints.join(", ***")}`
+                : ""}
+              ) — ¿Es traspaso propio?
+            </span>
+            {r.selectedAction === "P2P_UNMATCHED" && (
+              <>
+                <button
+                  type="button"
+                  disabled={committing}
+                  onClick={() => updateRowAction(r.row_index, "INTERNAL_TRANSFER")}
+                  className="px-1.5 py-0.5 rounded bg-sky-500/20 border border-sky-400/50 text-sky-100 hover:bg-sky-500/35 cursor-pointer"
+                >
+                  Confirmar propio
+                </button>
+                <button
+                  type="button"
+                  disabled={committing}
+                  onClick={() => updateRowAction(r.row_index, "IGNORE")}
+                  className="px-1.5 py-0.5 rounded bg-surface-container border border-[#2a3140] text-slate-300 hover:text-white cursor-pointer"
+                >
+                  No es propio
+                </button>
+              </>
             )}
           </div>
         )}
@@ -744,8 +867,8 @@ export function StatementImportModal({
         if (r.row_index !== rowIndex) return r;
         let nextOrder =
           action === "P2P_MATCH" ? r.selectedOrder || r.matched_order_number || "" : "";
-        if (action === "P2P_MATCH" && !nextOrder && preview) {
-          const cands = getCandidateOrdersForRow(r, preview.available_orders);
+        if (action === "P2P_MATCH" && !nextOrder) {
+          const cands = getCandidateOrdersForRow(r, availableOrdersIndex);
           if (cands.exactMatches.length > 0) {
             nextOrder = cands.exactMatches[0].order_number;
           }
@@ -1003,7 +1126,8 @@ export function StatementImportModal({
                   <span className="material-symbols-outlined text-[13px]">fact_check</span>
                   Auditoría de Cruce ({totalDiscardedCount} desc. · {unmatchedCount} sin cruce
                   {roundedMatchCount > 0 ? ` · ${roundedMatchCount} red.` : ""}
-                  {cancelledOrderAlertCount > 0 ? ` · ${cancelledOrderAlertCount} canc./dev.` : ""})
+                  {cancelledOrderAlertCount > 0 ? ` · ${cancelledOrderAlertCount} canc./dev.` : ""}
+                  {ownTransferSuspectCount > 0 ? ` · ${ownTransferSuspectCount} céd. propia` : ""})
                 </button>
                 <button
                   type="button"
@@ -1500,12 +1624,23 @@ export function StatementImportModal({
                               },
                             ]
                           : []),
+                        ...(ownTransferSuspectCount > 0
+                          ? [
+                              {
+                                id: "OWN_TRANSFER_SUSPECT" as const,
+                                label: `Posible propio (${ownTransferSuspectCount})`,
+                              },
+                            ]
+                          : []),
                         { id: "P2P_UNMATCHED", label: "Sin cruce" },
                         { id: "DUPLICATE_EXISTING", label: "Duplicadas" },
                         { id: "BANK_FEE", label: "Comisiones" },
                         { id: "INTERNAL_TRANSFER", label: "Traspasos" },
                         { id: "IGNORE", label: "Ignoradas" },
-                      ] as Array<{ id: "ALL" | StatementAction | "ROUNDED" | "CANCELLED_REFUND"; label: string }>
+                      ] as Array<{
+                        id: "ALL" | StatementAction | "ROUNDED" | "CANCELLED_REFUND" | "OWN_TRANSFER_SUSPECT";
+                        label: string;
+                      }>
                     ).map((opt) => (
                       <button
                         key={opt.id}
@@ -1599,6 +1734,14 @@ export function StatementImportModal({
                                   ? "Par devolución +/-"
                                   : `Orden ${ma.cancelled_order_match.order_status}`}{" "}
                                 · #{ma.cancelled_order_match.order_number.slice(-8)}
+                              </span>
+                            )}
+                            {ma?.own_transfer_suspect && (
+                              <span className="px-1.5 py-0.5 rounded text-[10px] bg-sky-500/15 border border-sky-400/40 text-sky-200">
+                                ? Cédula propia {ma.own_transfer_suspect.matched_tax_id}
+                                {ma.own_transfer_suspect.account_hints?.length
+                                  ? ` · ***${ma.own_transfer_suspect.account_hints.join("/")}`
+                                  : ""}
                               </span>
                             )}
                           </div>
@@ -2202,7 +2345,7 @@ export function StatementImportModal({
         {/* Footer */}
         <div className="px-4 sm:px-5 py-3 sm:py-3.5 border-t border-[#1e2430] bg-surface-container flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 shrink-0">
           <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-300 tabular-nums">
-            <span>A importar: <strong className="text-white">{activeRows.length}</strong></span>
+            <span>A importar: <strong className="text-white">{activeCount}</strong></span>
             <span>P2P: <strong className="text-secondary">{matchedCount}</strong></span>
             <span>Comisiones: <strong className="text-tertiary">{feesCount}</strong></span>
             <span>Excluidas: <strong className="text-slate-400">{ignoredOrDupCount}</strong></span>
@@ -2228,11 +2371,11 @@ export function StatementImportModal({
             </button>
             <button
               type="button"
-              disabled={committing || activeRows.length === 0 || (bankNotInUserProfile && !confirmUnconfiguredBank)}
+              disabled={committing || activeCount === 0 || (bankNotInUserProfile && !confirmUnconfiguredBank)}
               onClick={handleConfirmCommit}
               className="px-4 py-2 rounded-lg bg-primary-container text-on-primary text-xs font-bold hover:brightness-110 disabled:opacity-45 cursor-pointer"
             >
-              {committing ? "Guardando..." : `Importar ${activeRows.length} movimiento(s)`}
+              {committing ? "Guardando..." : `Importar ${activeCount} movimiento(s)`}
             </button>
           </div>
         </div>

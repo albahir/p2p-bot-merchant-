@@ -1301,3 +1301,162 @@ def test_single_bank_profile_never_auto_assumes_internal_transfer() -> None:
     assert enriched.audit_summary.get("single_bank_mode") is True
 
 
+def test_bank_row_never_matches_future_order_created_next_day() -> None:
+    """Un movimiento bancario de 2026-10-02 NO debe robarse una orden creada el 2026-10-03."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    db.add(
+        Order(
+            user_id=uid,
+            order_number="ORD_OCT03_ONLY",
+            trade_type="BUY",
+            asset="USDT",
+            fiat="VES",
+            crypto_amount=10.0,
+            fiat_amount=10000.00,
+            unit_price=1000.0,
+            order_status="COMPLETED",
+            payment_method=None,
+            counterparty_name="NextDayUser",
+            created_at=datetime(2026, 10, 3, 14, 25, 0),
+        )
+    )
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "02/10/2026;62758285016;Banesco Pago Movil;10000,00;0,00;490000,00\n"
+        "05/10/2026;62761799760;Banesco Pago Movil;10000,00;0,00;480000,00\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_no_future.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    r_oct02, r_oct05 = enriched.rows
+    assert r_oct02.suggested_action == "P2P_UNMATCHED"
+    assert r_oct02.matched_order_number is None
+    assert r_oct05.suggested_action == "P2P_MATCH"
+    assert r_oct05.matched_order_number == "ORD_OCT03_ONLY"
+
+
+def test_relative_statement_position_breaks_ties_early_to_late_without_clock_time() -> None:
+    """En extractos sin hora, las primeras filas del día empatan con órdenes tempranas y las últimas con tardías."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    db.add_all(
+        [
+            Order(
+                user_id=uid,
+                order_number="ORD_EARLY_05AM",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=100.0,
+                fiat_amount=100000.00,
+                unit_price=1000.0,
+                order_status="COMPLETED",
+                payment_method=None,
+                counterparty_name="EarlyUser",
+                created_at=datetime(2026, 10, 5, 9, 0, 0),  # 05:00 VET
+            ),
+            Order(
+                user_id=uid,
+                order_number="ORD_NOON_12PM",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=100.0,
+                fiat_amount=100000.00,
+                unit_price=1000.0,
+                order_status="COMPLETED",
+                payment_method=None,
+                counterparty_name="NoonUser",
+                created_at=datetime(2026, 10, 5, 16, 0, 0),  # 12:00 VET
+            ),
+            Order(
+                user_id=uid,
+                order_number="ORD_LATE_08PM",
+                trade_type="BUY",
+                asset="USDT",
+                fiat="VES",
+                crypto_amount=100.0,
+                fiat_amount=100000.00,
+                unit_price=1000.0,
+                order_status="COMPLETED",
+                payment_method=None,
+                counterparty_name="LateUser",
+                created_at=datetime(2026, 10, 6, 0, 0, 0),  # 20:00 VET
+            ),
+        ]
+    )
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "05/10/2026;62760000001;TRANS,CTAS. A TERCEROS BANESCO;100000,00;0,00;900000,00\n"
+        "05/10/2026;62760000002;TRANS,CTAS. A TERCEROS BANESCO;100000,00;0,00;800000,00\n"
+        "05/10/2026;62760000003;TRANS,CTAS. A TERCEROS BANESCO;100000,00;0,00;700000,00\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_order_seq.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    assert [r.matched_order_number for r in enriched.rows] == [
+        "ORD_EARLY_05AM",
+        "ORD_NOON_12PM",
+        "ORD_LATE_08PM",
+    ]
+
+
+def test_own_tax_id_in_unmatched_concept_flags_confirmation_question_without_auto_transfer() -> None:
+    """Si el concepto contiene la cédula del comerciante (user.tax_id), pregunta sin auto-marcar INTERNAL_TRANSFER."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    uid = int(user.id)
+    user.tax_id = "V-19.510.193"
+    user.preferred_banks_json = '["Banesco"]'
+    db.commit()
+
+    csv_text = (
+        "Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        "05/10/2026;00035103607;CR INM 0105 V019510193 CTA ***0088 RAM;0,00;100000,00;600000,00\n"
+        "05/10/2026;00035103608;CR INM 0104 V007965095 ISL;0,00;9156,00;609156,00\n"
+    )
+
+    enriched = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_text.encode("utf-8"),
+        filename="banesco_cedula.csv",
+        bank_name="Banesco",
+        db=db,
+        user_id=uid,
+    )
+
+    r_own, r_other = enriched.rows
+    assert r_own.suggested_action == "P2P_UNMATCHED"
+    assert r_own.match_audit is not None
+    suspect = r_own.match_audit.get("own_transfer_suspect")
+    assert suspect is not None
+    assert "19510193" in suspect["matched_tax_id"]
+    assert "0088" in suspect["account_hints"]
+    assert "cuenta" in (suspect["question"] or "").lower()
+    assert enriched.audit_summary.get("own_transfer_suspects_count") == 1
+
+    assert (r_other.match_audit or {}).get("own_transfer_suspect") is None
+
+
+
