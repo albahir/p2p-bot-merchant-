@@ -608,3 +608,40 @@ def test_long_holiday_4d_carnaval_and_semana_santa_settlement() -> None:
     )
     assert prev_no.rows[0].suggested_action == "P2P_UNMATCHED"
     db.close()
+
+
+def test_non_p2p_tc_visa_ignored_and_unknown_unmatched_concepts_discovered() -> None:
+    """Cargos TC VISA / PAGO TDC se excluyen, comisiones SMS / reverso CCE van a BANK_FEE y conceptos atípicos sin cruce quedan listados en audit_summary."""
+    from src.integrations.statement_importer import BankStatementImporter
+
+    db, user = _make_db()
+    csv_bytes = (
+        b"BANCO BANESCO\n"
+        b"Fecha;Referencia;Concepto;Debito;Credito;Saldo\n"
+        b"2026-10-05;03853468522;PAGO AUTOMATICO TC VISA;100,36;0,00;50000,00\n"
+        b"2026-10-27;45452038534;PAGO TDC C/C EN CUENTA45452038;500,00;0,00;49500,00\n"
+        b"2026-10-30;00029102026;Comision Servicio SMS;54,00;0,00;49446,00\n"
+        b"2026-10-30;63005313308;COM, REV. PAGO MOVIL CCE;14,00;0,00;49432,00\n"
+        b"2026-10-05;62760000001;COBRO SEGURO VEHICULO POLIZA 99;450,00;0,00;48982,00\n"
+        b"2026-10-05;62760000002;Banesco Pago Movil;12000,00;0,00;36982,00\n"
+    )
+    preview = BankStatementImporter().preview_from_bytes(
+        file_bytes=csv_bytes,
+        filename="banesco_unknown_concepts.csv",
+        db=db,
+        user_id=int(user.id),
+        bank_name="Banesco",
+    )
+
+    assert preview.rows[0].suggested_action == "IGNORE"
+    assert preview.rows[1].suggested_action == "IGNORE"
+    assert preview.rows[2].suggested_action == "BANK_FEE"
+    assert preview.rows[3].suggested_action == "BANK_FEE"
+    assert preview.rows[4].suggested_action == "P2P_UNMATCHED"
+    assert preview.rows[5].suggested_action == "P2P_UNMATCHED"
+    unknown = preview.audit_summary.get("unmatched_unknown_concepts", [])
+    assert len(unknown) == 1
+    assert "COBRO SEGURO VEHICULO" in unknown[0]["concept"]
+    assert unknown[0]["count"] == 1
+    assert unknown[0]["total_ves"] == 450.00
+    db.close()

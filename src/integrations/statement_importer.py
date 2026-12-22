@@ -730,6 +730,16 @@ def _is_personal_or_non_p2p_expense(concept: str) -> bool:
         "COMPRA EN PUNTO",
         "TARJETA DE DEBITO",
         "TARJETA DE DEB",
+        "PAGO AUTOMATICO TC",
+        "TC VISA",
+        "TC MASTER",
+        "TARJETA DE CREDITO",
+        "TARJETA CREDITO",
+        "PAGO TDC",
+        "PAGO TDC C/C",
+        "TDC C/C",
+        "CONSUMO TDC",
+        "DOMICILIACION",
         "PUNTO DE VENTA",
         "CANAL SMS",
         "USO DEL CANAL",
@@ -745,11 +755,66 @@ def _is_personal_or_non_p2p_expense(concept: str) -> bool:
         "PREPAGO",
         "POSPAGO",
         "INTERCABLE",
+        "SIMPLETV",
+        "NETUNO",
+        "THUNDERNET",
+        "CORPOELEC",
+        "HIDROCAPITAL",
         "RETIRO CAJERO",
         "DISPENSACION CAJERO",
         "RETIRO ATM",
     )
     return any(kw in upper for kw in keywords)
+
+
+_KNOWN_STANDARD_P2P_CONCEPT_PREFIXES = (
+    "MOVIL CCE",
+    "BANESCO PAGO MOVIL",
+    "BANESCO PAGO",
+    "PAGO MOVIL",
+    "PAGOMOVIL",
+    "TPAGO",
+    "T-PAGO",
+    "TRANS CTAS A TERCEROS",
+    "TRANS,CTAS. A TERCEROS",
+    "TRANS CTAS A TERCER",
+    "TRF PAGO TERCEROS",
+    "TRF CR INM",
+    "CR INM",
+    "TRANSFERENCIA",
+    "TRF ",
+)
+
+
+def _collect_unknown_unmatched_concepts(rows: list[ParsedStatementRow]) -> list[dict[str, Any]]:
+    """Agrupa conceptos atípicos sin cruce en P2P_UNMATCHED (excluyendo giros/pagos P2P estándar) para revisión."""
+    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    for r in rows:
+        if r.suggested_action != "P2P_UNMATCHED":
+            continue
+        norm_c = normalize_text(r.concept)
+        if not norm_c:
+            continue
+        compact_c = re.sub(r"[^A-Z0-9]+", " ", norm_c).strip()
+        if any(
+            compact_c.startswith(re.sub(r"[^A-Z0-9]+", " ", pref).strip())
+            for pref in _KNOWN_STANDARD_P2P_CONCEPT_PREFIXES
+        ):
+            continue
+        key = (compact_c[:80], r.movement_type)
+        entry = grouped.get(key)
+        if entry is None:
+            entry = {
+                "concept": compact_c[:80],
+                "movement_type": r.movement_type,
+                "count": 0,
+                "total_ves": 0.0,
+                "sample_raw": r.concept[:120],
+            }
+            grouped[key] = entry
+        entry["count"] += 1
+        entry["total_ves"] = round(float(entry["total_ves"]) + float(r.amount_ves or 0.0), 2)
+    return sorted(grouped.values(), key=lambda x: (-int(x["count"]), -float(x["total_ves"])))[:25]
 
 
 def _enrich_row_metadata(row: ParsedStatementRow, full_desc: str) -> None:
@@ -4625,6 +4690,7 @@ class BankStatementImporter:
         preview.p2p_matched_count = match_count
         preview.bank_fee_count = fee_count
         preview.unmatched_count = unmatched_count
+        unknown_concepts = _collect_unknown_unmatched_concepts(preview.rows)
         preview.audit_summary = {
             **dict(preview.audit_summary or {}),
             "bank_name": preview.bank_name,
@@ -4640,6 +4706,7 @@ class BankStatementImporter:
             "unmatched_count": unmatched_count,
             "duplicate_count": dup_count,
             "bank_fee_count": fee_count,
+            "unmatched_unknown_concepts": unknown_concepts,
         }
         avail: list[dict[str, Any]] = []
         # Garantizar que todas las órdenes emparejadas estén incluidas primero + hasta 5,000 órdenes del período

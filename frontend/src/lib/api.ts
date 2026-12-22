@@ -2545,6 +2545,13 @@ export interface StatementAuditSummary {
   unmatched_count?: number;
   duplicate_count?: number;
   bank_fee_count?: number;
+  unmatched_unknown_concepts?: Array<{
+    concept: string;
+    movement_type: "DEBIT" | "CREDIT";
+    count: number;
+    total_ves: number;
+    sample_raw?: string;
+  }>;
 }
 
 export interface StatementPreviewRow {

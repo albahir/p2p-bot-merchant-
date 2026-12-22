@@ -330,6 +330,32 @@ export function StatementImportModal({
     );
   }
 
+  function handleIgnoreUnknownConcept(conceptPattern: string, movementType: "DEBIT" | "CREDIT") {
+    if (committing) return;
+    const normTarget = conceptPattern.replace(/[^A-Z0-9]+/gi, " ").trim().toUpperCase();
+    const targetIds = new Set(
+      rows
+        .filter((r) => {
+          if (r.selectedAction !== "P2P_UNMATCHED" || r.movement_type !== movementType) return false;
+          const normRow = (r.concept || "")
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .toUpperCase()
+            .replace(/[^A-Z0-9]+/g, " ")
+            .trim();
+          return normRow.startsWith(normTarget);
+        })
+        .map((r) => r.row_index)
+    );
+    if (targetIds.size === 0) return;
+    setRows((prev) =>
+      applyActionToFilteredStatementRows(prev, targetIds, "IGNORE", {
+        preserveDuplicates: true,
+        preserveIgnored: true,
+      })
+    );
+  }
+
   function renderActionSelect(r: EditableRow, isMobile: boolean) {
     return (
       <select
@@ -1258,6 +1284,58 @@ export function StatementImportModal({
                   </div>
                 )}
               </div>
+
+              {(preview.audit_summary?.unmatched_unknown_concepts?.length ?? 0) > 0 && (
+                <div className="p-4 rounded-xl bg-surface-container border border-amber-500/30 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs sm:text-sm font-mono uppercase tracking-wider text-amber-300 font-bold">
+                      3b. Conceptos No Estándar Sin Cruce ({preview.audit_summary!.unmatched_unknown_concepts!.length})
+                    </h4>
+                    <span className="text-[10px] font-mono text-slate-400">
+                      Detectados automáticamente fuera de giros P2P habituales para excluirlos con 1 clic
+                    </span>
+                  </div>
+                  <div className="max-h-52 overflow-auto rounded border border-[#1e2430] bg-surface-container-lowest">
+                    <table className="w-full text-left border-collapse text-[11px] font-mono">
+                      <thead>
+                        <tr className="border-b border-[#1e2430] text-slate-400 uppercase bg-surface-container">
+                          <th className="py-1.5 px-2">Concepto detectado</th>
+                          <th className="py-1.5 px-2">Tipo</th>
+                          <th className="py-1.5 px-2 text-right">Filas</th>
+                          <th className="py-1.5 px-2 text-right">Total (Bs.)</th>
+                          <th className="py-1.5 px-2 text-right">Acción</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {preview.audit_summary!.unmatched_unknown_concepts!.map((uc) => (
+                          <tr key={`${uc.movement_type}-${uc.concept}`} className="border-b border-[#1e2430]/50">
+                            <td className="py-1.5 px-2 text-white font-semibold" title={uc.sample_raw || uc.concept}>
+                              {uc.concept}
+                            </td>
+                            <td className="py-1.5 px-2 text-slate-300">
+                              {uc.movement_type === "CREDIT" ? "INGRESO" : "EGRESO"}
+                            </td>
+                            <td className="py-1.5 px-2 text-right text-amber-300 tabular-nums">{uc.count}</td>
+                            <td className="py-1.5 px-2 text-right text-slate-200 tabular-nums">
+                              Bs. {Number(uc.total_ves || 0).toLocaleString("es-VE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                            </td>
+                            <td className="py-1.5 px-2 text-right">
+                              <button
+                                type="button"
+                                disabled={committing}
+                                onClick={() => handleIgnoreUnknownConcept(uc.concept, uc.movement_type)}
+                                className="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
+                              >
+                                Excluir ({uc.count})
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               {/* 3. Trazabilidad de puntajes fila por fila */}
               <div className="p-3 rounded-lg bg-surface-container border border-[#1e2430] space-y-2.5">
